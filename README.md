@@ -12,11 +12,11 @@ WGTools provides a web UI for server provisioning, peer management, routing, fir
 
 ### Dashboard
 
-![WGTools dashboard](docs/screenshots/dashboard.png)
+![WGTools dashboard](docs/screenshots/dashboard-v0140.png)
 
 ### Server, routing and firewall
 
-![WGTools server management](docs/screenshots/server.png)
+![WGTools server management](docs/screenshots/server-v0140.png)
 
 > Screenshots use documentation/example data; private infrastructure details are not published.
 

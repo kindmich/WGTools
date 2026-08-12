@@ -12,11 +12,11 @@ WGTools — открытая браузерная панель управлен�
 
 ### Главная
 
-![Главная WGTools](docs/screenshots/dashboard.png)
+![Главная WGTools](docs/screenshots/dashboard-v0140.png)
 
 ### Сервер, маршрутизация и firewall
 
-![Управление сервером WGTools](docs/screenshots/server.png)
+![Управление сервером WGTools](docs/screenshots/server-v0140.png)
 
 > На скриншотах используются тестовые/документационные данные; параметры личной инфраструктуры не публикуются.
 
