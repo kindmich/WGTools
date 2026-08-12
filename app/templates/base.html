@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="{{ language }}" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <script>
+    (() => {
+      try {
+        const savedTheme = localStorage.getItem('wgtools.theme') || 'dark';
+        const actualTheme = savedTheme === 'system'
+          ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+          : savedTheme;
+        document.documentElement.dataset.theme = actualTheme;
+
+        const savedLanguage = localStorage.getItem('wgtools.language');
+        const cookieMatch = document.cookie.match(/(?:^|;\s*)wgtools_language=([^;]+)/);
+        const cookieLanguage = cookieMatch ? decodeURIComponent(cookieMatch[1]) : '';
+        if ((savedLanguage === 'en' || savedLanguage === 'ru') && savedLanguage !== cookieLanguage) {
+          document.documentElement.style.visibility = 'hidden';
+          document.cookie = `wgtools_language=${encodeURIComponent(savedLanguage)}; Path=/; Max-Age=31536000; SameSite=Lax`;
+          location.reload();
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <title>{{ app_name }}</title>
+  <link rel="stylesheet" href="/static/css/app.css?v={{ version }}">
+</head>
+<body data-page="{{ page }}" data-refresh="{{ refresh_seconds }}" data-online-threshold="{{ online_threshold }}">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">WG</div>
+      <div>
+        <div class="brand-title">WGTools</div>
+        <div class="brand-subtitle">WireGuard Server Manager · v{{ version }}</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div class="top-status"><span id="header-dot" class="status-dot unknown"></span><span id="header-status">{{ interface }} · {{ tr('common.checking') }}</span></div>
+      {% if current_user %}
+      <button type="button" class="topbar-help" id="help-button" title="{{ tr('help.open') }}" aria-label="{{ tr('help.open') }}">?</button>
+      <div class="user-chip"><span class="user-chip-name">{{ current_user.username }}</span><button type="button" class="topbar-logout" id="logout-button">{{ tr('auth.sign_out') }}</button></div>
+      {% endif %}
+    </div>
+  </header>
+
+  <aside class="sidebar">
+    <nav>
+      <a href="/" class="nav-item {% if page == 'dashboard' %}active{% endif %}"><span class="nav-icon">⌂</span><span data-i18n="nav.dashboard">{{ tr('nav.dashboard') }}</span></a>
+      <a href="/server" class="nav-item {% if page == 'server' %}active{% endif %}"><span class="nav-icon">⚙</span><span data-i18n="nav.server">{{ tr('nav.server') }}</span></a>
+      <a href="/clients" class="nav-item {% if page == 'clients' %}active{% endif %}"><span class="nav-icon">≡</span><span data-i18n="nav.clients">{{ tr('nav.clients') }}</span></a>
+      <a href="/settings" class="nav-item {% if page == 'settings' %}active{% endif %}"><span class="nav-icon">◈</span><span data-i18n="nav.settings">{{ tr('nav.settings') }}</span></a>
+    </nav>
+    <div class="sidebar-footer">WGTools<br><span>v{{ version }}</span></div>
+  </aside>
+
+  <main class="content">
+    {% block content %}{% endblock %}
+  </main>
+
+
+  {% if current_user %}
+  <div class="modal-backdrop" id="help-modal" hidden>
+    <div class="modal-card help-modal" role="dialog" aria-modal="true" aria-labelledby="help-modal-title">
+      <div class="modal-head help-modal-head">
+        <div>
+          <h2 id="help-modal-title">{{ tr('help.title') }}</h2>
+          <p>{{ tr('help.subtitle') }}</p>
+        </div>
+        <button class="icon-btn" type="button" data-modal-close="help-modal">×</button>
+      </div>
+      <div class="help-layout">
+        <nav class="help-nav" aria-label="{{ tr('help.navigation') }}">
+          {% for section in help_sections %}
+          <button type="button" class="help-nav-item {% if loop.first %}active{% endif %}" data-help-target="{{ section.id }}">{{ section.title }}</button>
+          {% endfor %}
+        </nav>
+        <div class="help-content">
+          <div class="help-example-note">{{ tr('help.example_note') }}</div>
+          {% for section in help_sections %}
+          <section class="help-section" data-help-section="{{ section.id }}" {% if not loop.first %}hidden{% endif %}>
+            <div class="help-section-head">
+              <h3>{{ section.title }}</h3>
+              <p>{{ section.intro }}</p>
+            </div>
+            {% for topic in section.topics %}
+            <article class="help-topic">
+              <h4>{{ topic.title }}</h4>
+              {% for paragraph in topic.paragraphs %}<p>{{ paragraph }}</p>{% endfor %}
+              {% if topic.bullets %}
+              <ul>{% for bullet in topic.bullets %}<li>{{ bullet }}</li>{% endfor %}</ul>
+              {% endif %}
+              {% if topic.example_lines %}
+              <div class="help-example">
+                {% if topic.example_title %}<div class="help-example-title">{{ topic.example_title }}</div>{% endif %}
+                <pre>{{ topic.example_lines|join('\n') }}</pre>
+              </div>
+              {% endif %}
+              {% if topic.warning %}<div class="help-warning">{{ topic.warning }}</div>{% endif %}
+            </article>
+            {% endfor %}
+          </section>
+          {% endfor %}
+        </div>
+      </div>
+      <div class="modal-actions help-actions">
+        <button type="button" class="btn" data-modal-close="help-modal">{{ tr('common.close') }}</button>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  <div id="toast" class="toast"></div>
+  <script>
+    window.WGTOOLS_I18N = {language: {{ language|tojson }}, messages: {{ messages_json|safe }}};
+  </script>
+  <script src="/static/js/i18n.js?v={{ version }}"></script>
+  <script src="/static/js/app.js?v={{ version }}"></script>
+</body>
+</html>

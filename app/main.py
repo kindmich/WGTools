@@ -1,0 +1,660 @@
+from __future__ import annotations
+
+import io
+import json
+import secrets
+from pathlib import Path
+
+import qrcode
+import qrcode.image.svg
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, FileResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.background import BackgroundTask
+from pydantic import BaseModel, Field
+
+from app.core.auth import authenticate, create_user, delete_user, get_user, init_database, list_users, load_session_secret, set_password, user_count
+from app.core.helper import HelperError, run_helper
+from app.core.settings import APP_NAME, ONLINE_THRESHOLD_SECONDS, REFRESH_SECONDS, SESSION_MAX_AGE_SECONDS, VERSION, WG_INTERFACE
+from app.core.preferences import get_preferences, init_preferences, update_preferences
+from app.core.telegram_config import get_telegram_settings, init_telegram_settings, test_telegram_connection, update_telegram_settings
+from app.core.help_content import get_help_sections
+
+BASE_DIR = Path(__file__).resolve().parent
+LOCALE_DIR = BASE_DIR / "locales"
+SUPPORTED_LANGUAGES = {"en", "ru"}
+DEFAULT_LANGUAGE = "en"
+
+
+def _load_locales() -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {}
+    for language in SUPPORTED_LANGUAGES:
+        path = LOCALE_DIR / f"{language}.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            result[language] = {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            result[language] = {}
+    return result
+
+
+LOCALES = _load_locales()
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+app = FastAPI(title=APP_NAME, version=VERSION, docs_url=None, redoc_url=None)
+app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+init_database()
+init_preferences()
+init_telegram_settings()
+
+
+class CreateServerRequest(BaseModel):
+    vpn_network: str = Field(min_length=3, max_length=64)
+    server_address: str = Field(default="", max_length=64)
+    listen_port: int = Field(default=51820, ge=1, le=65535)
+    uplink_interface: str = Field(min_length=1, max_length=15)
+    gateway: str = Field(default="", max_length=64)
+    local_network: str = Field(default="", max_length=64)
+    policy_table: str = Field(default="", max_length=12)
+    nat_enabled: bool = True
+    ip_forwarding: bool = True
+
+
+class ServerSettingsRequest(BaseModel):
+    vpn_network: str = Field(min_length=3, max_length=64)
+    server_address: str = Field(min_length=3, max_length=64)
+    listen_port: int = Field(default=51820, ge=1, le=65535)
+    uplink_interface: str = Field(min_length=1, max_length=15)
+    gateway: str = Field(default="", max_length=64)
+    local_network: str = Field(default="", max_length=64)
+    policy_table: str = Field(default="", max_length=12)
+    nat_enabled: bool = True
+    ip_forwarding: bool = True
+    forward_from_vpn: bool = True
+    forward_to_vpn: bool = True
+
+
+class ClientRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    type: str = Field(default="client", max_length=32)
+    vpn_address: str = Field(default="", max_length=64)
+    remote_networks: list[str] = Field(default_factory=list)
+    persistent_keepalive: int = Field(default=25, ge=0, le=65535)
+    endpoint: str = Field(default="", max_length=255)
+    client_allowed_ips: list[str] = Field(default_factory=list)
+    protect_local_networks: bool = False
+    dns: list[str] = Field(default_factory=list)
+
+
+class UpdateClientRequest(ClientRequest):
+    public_key: str = Field(min_length=20, max_length=128)
+
+
+class ClientKeyRequest(BaseModel):
+    public_key: str = Field(min_length=20, max_length=128)
+
+
+class RouteRequest(BaseModel):
+    network: str = Field(min_length=1, max_length=64)
+    gateway: str = Field(default="", max_length=64)
+    device: str = Field(default="", max_length=15)
+    table: str = Field(default="main", max_length=16)
+
+
+class UpdateRouteRequest(RouteRequest):
+    original_command: str = Field(min_length=3, max_length=1024)
+
+
+class RouteKeyRequest(BaseModel):
+    original_command: str = Field(min_length=3, max_length=1024)
+
+
+class AccessRuleRequest(BaseModel):
+    source: str = Field(default="", max_length=64)
+    destination: str = Field(default="", max_length=512)
+    action: str = Field(default="REJECT", max_length=16)
+    protocol: str = Field(default="any", max_length=16)
+    destination_port: str = Field(default="", max_length=16)
+
+
+class UpdateAccessRuleRequest(AccessRuleRequest):
+    original_command: str = Field(min_length=3, max_length=2048)
+
+
+class AccessRuleKeyRequest(BaseModel):
+    original_command: str = Field(min_length=3, max_length=2048)
+
+
+class RawConfigRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=1024 * 1024)
+
+
+class AuthRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class AppSettingsRequest(BaseModel):
+    refresh_seconds: int = Field(default=5, ge=2, le=60)
+    online_threshold_seconds: int = Field(default=180, ge=30, le=3600)
+    backup_retention: int = Field(default=20, ge=1, le=200)
+
+
+class PasswordRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+
+
+class TelegramSettingsRequest(BaseModel):
+    enabled: bool = False
+    bot_token: str = Field(default="", max_length=256)
+    clear_token: bool = False
+    allowed_user_ids: list[int] = Field(default_factory=list)
+    default_endpoint: str = Field(default="", max_length=253)
+    default_dns: list[str] = Field(default_factory=list)
+    language: str = Field(default="auto", max_length=8)
+
+
+def request_language(request: Request) -> str:
+    value = (request.cookies.get("wgtools_language") or DEFAULT_LANGUAGE).strip().lower()
+    return value if value in SUPPORTED_LANGUAGES else DEFAULT_LANGUAGE
+
+
+def render(request: Request, template: str, page: str, title_key: str) -> HTMLResponse:
+    language = request_language(request)
+    messages = LOCALES.get(language) or LOCALES.get(DEFAULT_LANGUAGE, {})
+    preferences = get_preferences()
+
+    def tr(key: str, fallback: str | None = None) -> str:
+        return messages.get(key) or fallback or key
+
+    messages_json = json.dumps(messages, ensure_ascii=False).replace("</", "<\\/")
+    return templates.TemplateResponse(
+        request=request,
+        name=template,
+        context={
+            "app_name": APP_NAME,
+            "version": VERSION,
+            "page": page,
+            "title_key": title_key,
+            "interface": WG_INTERFACE,
+            "refresh_seconds": preferences["refresh_seconds"],
+            "online_threshold": preferences["online_threshold_seconds"],
+            "backup_retention": preferences["backup_retention"],
+            "language": language,
+            "messages_json": messages_json,
+            "tr": tr,
+            "current_user": get_user(int(request.session.get("user_id", 0))) if request.session.get("user_id") else None,
+            "help_sections": get_help_sections(language),
+        },
+    )
+
+
+def render_auth(request: Request, template: str, page: str, error: str = "") -> HTMLResponse:
+    language = request_language(request)
+    messages = LOCALES.get(language) or LOCALES.get(DEFAULT_LANGUAGE, {})
+
+    def tr(key: str, fallback: str | None = None) -> str:
+        return messages.get(key) or fallback or key
+
+    return templates.TemplateResponse(
+        request=request,
+        name=template,
+        context={
+            "app_name": APP_NAME,
+            "version": VERSION,
+            "page": page,
+            "language": language,
+            "tr": tr,
+            "error": error,
+        },
+    )
+
+
+PUBLIC_PREFIXES = ("/static/",)
+PUBLIC_PATHS = {"/healthz", "/login", "/setup", "/api/auth/login", "/api/auth/setup"}
+
+
+@app.middleware("http")
+async def require_authentication(request: Request, call_next):
+    path = request.url.path
+    if path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
+        return await call_next(request)
+
+    users_exist = user_count() > 0
+    user_id = request.session.get("user_id")
+    current = get_user(int(user_id)) if user_id else None
+    if user_id and not current:
+        request.session.clear()
+
+    if not users_exist:
+        if path.startswith("/api/"):
+            return JSONResponse(status_code=428, content={"ok": False, "error": "Initial user setup is required"})
+        return RedirectResponse(url="/setup", status_code=303)
+
+    if not current:
+        if path.startswith("/api/"):
+            return JSONResponse(status_code=401, content={"ok": False, "error": "Authentication required"})
+        next_path = path if path.startswith("/") else "/"
+        return RedirectResponse(url=f"/login?next={next_path}", status_code=303)
+
+    request.state.current_user = current
+    return await call_next(request)
+
+
+# SessionMiddleware is registered after the authentication middleware so it wraps it
+# and request.session is available inside the guard.
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=load_session_secret(),
+    session_cookie="wgtools_session",
+    max_age=SESSION_MAX_AGE_SECONDS,
+    same_site="lax",
+    https_only=False,
+)
+
+
+@app.get("/setup", response_class=HTMLResponse)
+def setup_page(request: Request):
+    if user_count() > 0:
+        return RedirectResponse(url="/login", status_code=303)
+    return render_auth(request, "setup.html", "setup")
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    if user_count() == 0:
+        return RedirectResponse(url="/setup", status_code=303)
+    user_id = request.session.get("user_id")
+    if user_id and get_user(int(user_id)):
+        return RedirectResponse(url="/", status_code=303)
+    return render_auth(request, "login.html", "login")
+
+
+@app.post("/api/auth/setup")
+def api_auth_setup(request: Request, payload: AuthRequest):
+    if user_count() > 0:
+        return JSONResponse(status_code=409, content={"ok": False, "error": "Initial setup has already been completed"})
+    try:
+        user = create_user(payload.username, payload.password)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    request.session.clear()
+    request.session["user_id"] = int(user["id"])
+    return {"ok": True, "user": user}
+
+
+@app.post("/api/auth/login")
+def api_auth_login(request: Request, payload: AuthRequest):
+    user = authenticate(payload.username, payload.password)
+    if not user:
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid username or password"})
+    request.session.clear()
+    request.session["user_id"] = int(user["id"])
+    return {"ok": True, "user": user}
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(request: Request):
+    request.session.clear()
+    return {"ok": True}
+
+
+@app.get("/api/app-settings")
+def api_app_settings():
+    return {"ok": True, "settings": get_preferences()}
+
+
+@app.post("/api/app-settings")
+def api_app_settings_update(payload: AppSettingsRequest):
+    try:
+        settings = update_preferences(**payload.model_dump())
+        return {"ok": True, "settings": settings}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+@app.get("/api/migration/backup")
+def api_migration_backup():
+    try:
+        result = run_helper("migration_backup_create")
+        path = Path(str(result.get("path") or ""))
+        export_root = Path("/var/lib/wgtools/exports").resolve()
+        try:
+            path.resolve().relative_to(export_root)
+        except Exception as exc:
+            raise HelperError("Backup helper returned an unsafe path") from exc
+        if not path.exists():
+            raise HelperError("Backup file was not created")
+        filename = str(result.get("filename") or path.name)
+        return FileResponse(
+            path=str(path),
+            filename=filename,
+            media_type="application/octet-stream",
+            background=BackgroundTask(_unlink_quiet, path),
+        )
+    except HelperError as exc:
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/migration/restore")
+async def api_migration_restore(request: Request):
+    import_root = Path("/var/lib/wgtools/imports")
+    import_root.mkdir(parents=True, exist_ok=True)
+    import_root.chmod(0o700)
+    path = import_root / f"upload-{secrets.token_hex(12)}.wgtbackup"
+    limit = 64 * 1024 * 1024
+    total = 0
+    try:
+        with path.open("wb") as handle:
+            path.chmod(0o600)
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError("Backup file exceeds the 64 MB safety limit")
+                handle.write(chunk)
+        if total == 0:
+            raise ValueError("Backup file is empty")
+        result = run_helper("migration_restore", {"path": str(path)})
+        request.session.clear()
+        return result
+    except ValueError as exc:
+        return JSONResponse(status_code=413 if "64 MB" in str(exc) else 400, content={"ok": False, "error": str(exc)})
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    finally:
+        _unlink_quiet(path)
+
+@app.get("/api/telegram/settings")
+def api_telegram_settings():
+    return {"ok": True, "settings": get_telegram_settings()}
+
+
+@app.post("/api/telegram/settings")
+def api_telegram_settings_update(payload: TelegramSettingsRequest):
+    try:
+        settings = update_telegram_settings(
+            enabled=payload.enabled,
+            bot_token=payload.bot_token,
+            clear_token=payload.clear_token,
+            allowed_user_ids=payload.allowed_user_ids,
+            default_endpoint=payload.default_endpoint,
+            default_dns=payload.default_dns,
+            language=payload.language,
+        )
+        return {"ok": True, "settings": settings}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/telegram/test")
+def api_telegram_test():
+    try:
+        return test_telegram_connection()
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/users")
+def api_users(request: Request):
+    current_id = int(request.session.get("user_id"))
+    return {"ok": True, "users": list_users(), "current_user_id": current_id}
+
+
+@app.post("/api/users")
+def api_users_create(payload: AuthRequest):
+    try:
+        user = create_user(payload.username, payload.password)
+        return {"ok": True, "user": user}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/users/{user_id}/password")
+def api_users_password(user_id: int, payload: PasswordRequest):
+    try:
+        set_password(user_id, payload.password)
+        return {"ok": True}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.delete("/api/users/{user_id}")
+def api_users_delete(request: Request, user_id: int):
+    current_id = int(request.session.get("user_id"))
+    if user_id == current_id:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "You cannot delete the user that is currently signed in"})
+    try:
+        delete_user(user_id)
+        return {"ok": True}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard(request: Request):
+    return render(request, "dashboard.html", "dashboard", "nav.dashboard")
+
+
+@app.get("/server", response_class=HTMLResponse)
+def server(request: Request):
+    return render(request, "server.html", "server", "nav.server")
+
+
+@app.get("/clients", response_class=HTMLResponse)
+def clients(request: Request):
+    return render(request, "clients.html", "clients", "nav.clients")
+
+
+@app.get("/settings", response_class=HTMLResponse)
+def settings(request: Request):
+    return render(request, "settings.html", "settings", "nav.settings")
+
+
+@app.get("/api/snapshot")
+def api_snapshot():
+    try:
+        data = run_helper("snapshot")
+        preferences = get_preferences()
+        data["ui"] = {
+            "version": VERSION,
+            "refresh_seconds": preferences["refresh_seconds"],
+            "online_threshold_seconds": preferences["online_threshold_seconds"],
+            "backup_retention": preferences["backup_retention"],
+        }
+        return data
+    except HelperError as exc:
+        return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/diagnostics")
+def api_diagnostics():
+    try:
+        return run_helper("diagnostics")
+    except HelperError as exc:
+        return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/start")
+def api_server_start():
+    try:
+        return run_helper("wireguard_start")
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/stop")
+def api_server_stop():
+    try:
+        return run_helper("wireguard_stop")
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/restart")
+def api_server_restart():
+    try:
+        return run_helper("wireguard_restart")
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/install")
+def api_install_wireguard():
+    try:
+        return run_helper("install_wireguard")
+    except HelperError as exc:
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/create")
+def api_create_server(request: CreateServerRequest):
+    try:
+        return run_helper("create_server", request.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/settings/apply")
+def api_server_settings_apply(request: ServerSettingsRequest):
+    try:
+        return run_helper("server_settings_apply", request.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/routes/create")
+def api_route_create(payload: RouteRequest):
+    try:
+        return run_helper("route_create", payload.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/routes/update")
+def api_route_update(payload: UpdateRouteRequest):
+    try:
+        return run_helper("route_update", payload.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/routes/delete")
+def api_route_delete(payload: RouteKeyRequest):
+    try:
+        return run_helper("route_delete", payload.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/access-rules/create")
+def api_access_rule_create(payload: AccessRuleRequest):
+    try:
+        return run_helper("access_rule_create", payload.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/access-rules/update")
+def api_access_rule_update(payload: UpdateAccessRuleRequest):
+    try:
+        return run_helper("access_rule_update", payload.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/access-rules/delete")
+def api_access_rule_delete(payload: AccessRuleKeyRequest):
+    try:
+        return run_helper("access_rule_delete", payload.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/server/config/raw")
+def api_raw_config_get():
+    try:
+        return run_helper("raw_config_get")
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/config/apply")
+def api_raw_config_apply(request: RawConfigRequest):
+    try:
+        return run_helper("raw_config_apply", request.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/clients/create")
+def api_create_client(request: ClientRequest):
+    try:
+        return run_helper("create_client", request.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/clients/update")
+def api_update_client(request: UpdateClientRequest):
+    try:
+        return run_helper("update_client", request.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/clients/delete")
+def api_delete_client(request: ClientKeyRequest):
+    try:
+        return run_helper("delete_client", request.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/clients/config")
+def api_client_config(request: ClientKeyRequest):
+    try:
+        return run_helper("client_config", request.model_dump())
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/clients/config/download")
+def api_client_config_download(request: ClientKeyRequest):
+    try:
+        data = run_helper("client_config", request.model_dump())
+        filename = data.get("filename") or "wireguard-client.conf"
+        return Response(
+            content=data["config"],
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/clients/qr")
+def api_client_qr(request: ClientKeyRequest):
+    try:
+        data = run_helper("client_config", request.model_dump())
+        image = qrcode.make(data["config"], image_factory=qrcode.image.svg.SvgPathImage, border=2)
+        stream = io.BytesIO()
+        image.save(stream)
+        return Response(content=stream.getvalue(), media_type="image/svg+xml")
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True, "version": VERSION}

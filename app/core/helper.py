@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from typing import Any
+
+from .settings import HELPER_PATH, WG_INTERFACE
+
+
+class HelperError(RuntimeError):
+    pass
+
+
+ALLOWED_ACTIONS = {
+    "snapshot",
+    "diagnostics",
+    "wireguard_start",
+    "wireguard_stop",
+    "wireguard_restart",
+    "install_wireguard",
+    "create_server",
+    "create_client",
+    "update_client",
+    "delete_client",
+    "client_config",
+    "raw_config_get",
+    "raw_config_apply",
+    "server_settings_apply",
+    "route_create",
+    "route_update",
+    "route_delete",
+    "access_rule_create",
+    "access_rule_update",
+    "access_rule_delete",
+    "migration_backup_create",
+    "migration_restore",
+}
+
+
+def run_helper(action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    if action not in ALLOWED_ACTIONS:
+        raise HelperError(f"Unsupported helper action: {action}")
+
+    timeout = 8
+    if action == "install_wireguard":
+        timeout = 430
+    elif action == "create_server":
+        timeout = 60
+    elif action in {"wireguard_start", "wireguard_stop", "wireguard_restart"}:
+        timeout = 45
+    elif action in {"create_client", "update_client", "delete_client"}:
+        timeout = 30
+    elif action in {"raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete"}:
+        timeout = 90
+    elif action == "migration_backup_create":
+        timeout = 45
+    elif action == "migration_restore":
+        timeout = 480
+
+    cmd = [HELPER_PATH, action, WG_INTERFACE]
+    input_text = json.dumps(payload or {}) if payload is not None else None
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HelperError(f"Operation timed out after {timeout} seconds") from exc
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "helper failed").strip()
+        try:
+            parsed = json.loads(proc.stdout)
+            detail = parsed.get("error") or detail
+        except Exception:
+            pass
+        raise HelperError(detail)
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise HelperError("Helper returned invalid JSON") from exc
+    if not data.get("ok", False):
+        raise HelperError(data.get("error", "Helper operation failed"))
+    return data

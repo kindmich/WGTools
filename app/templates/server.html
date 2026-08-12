@@ -1,0 +1,275 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="page-head page-head-actions">
+  <div>
+    <h1 data-i18n="server.title">{{ tr('server.title') }}</h1>
+    <p data-i18n="server.subtitle">{{ tr('server.subtitle') }}</p>
+  </div>
+  <button class="btn primary" id="edit-server-button" hidden>{{ tr('server.edit_server') }}</button>
+</section>
+
+<section class="card provisioning-card" id="wireguard-install-card" hidden>
+  <div class="card-head">
+    <div>
+      <h2 data-i18n="server.wg_not_installed">{{ tr('server.wg_not_installed') }}</h2>
+      <p data-i18n="server.wg_not_installed_subtitle">{{ tr('server.wg_not_installed_subtitle') }}</p>
+    </div>
+    <span class="badge warn" data-i18n="server.setup_required">{{ tr('server.setup_required') }}</span>
+  </div>
+  <div class="provision-body">
+    <div class="provision-icon">WG</div>
+    <div class="provision-copy">
+      <b data-i18n="server.install_wireguard_title">{{ tr('server.install_wireguard_title') }}</b>
+      <p data-i18n="server.install_wireguard_help">{{ tr('server.install_wireguard_help') }}</p>
+    </div>
+    <button class="btn primary" id="install-wireguard-button" data-i18n="server.install_wireguard">{{ tr('server.install_wireguard') }}</button>
+  </div>
+  <div class="operation-status" id="install-status" hidden></div>
+</section>
+
+<section class="card" id="create-server-card" hidden>
+  <div class="card-head">
+    <div>
+      <h2 data-i18n="server.create_title">{{ tr('server.create_title') }}</h2>
+      <p data-i18n="server.create_subtitle">{{ tr('server.create_subtitle') }}</p>
+    </div>
+    <span class="badge warn" data-i18n="server.not_configured">{{ tr('server.not_configured') }}</span>
+  </div>
+
+  <form id="create-server-form" class="setup-form">
+    <div class="setup-section">
+      <div class="setup-section-title" data-i18n="server.basic_settings">{{ tr('server.basic_settings') }}</div>
+      <div class="setup-grid">
+        <label>
+          <span data-i18n="server.interface_name">{{ tr('server.interface_name') }}</span>
+          <input id="setup-interface" value="{{ interface }}" disabled>
+          <small data-i18n="server.interface_hint">{{ tr('server.interface_hint') }}</small>
+        </label>
+        <label>
+          <span data-i18n="server.listen_port">{{ tr('server.listen_port') }}</span>
+          <input id="setup-port" type="number" min="1" max="65535" value="51820" required>
+        </label>
+        <label>
+          <span data-i18n="server.vpn_network">{{ tr('server.vpn_network') }}</span>
+          <input id="setup-vpn-network" class="mono" value="10.77.0.0/24" placeholder="10.77.0.0/24" required>
+          <small data-i18n="server.vpn_network_hint">{{ tr('server.vpn_network_hint') }}</small>
+        </label>
+        <label>
+          <span data-i18n="server.server_address">{{ tr('server.server_address') }}</span>
+          <input id="setup-server-address" class="mono" value="10.77.0.1/24" placeholder="10.77.0.1/24" required>
+          <small data-i18n="server.server_address_hint">{{ tr('server.server_address_hint') }}</small>
+        </label>
+      </div>
+    </div>
+
+    <div class="setup-section">
+      <div class="setup-section-title" data-i18n="server.network_settings">{{ tr('server.network_settings') }}</div>
+      <div class="setup-grid">
+        <label>
+          <span data-i18n="server.uplink">{{ tr('server.uplink') }}</span>
+          <input id="setup-uplink" class="mono" placeholder="enp6s18" required>
+        </label>
+        <label>
+          <span data-i18n="server.gateway">{{ tr('server.gateway') }}</span>
+          <input id="setup-gateway" class="mono" placeholder="192.168.50.1">
+          <small data-i18n="server.gateway_hint">{{ tr('server.gateway_hint') }}</small>
+        </label>
+        <label>
+          <span data-i18n="server.local_network">{{ tr('server.local_network') }}</span>
+          <input id="setup-local-network" class="mono" placeholder="192.168.50.0/24">
+          <small data-i18n="server.local_network_hint">{{ tr('server.local_network_hint') }}</small>
+        </label>
+        <label>
+          <span data-i18n="server.policy_table">{{ tr('server.policy_table') }}</span>
+          <input id="setup-policy-table" class="mono" placeholder="200">
+          <small data-i18n="server.policy_table_hint">{{ tr('server.policy_table_hint') }}</small>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <label class="check-label"><input type="checkbox" id="setup-forwarding" checked><span data-i18n="server.enable_forwarding">{{ tr('server.enable_forwarding') }}</span></label>
+        <label class="check-label"><input type="checkbox" id="setup-nat" checked><span data-i18n="server.enable_nat">{{ tr('server.enable_nat') }}</span></label>
+      </div>
+    </div>
+
+    <div class="setup-preview">
+      <div>
+        <b data-i18n="server.what_happens">{{ tr('server.what_happens') }}</b>
+        <ul>
+          <li data-i18n="server.create_step_key">{{ tr('server.create_step_key') }}</li>
+          <li data-i18n="server.create_step_conf">{{ tr('server.create_step_conf') }}</li>
+          <li data-i18n="server.create_step_forward">{{ tr('server.create_step_forward') }}</li>
+          <li data-i18n="server.create_step_start">{{ tr('server.create_step_start') }}</li>
+        </ul>
+      </div>
+      <button type="submit" class="btn primary danger-confirm" id="create-server-button" data-i18n="server.create_server">{{ tr('server.create_server') }}</button>
+    </div>
+    <div class="operation-status" id="create-status" hidden></div>
+  </form>
+</section>
+
+<div id="configured-server" hidden>
+  <div class="two-col">
+    <section class="card"><div class="card-head"><h2 data-i18n="server.interface">{{ tr('server.interface') }}</h2></div><dl class="kv-list" id="interface-kv"></dl></section>
+    <section class="card"><div class="card-head"><h2 data-i18n="server.routing">{{ tr('server.routing') }}</h2></div><dl class="kv-list" id="routing-kv"></dl></section>
+  </div>
+
+  <section class="card">
+    <div class="card-head">
+      <div><h2>{{ tr('server.routes') }}</h2><p>{{ tr('server.routes_subtitle_v08') }}</p></div>
+      <button class="btn" id="add-route-button">{{ tr('server.add_route') }}</button>
+    </div>
+    <div class="table-wrap"><table><thead><tr>
+      <th>{{ tr('server.network') }}</th><th>{{ tr('server.via') }}</th><th>{{ tr('server.table') }}</th><th>{{ tr('server.route_type') }}</th><th>{{ tr('common.actions') }}</th>
+    </tr></thead><tbody id="route-body"></tbody></table></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div><h2>{{ tr('server.firewall') }}</h2><p>{{ tr('server.firewall_subtitle_v08') }}</p></div>
+      <button class="btn" id="add-access-rule-button">{{ tr('server.add_access_rule') }}</button>
+    </div>
+    <div class="table-wrap"><table><thead><tr>
+      <th>{{ tr('server.rule_type') }}</th><th>{{ tr('server.source') }}</th><th>{{ tr('server.destination') }}</th><th>{{ tr('server.action') }}</th><th>{{ tr('server.details') }}</th><th>{{ tr('common.actions') }}</th>
+    </tr></thead><tbody id="firewall-body"></tbody></table></div>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="server-edit-modal" hidden>
+  <div class="modal-card modal-wide server-edit-modal">
+    <div class="modal-head">
+      <div>
+        <h2>{{ tr('server.edit_title') }}</h2>
+        <p>{{ tr('server.edit_subtitle') }}</p>
+      </div>
+      <button class="icon-btn" data-modal-close="server-edit-modal" aria-label="Close">×</button>
+    </div>
+    <form id="server-edit-form">
+      <div class="modal-body">
+        <div class="setup-section-title">{{ tr('server.interface_section') }}</div>
+        <div class="setup-grid">
+          <label>
+            <span>{{ tr('server.interface_name') }}</span>
+            <input id="server-edit-interface" class="mono" disabled>
+          </label>
+          <label>
+            <span>{{ tr('server.listen_port') }}</span>
+            <input id="server-edit-port" type="number" min="1" max="65535" required>
+          </label>
+          <label>
+            <span>{{ tr('server.vpn_pool') }}</span>
+            <input id="server-edit-vpn-network" class="mono" placeholder="10.77.0.0/24" required>
+            <small>{{ tr('server.vpn_network_hint') }}</small>
+          </label>
+          <label>
+            <span>{{ tr('server.server_address') }}</span>
+            <input id="server-edit-address" class="mono" placeholder="10.77.0.1/24" required>
+            <small>{{ tr('server.server_address_hint') }}</small>
+          </label>
+        </div>
+
+        <div class="section-space">
+          <div class="setup-section-title">{{ tr('server.routing_section') }}</div>
+          <div class="setup-grid">
+            <label>
+              <span>{{ tr('server.uplink') }}</span>
+              <input id="server-edit-uplink" class="mono" placeholder="enp6s18" required>
+            </label>
+            <label>
+              <span>{{ tr('server.local_network') }}</span>
+              <input id="server-edit-local-network" class="mono" placeholder="192.168.50.0/24">
+            </label>
+          </div>
+          <div class="toggle-row">
+            <label class="check-label"><input type="checkbox" id="server-edit-policy-enabled"><span>{{ tr('server.policy_enabled') }}</span></label>
+          </div>
+          <div class="setup-grid section-space-small" id="server-policy-fields">
+            <label>
+              <span>{{ tr('server.policy_table') }}</span>
+              <input id="server-edit-policy-table" class="mono" placeholder="200">
+              <small>{{ tr('server.policy_table_hint') }}</small>
+            </label>
+            <label>
+              <span>{{ tr('server.gateway') }}</span>
+              <input id="server-edit-gateway" class="mono" placeholder="192.168.50.1">
+              <small>{{ tr('server.gateway_hint') }}</small>
+            </label>
+          </div>
+          <div class="inline-note">{{ tr('server.policy_disabled_hint') }}</div>
+        </div>
+
+        <div class="section-space">
+          <div class="setup-section-title">{{ tr('server.forwarding_section') }}</div>
+          <div class="toggle-stack">
+            <label class="check-label"><input type="checkbox" id="server-edit-ip-forwarding"><span>{{ tr('server.enable_forwarding') }}</span></label>
+            <label class="check-label"><input type="checkbox" id="server-edit-forward-from"><span>{{ tr('server.forward_from_vpn') }}</span></label>
+            <label class="check-label"><input type="checkbox" id="server-edit-forward-to"><span>{{ tr('server.forward_to_vpn') }}</span></label>
+            <label class="check-label"><input type="checkbox" id="server-edit-nat"><span>{{ tr('server.enable_nat') }}</span></label>
+          </div>
+        </div>
+
+        <div class="inline-note warn-note">{{ tr('server.edit_warning') }}</div>
+        <div class="inline-note">{{ tr('server.custom_preserved') }}</div>
+        <div class="operation-status" id="server-edit-status" hidden></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-modal-close="server-edit-modal">{{ tr('common.cancel') }}</button>
+        <button type="submit" class="btn primary" id="server-edit-save">{{ tr('server.apply_settings') }}</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="route-edit-modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <div><h2 id="route-edit-title">{{ tr('server.add_route') }}</h2><p>{{ tr('server.route_editor_help') }}</p></div>
+      <button class="icon-btn" data-modal-close="route-edit-modal" aria-label="Close">×</button>
+    </div>
+    <form id="route-edit-form">
+      <div class="modal-body">
+        <div class="setup-grid">
+          <label><span>{{ tr('server.network') }}</span><input id="route-network" class="mono" placeholder="10.20.0.0/24" required><small>{{ tr('server.route_network_hint') }}</small></label>
+          <label><span>{{ tr('server.table') }}</span><input id="route-table" class="mono" value="main" placeholder="main"><small>{{ tr('server.route_table_hint') }}</small></label>
+          <label><span>{{ tr('server.gateway') }}</span><input id="route-gateway" class="mono" placeholder="192.168.50.1"><small>{{ tr('server.route_gateway_hint') }}</small></label>
+          <label><span>{{ tr('server.interface_name') }}</span><input id="route-device" class="mono" placeholder="wg0"><small>{{ tr('server.route_device_hint') }}</small></label>
+        </div>
+        <div class="inline-note warn-note">{{ tr('server.rule_apply_warning') }}</div>
+        <div class="operation-status" id="route-edit-status" hidden></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-modal-close="route-edit-modal">{{ tr('common.cancel') }}</button>
+        <button type="submit" class="btn primary" id="route-edit-save">{{ tr('server.save_apply') }}</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="access-rule-modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <div><h2 id="access-rule-title">{{ tr('server.add_access_rule') }}</h2><p>{{ tr('server.access_rule_help') }}</p></div>
+      <button class="icon-btn" data-modal-close="access-rule-modal" aria-label="Close">×</button>
+    </div>
+    <form id="access-rule-form">
+      <div class="modal-body">
+        <div class="setup-grid">
+          <label><span>{{ tr('server.source') }}</span><input id="access-source" class="mono" placeholder="10.77.0.100-10.77.0.120"><small>{{ tr('server.source_hint') }}</small></label>
+          <label><span>{{ tr('server.destination') }}</span><input id="access-destination" class="mono" placeholder="192.168.50.0/24, 192.168.60.0/24"><small>{{ tr('server.destination_hint') }}</small></label>
+          <label><span>{{ tr('server.action') }}</span><select id="access-action"><option value="REJECT">REJECT</option><option value="DROP">DROP</option><option value="ACCEPT">ACCEPT</option></select><small>{{ tr('server.action_hint') }}</small></label>
+          <label><span>{{ tr('server.protocol') }}</span><select id="access-protocol"><option value="any">{{ tr('server.any_protocol') }}</option><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+          <label><span>{{ tr('server.destination_port') }}</span><input id="access-dport" class="mono" placeholder="443"><small>{{ tr('server.destination_port_hint') }}</small></label>
+        </div>
+        <div class="inline-note">{{ tr('server.access_rule_order_hint') }}</div>
+        <div class="inline-note warn-note">{{ tr('server.rule_apply_warning') }}</div>
+        <div class="operation-status" id="access-rule-status" hidden></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-modal-close="access-rule-modal">{{ tr('common.cancel') }}</button>
+        <button type="submit" class="btn primary" id="access-rule-save">{{ tr('server.save_apply') }}</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<section class="card"><div class="card-head"><div><h2 data-i18n="server.diagnostics">{{ tr('server.diagnostics') }}</h2><p data-i18n="server.diagnostics_subtitle">{{ tr('server.diagnostics_subtitle') }}</p></div><button class="btn" id="diagnostics-button" data-i18n="server.run_diagnostics">{{ tr('server.run_diagnostics') }}</button></div><div id="diagnostics-list" class="diagnostics-list"></div></section>
+{% endblock %}

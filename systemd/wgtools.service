@@ -1,0 +1,19 @@
+[Unit]
+Description=WGTools WireGuard Server Manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/wgtools
+EnvironmentFile=-/etc/wgtools/wgtools.env
+ExecStart=/opt/wgtools/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8341 --workers 1
+Restart=on-failure
+RestartSec=3
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

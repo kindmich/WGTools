@@ -1,0 +1,3051 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import shlex
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+ALLOWED_ACTIONS = {"snapshot", "diagnostics", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "client_config", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore"}
+ALLOWED_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+LOCK_PATH = Path("/run/wgtools.lock")
+WG_DIR = Path("/etc/wireguard")
+DATA_DIR = Path("/var/lib/wgtools")
+CLIENT_DIR = DATA_DIR / "clients"
+BACKUP_DIR = DATA_DIR / "backups"
+DATABASE_PATH = DATA_DIR / "wgtools.db"
+METRICS_CACHE = Path("/run/wgtools-metrics.json")
+EXPORT_DIR = DATA_DIR / "exports"
+MIGRATION_SAFETY_DIR = DATA_DIR / "migration-backups"
+SYSCTL_FILE = Path("/etc/sysctl.d/99-wgtools-wireguard.conf")
+MIGRATION_FORMAT_VERSION = 1
+MIGRATION_MAX_BYTES = 64 * 1024 * 1024
+
+
+def run(cmd: list[str], timeout: int = 8, input_text: str | None = None) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(
+            cmd,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except FileNotFoundError as exc:
+        return 127, "", str(exc)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}"
+    except Exception as exc:
+        return 127, "", str(exc)
+
+
+def read_app_setting(key: str, default: int) -> int:
+    try:
+        if not DATABASE_PATH.exists():
+            return default
+        conn = sqlite3.connect(DATABASE_PATH)
+        try:
+            row = conn.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+        finally:
+            conn.close()
+        return int(row[0]) if row else default
+    except Exception:
+        return default
+
+
+def backup_retention() -> int:
+    return max(1, min(read_app_setting("backup_retention", 20), 200))
+
+
+def _read_proc_cpu() -> tuple[int, int]:
+    line = Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines()[0]
+    parts = line.split()[1:]
+    values = [int(x) for x in parts if x.isdigit()]
+    total = sum(values)
+    idle = (values[3] if len(values) > 3 else 0) + (values[4] if len(values) > 4 else 0)
+    return total, idle
+
+
+def _read_meminfo() -> dict[str, int]:
+    result: dict[str, int] = {}
+    for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        token = value.strip().split()[0] if value.strip() else "0"
+        if token.isdigit():
+            result[key] = int(token) * 1024
+    return result
+
+
+def _read_net_bytes(interface: str | None) -> tuple[int, int]:
+    if not interface:
+        return 0, 0
+    base = Path("/sys/class/net") / interface / "statistics"
+    try:
+        return int((base / "rx_bytes").read_text().strip()), int((base / "tx_bytes").read_text().strip())
+    except Exception:
+        return 0, 0
+
+
+def system_metrics(uplink: str | None) -> dict[str, Any]:
+    now = time.time()
+    cpu_total, cpu_idle = _read_proc_cpu()
+    rx_bytes, tx_bytes = _read_net_bytes(uplink)
+    previous: dict[str, Any] = {}
+    try:
+        previous = json.loads(METRICS_CACHE.read_text(encoding="utf-8")) if METRICS_CACHE.exists() else {}
+    except Exception:
+        previous = {}
+
+    cpu_percent = previous.get("cpu_percent")
+    rx_rate = float(previous.get("rx_rate") or 0.0)
+    tx_rate = float(previous.get("tx_rate") or 0.0)
+    dt = now - float(previous.get("timestamp") or 0.0)
+    if not previous:
+        time.sleep(0.08)
+        total2, idle2 = _read_proc_cpu()
+        delta_total = total2 - cpu_total
+        delta_idle = idle2 - cpu_idle
+        if delta_total > 0:
+            cpu_percent = max(0.0, min(100.0, 100.0 * (1.0 - delta_idle / delta_total)))
+        cpu_total, cpu_idle = total2, idle2
+        now = time.time()
+    elif dt >= 0.5:
+        delta_total = cpu_total - int(previous.get("cpu_total") or cpu_total)
+        delta_idle = cpu_idle - int(previous.get("cpu_idle") or cpu_idle)
+        if delta_total > 0:
+            cpu_percent = max(0.0, min(100.0, 100.0 * (1.0 - delta_idle / delta_total)))
+        if str(previous.get("uplink") or "") == str(uplink or ""):
+            rx_rate = max(0.0, (rx_bytes - int(previous.get("rx_bytes") or rx_bytes)) / dt)
+            tx_rate = max(0.0, (tx_bytes - int(previous.get("tx_bytes") or tx_bytes)) / dt)
+
+    cache = {
+        "timestamp": now,
+        "cpu_total": cpu_total,
+        "cpu_idle": cpu_idle,
+        "cpu_percent": cpu_percent,
+        "uplink": uplink or "",
+        "rx_bytes": rx_bytes,
+        "tx_bytes": tx_bytes,
+        "rx_rate": rx_rate,
+        "tx_rate": tx_rate,
+    }
+    try:
+        METRICS_CACHE.write_text(json.dumps(cache), encoding="utf-8")
+        os.chmod(METRICS_CACHE, 0o600)
+    except Exception:
+        pass
+
+    mem = _read_meminfo()
+    total_mem = int(mem.get("MemTotal") or 0)
+    available_mem = int(mem.get("MemAvailable") or mem.get("MemFree") or 0)
+    used_mem = max(0, total_mem - available_mem)
+    mem_percent = (100.0 * used_mem / total_mem) if total_mem else 0.0
+    load1, load5, load15 = os.getloadavg() if hasattr(os, "getloadavg") else (0.0, 0.0, 0.0)
+    try:
+        uptime_seconds = int(float(Path("/proc/uptime").read_text().split()[0]))
+    except Exception:
+        uptime_seconds = 0
+    disk = shutil.disk_usage("/")
+    return {
+        "cpu": {
+            "percent": round(float(cpu_percent), 1) if cpu_percent is not None else None,
+            "cores": int(os.cpu_count() or 1),
+            "load1": round(load1, 2),
+            "load5": round(load5, 2),
+            "load15": round(load15, 2),
+        },
+        "memory": {
+            "total_bytes": total_mem,
+            "used_bytes": used_mem,
+            "available_bytes": available_mem,
+            "percent": round(mem_percent, 1),
+        },
+        "network": {
+            "interface": uplink,
+            "rx_bytes": rx_bytes,
+            "tx_bytes": tx_bytes,
+            "rx_bytes_per_second": round(rx_rate, 1),
+            "tx_bytes_per_second": round(tx_rate, 1),
+        },
+        "disk": {
+            "total_bytes": disk.total,
+            "used_bytes": disk.used,
+            "free_bytes": disk.free,
+            "percent": round(100.0 * disk.used / disk.total, 1) if disk.total else 0.0,
+        },
+        "uptime_seconds": uptime_seconds,
+    }
+
+
+def backup_info(iface: str) -> dict[str, Any]:
+    files = sorted(BACKUP_DIR.glob(f"{iface}-*.conf"), key=lambda x: x.stat().st_mtime, reverse=True) if BACKUP_DIR.exists() else []
+    latest = files[0] if files else None
+    return {
+        "count": len(files),
+        "retention": backup_retention(),
+        "latest_name": latest.name if latest else None,
+        "latest_modified_at": int(latest.stat().st_mtime) if latest else None,
+    }
+
+
+def wireguard_service_action(iface: str, action: str) -> dict[str, Any]:
+    require_valid_iface(iface)
+    if action not in {"start", "stop", "restart"}:
+        raise ValueError("Unsupported WireGuard service action")
+    if not wg_installed():
+        raise RuntimeError("WireGuard is not installed")
+    config_path = WG_DIR / f"{iface}.conf"
+    if not config_path.exists():
+        raise RuntimeError(f"{config_path} does not exist")
+    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    service = f"wg-quick@{iface}.service"
+    rc, out, err = run([systemctl, action, service], timeout=40)
+    if rc != 0:
+        raise RuntimeError(f"Could not {action} {service}: {err or out}")
+    running = bool(wg_dump(iface).get("running"))
+    expected = action != "stop"
+    if running != expected:
+        raise RuntimeError(f"systemd completed {action}, but {iface} is {'running' if running else 'stopped'} unexpectedly")
+    return {"ok": True, "action": action, "running": running, "message": f"WireGuard {action} completed"}
+
+
+def read_json_stdin() -> dict[str, Any]:
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return {}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("JSON payload must be an object")
+    return data
+
+
+def read_config_text(iface: str) -> str:
+    path = WG_DIR / f"{iface}.conf"
+    if not path.exists():
+        raise FileNotFoundError(str(path))
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def parse_comment_name(line: str) -> str | None:
+    s = line.strip()
+    if not s.startswith("#"):
+        return None
+    s = s.lstrip("#").strip()
+    m = re.fullmatch(r"-+\s*(.*?)\s*-+", s)
+    if m and m.group(1).strip():
+        return m.group(1).strip().replace("\\_", "_")
+    return None
+
+
+def parse_config(text: str, iface_hint: str | None = None) -> dict[str, Any]:
+    interface: dict[str, Any] = {
+        "address": None,
+        "listen_port": None,
+        "private_key_set": False,
+        "save_config": None,
+        "post_up": [],
+        "post_down": [],
+    }
+    peers: list[dict[str, Any]] = []
+    current_section: str | None = None
+    current_peer: dict[str, Any] | None = None
+    pending_name: str | None = None
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        name = parse_comment_name(line)
+        if name:
+            pending_name = name
+            continue
+        if line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current_section = line[1:-1].strip().lower()
+            if current_section == "peer":
+                current_peer = {
+                    "name": pending_name or "Unnamed peer",
+                    "public_key": None,
+                    "allowed_ips": [],
+                    "persistent_keepalive": None,
+                }
+                peers.append(current_peer)
+                pending_name = None
+            continue
+        if "=" not in line:
+            continue
+        key, value = [x.strip() for x in line.split("=", 1)]
+        lk = key.lower()
+        if current_section == "interface":
+            if lk == "address":
+                interface["address"] = value
+            elif lk == "listenport":
+                interface["listen_port"] = int(value) if value.isdigit() else value
+            elif lk == "privatekey":
+                interface["private_key_set"] = bool(value)
+            elif lk == "saveconfig":
+                interface["save_config"] = value
+            elif lk == "postup":
+                interface["post_up"].append(value)
+            elif lk == "postdown":
+                interface["post_down"].append(value)
+        elif current_section == "peer" and current_peer is not None:
+            if lk == "publickey":
+                current_peer["public_key"] = value
+            elif lk == "allowedips":
+                current_peer["allowed_ips"] = [v.strip() for v in value.split(",") if v.strip()]
+            elif lk == "persistentkeepalive":
+                current_peer["persistent_keepalive"] = int(value) if value.isdigit() else value
+
+    vpn_network = None
+    if interface["address"]:
+        first_address = str(interface["address"]).split(",")[0].strip()
+        try:
+            vpn_network = str(ipaddress.ip_interface(first_address).network)
+        except ValueError:
+            pass
+
+    routes: list[dict[str, Any]] = []
+    firewall: list[dict[str, Any]] = []
+    policy_table = None
+    gateway = None
+    uplink_interface = None
+    local_network = None
+    nat_enabled = False
+    forward_from_vpn = False
+    forward_to_vpn = False
+
+    def parse_hook(hook: str, commands: list[str]) -> None:
+        nonlocal policy_table, gateway, uplink_interface, local_network, nat_enabled, forward_from_vpn, forward_to_vpn
+        for cmd in commands:
+            if re.search(r"\biptables\b", cmd):
+                kind = "Firewall"
+                if "-t nat" in cmd or "MASQUERADE" in cmd:
+                    kind = "NAT"
+                    nat_enabled = True
+                elif "REJECT" in cmd or "DROP" in cmd:
+                    kind = "Access rule"
+                if hook == "PostUp" and iface_hint:
+                    if re.search(r"(?:^|\s)-(?:A|I)\s+FORWARD\b.*\s-i\s+" + re.escape(iface_hint) + r"(?:\s|$)", cmd):
+                        forward_from_vpn = True
+                    if re.search(r"(?:^|\s)-(?:A|I)\s+FORWARD\b.*\s-o\s+" + re.escape(iface_hint) + r"(?:\s|$)", cmd):
+                        forward_to_vpn = True
+                firewall.append({"hook": hook, "kind": kind, "command": cmd})
+                continue
+
+            if re.search(r"\bip\s+rule\s+(add|del)\b", cmd):
+                m = re.search(r"\btable\s+(\d+)\b", cmd)
+                if m and hook == "PostUp":
+                    policy_table = m.group(1)
+                continue
+
+            if re.search(r"\bip\s+route\s+(add|replace|del)\b", cmd):
+                network = None
+                mnet = re.search(r"\broute\s+(?:add|replace|del)\s+([^\s]+)", cmd)
+                if mnet:
+                    network = mnet.group(1)
+                mtable = re.search(r"\btable\s+(\d+)\b", cmd)
+                mvia = re.search(r"\bvia\s+([^\s]+)", cmd)
+                mdev = re.search(r"\bdev\s+([^\s]+)", cmd)
+                if hook == "PostUp":
+                    routes.append({
+                        "hook": hook,
+                        "network": network,
+                        "table": mtable.group(1) if mtable else "main",
+                        "via": mvia.group(1) if mvia else None,
+                        "device": mdev.group(1) if mdev else None,
+                        "command": cmd,
+                    })
+                    if network == "default" and mvia:
+                        gateway = mvia.group(1)
+                        if mdev:
+                            uplink_interface = mdev.group(1)
+
+    parse_hook("PostUp", interface["post_up"])
+    parse_hook("PostDown", interface["post_down"])
+
+    if uplink_interface:
+        for route in routes:
+            if route.get("device") == uplink_interface and route.get("network") != "default":
+                local_network = route.get("network")
+                break
+
+    vpn_network_obj = None
+    if vpn_network:
+        try:
+            vpn_network_obj = ipaddress.ip_network(vpn_network, strict=False)
+        except ValueError:
+            vpn_network_obj = None
+
+    for peer in peers:
+        vpn_address = None
+        remote_networks: list[str] = []
+        for allowed in peer["allowed_ips"]:
+            try:
+                net = ipaddress.ip_network(allowed, strict=False)
+                # A valid WireGuard peer may contain both IPv4 and IPv6 AllowedIPs
+                # (for example 0.0.0.0/0, ::/0).  Never compare networks of
+                # different IP versions: ipaddress raises TypeError and that used
+                # to break the entire WGTools snapshot/provisioning page.
+                is_peer_vpn_address = (
+                    vpn_network_obj is not None
+                    and net.version == vpn_network_obj.version
+                    and net.subnet_of(vpn_network_obj)
+                    and net.prefixlen == vpn_network_obj.max_prefixlen
+                    and vpn_address is None
+                )
+                if is_peer_vpn_address:
+                    vpn_address = allowed
+                else:
+                    remote_networks.append(allowed)
+            except (ValueError, TypeError):
+                remote_networks.append(allowed)
+        peer["vpn_address"] = vpn_address
+        peer["remote_networks"] = remote_networks
+
+    return {
+        "interface": interface,
+        "peers": peers,
+        "routes": routes,
+        "firewall": firewall,
+        "detected": {
+            "vpn_network": vpn_network,
+            "policy_table": policy_table,
+            "gateway": gateway,
+            "uplink_interface": uplink_interface,
+            "local_network": local_network,
+            "nat_enabled": nat_enabled,
+            "forward_from_vpn": forward_from_vpn,
+            "forward_to_vpn": forward_to_vpn,
+        },
+    }
+
+
+def wg_installed() -> bool:
+    return shutil.which("wg") is not None and shutil.which("wg-quick") is not None
+
+
+def wg_dump(iface: str) -> dict[str, Any]:
+    wg = shutil.which("wg")
+    if not wg:
+        return {"running": False, "listen_port": None, "public_key": None, "peers": {}, "error": "WireGuard tools are not installed"}
+    rc, out, err = run([wg, "show", iface, "dump"])
+    if rc != 0:
+        return {"running": False, "listen_port": None, "public_key": None, "peers": {}, "error": err or out or "Interface is not running"}
+    lines = out.splitlines()
+    if not lines:
+        return {"running": False, "listen_port": None, "public_key": None, "peers": {}}
+    first = lines[0].split("\t")
+    public_key = first[1] if len(first) > 1 else None
+    listen_port = int(first[2]) if len(first) > 2 and first[2].isdigit() else (first[2] if len(first) > 2 else None)
+    peers: dict[str, Any] = {}
+    for line in lines[1:]:
+        cols = line.split("\t")
+        if len(cols) < 8:
+            continue
+        pub = cols[0]
+        peers[pub] = {
+            "public_key": pub,
+            "preshared_key_set": bool(cols[1] and set(cols[1]) != {"0", "="}),
+            "endpoint": cols[2] or None,
+            "allowed_ips_runtime": [x.strip() for x in cols[3].split(",") if x.strip()],
+            "latest_handshake": int(cols[4] or 0),
+            "rx_bytes": int(cols[5] or 0),
+            "tx_bytes": int(cols[6] or 0),
+            "persistent_keepalive_runtime": int(cols[7] or 0),
+        }
+    return {"running": True, "listen_port": listen_port, "public_key": public_key, "peers": peers}
+
+
+def default_route_info() -> dict[str, Any]:
+    ip = shutil.which("ip") or "/usr/sbin/ip"
+    rc, out, _ = run([ip, "-4", "route", "show", "default"])
+    gateway = None
+    uplink = None
+    if rc == 0 and out:
+        line = out.splitlines()[0]
+        mgw = re.search(r"\bvia\s+(\S+)", line)
+        mdev = re.search(r"\bdev\s+(\S+)", line)
+        gateway = mgw.group(1) if mgw else None
+        uplink = mdev.group(1) if mdev else None
+
+    local_network = None
+    if uplink:
+        rc, out, _ = run([ip, "-4", "route", "show", "dev", uplink, "scope", "link"])
+        if rc == 0:
+            for line in out.splitlines():
+                first = line.split()[0] if line.split() else ""
+                try:
+                    net = ipaddress.ip_network(first, strict=False)
+                    if not net.is_loopback and not net.is_link_local:
+                        local_network = str(net)
+                        break
+                except ValueError:
+                    continue
+    return {"default_gateway": gateway, "default_uplink": uplink, "local_network": local_network}
+
+
+def diagnostics(iface: str, cfg: dict[str, Any] | None = None, dump: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    installed = wg_installed()
+    config_exists = (WG_DIR / f"{iface}.conf").exists()
+    checks: list[dict[str, Any]] = [
+        {"label": "WireGuard installed", "ok": installed, "detail": "wg and wg-quick are available" if installed else "WireGuard tools are not installed"},
+        {"label": f"Configuration {iface}.conf", "ok": config_exists, "detail": str(WG_DIR / f"{iface}.conf") if config_exists else "Server has not been configured yet"},
+    ]
+
+    if not installed or not config_exists:
+        return checks
+
+    if cfg is None:
+        cfg = parse_config(read_config_text(iface), iface)
+    if dump is None:
+        dump = wg_dump(iface)
+
+    checks.append({
+        "label": f"WireGuard interface {iface}",
+        "ok": bool(dump.get("running")),
+        "detail": "Interface is available via wg show" if dump.get("running") else dump.get("error", "Interface is not running"),
+    })
+
+    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    rc, out, err = run([systemctl, "is-active", f"wg-quick@{iface}.service"])
+    checks.append({"label": f"wg-quick@{iface}", "ok": rc == 0 and out == "active", "detail": out or err or "unknown"})
+
+    sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
+    rc, out, err = run([sysctl, "-n", "net.ipv4.ip_forward"])
+    ipf = rc == 0 and out.strip() == "1"
+    checks.append({"label": "IPv4 forwarding", "ok": ipf, "detail": f"net.ipv4.ip_forward={out.strip() if out else '?'}"})
+
+    listen_port = dump.get("listen_port") or cfg.get("interface", {}).get("listen_port")
+    if listen_port:
+        ss = shutil.which("ss") or "/usr/bin/ss"
+        rc, out, err = run([ss, "-lun"])
+        present = rc == 0 and re.search(rf":{re.escape(str(listen_port))}\b", out) is not None
+        checks.append({"label": f"UDP {listen_port} listening", "ok": present, "detail": "UDP socket found" if present else "UDP socket not found in ss -lun"})
+
+    table = cfg.get("detected", {}).get("policy_table")
+    if table:
+        ip = shutil.which("ip") or "/usr/sbin/ip"
+        rc, out, err = run([ip, "route", "show", "table", str(table)])
+        checks.append({"label": f"Routing table {table}", "ok": rc == 0 and bool(out.strip()), "detail": out.splitlines()[0] if out else (err or "Table is empty")})
+
+    nat_expected = bool(cfg.get("detected", {}).get("nat_enabled"))
+    if nat_expected:
+        iptables = shutil.which("iptables")
+        if not iptables:
+            checks.append({"label": "NAT / Masquerade", "ok": False, "detail": "iptables is not installed"})
+        else:
+            rc, out, err = run([iptables, "-t", "nat", "-S", "POSTROUTING"])
+            vpn_net = cfg.get("detected", {}).get("vpn_network") or ""
+            uplink = cfg.get("detected", {}).get("uplink_interface") or ""
+            found = rc == 0 and "MASQUERADE" in out and (not vpn_net or vpn_net in out) and (not uplink or uplink in out)
+            checks.append({"label": "NAT / Masquerade", "ok": found, "detail": "Matching POSTROUTING rule found" if found else (err or "Expected MASQUERADE rule was not found")})
+
+    ip = shutil.which("ip") or "/usr/sbin/ip"
+    rc, out, err = run([ip, "address", "show", "dev", iface])
+    address = cfg.get("interface", {}).get("address")
+    addr_ip = str(address).split("/")[0] if address else ""
+    has_addr = rc == 0 and (not addr_ip or addr_ip in out)
+    checks.append({"label": f"{iface} address", "ok": has_addr, "detail": address or (err or "No configured address")})
+    return checks
+
+
+
+def _route_remote_networks(cfg: dict[str, Any]) -> set[str]:
+    return {
+        str(net).strip()
+        for peer in cfg.get("peers", [])
+        for net in (peer.get("remote_networks") or [])
+        if str(net).strip()
+    }
+
+
+def _route_category(route: dict[str, Any], cfg: dict[str, Any], iface: str) -> tuple[str, bool]:
+    target = str(route.get("network") or "")
+    table = str(route.get("table") or "main")
+    device = str(route.get("device") or "")
+    via = str(route.get("via") or "")
+    detected = cfg.get("detected", {})
+    vpn_network = str(detected.get("vpn_network") or "")
+    local_network = str(detected.get("local_network") or "")
+    policy_table = str(detected.get("policy_table") or "")
+    uplink = str(detected.get("uplink_interface") or "")
+    gateway = str(detected.get("gateway") or "")
+    remotes = _route_remote_networks(cfg)
+
+    if target in remotes and device == iface:
+        return "site_to_site", False
+    if policy_table and table == policy_table:
+        if target == "default" and (not gateway or via == gateway):
+            return "server", False
+        if target == vpn_network and device == iface:
+            return "server", False
+        if local_network and target == local_network and (not uplink or device == uplink):
+            return "server", False
+    return "custom", True
+
+
+def _parse_access_rule(command: str) -> dict[str, Any] | None:
+    compact = " ".join(str(command).split())
+    if not re.search(r"\biptables\b", compact) or not re.search(r"\bFORWARD\b", compact):
+        return None
+    action_match = re.search(r"\s-j\s+(ACCEPT|REJECT|DROP)(?:\s|$)", compact)
+    if not action_match:
+        return None
+    # The simple editor intentionally supports only the common FORWARD rule shape.
+    # Interface-specific, stateful, multiport, mark and other advanced rules stay read-only
+    # and are still editable from the raw wg0.conf editor.
+    if re.search(r"\s(?:-i|-o|--sport|--sports|--dports|--sports|-m\s+(?!iprange\b|comment\b)|--state|--ctstate|--mark|--uid-owner)\b", compact):
+        return None
+
+    def grab(pattern: str) -> str:
+        m = re.search(pattern, compact)
+        return m.group(1) if m else ""
+
+    src_range = grab(r"--src-range\s+([^\s]+)")
+    dst_range = grab(r"--dst-range\s+([^\s]+)")
+    source = src_range or grab(r"(?:^|\s)-s\s+([^\s]+)")
+    destination = dst_range or grab(r"(?:^|\s)-d\s+([^\s]+)")
+    protocol = grab(r"(?:^|\s)-p\s+(tcp|udp)(?:\s|$)")
+    dport = grab(r"--dport\s+(\d+(?::\d+)?)")
+    managed_tag = grab(r"--comment\s+(wgtools-protect-[A-Za-z0-9_-]+)")
+
+    # Reject any tokens we do not know how to recreate faithfully.
+    test = compact
+    test = re.sub(r"^.*?iptables\s+(?:-[AI])\s+FORWARD\b", "", test).strip()
+    patterns = [
+        r"(?:^|\s)-m\s+iprange(?=\s|$)",
+        r"(?:^|\s)-m\s+comment(?=\s|$)",
+        r"(?:^|\s)--comment\s+wgtools-protect-[A-Za-z0-9_-]+",
+        r"(?:^|\s)--src-range\s+[^\s]+",
+        r"(?:^|\s)--dst-range\s+[^\s]+",
+        r"(?:^|\s)-s\s+[^\s]+",
+        r"(?:^|\s)-d\s+[^\s]+",
+        r"(?:^|\s)-p\s+(?:tcp|udp)(?=\s|$)",
+        r"(?:^|\s)--dport\s+\d+(?::\d+)?",
+        r"(?:^|\s)-j\s+(?:ACCEPT|REJECT|DROP)(?=\s|$)",
+    ]
+    for pattern in patterns:
+        test = re.sub(pattern, " ", test)
+    if test.strip():
+        return None
+
+    return {
+        "source": source,
+        "destination": destination,
+        "action": action_match.group(1),
+        "protocol": protocol or "any",
+        "destination_port": dport,
+        "managed_tag": managed_tag,
+    }
+
+
+def describe_server_items(cfg: dict[str, Any], iface: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    route_items: list[dict[str, Any]] = []
+    for route in cfg.get("routes", []):
+        item = dict(route)
+        category, editable = _route_category(item, cfg, iface)
+        item["category"] = category
+        item["editable"] = editable
+        item["id"] = hashlib.sha256(str(item.get("command") or "").encode("utf-8")).hexdigest()[:16]
+        route_items.append(item)
+
+    firewall_items: list[dict[str, Any]] = []
+    old_cfg = cfg
+    remote_set = _route_remote_networks(cfg)
+    seen_up: set[str] = set()
+    for row in cfg.get("firewall", []):
+        if row.get("hook") != "PostUp":
+            continue
+        cmd = str(row.get("command") or "")
+        if not cmd or cmd in seen_up:
+            continue
+        seen_up.add(cmd)
+        managed_kind = _managed_hook_kind(cmd, iface, old_cfg, remote_set)
+        access = _parse_access_rule(cmd)
+        if managed_kind in {"forward_from", "forward_to", "nat"}:
+            category = "server"
+            editable = False
+        elif access is not None:
+            category = "access"
+            editable = True
+        else:
+            category = "advanced"
+            editable = False
+        item = {
+            "id": hashlib.sha256(cmd.encode("utf-8")).hexdigest()[:16],
+            "hook": "PostUp",
+            "kind": row.get("kind") or "Firewall",
+            "command": cmd,
+            "category": category,
+            "editable": editable,
+            "access": access,
+        }
+        firewall_items.append(item)
+    return route_items, firewall_items
+
+def build_snapshot(iface: str) -> dict[str, Any]:
+    installed = wg_installed()
+    config_path = WG_DIR / f"{iface}.conf"
+    config_exists = config_path.exists()
+    route_info = default_route_info()
+
+    cfg: dict[str, Any] = {
+        "interface": {"address": None, "listen_port": None, "private_key_set": False, "save_config": None, "post_up": [], "post_down": []},
+        "peers": [],
+        "routes": [],
+        "firewall": [],
+        "detected": {"vpn_network": None, "policy_table": None, "gateway": None, "uplink_interface": None, "local_network": None, "nat_enabled": False, "forward_from_vpn": False, "forward_to_vpn": False},
+    }
+    config_parse_error = None
+    if config_exists:
+        try:
+            cfg = parse_config(read_config_text(iface), iface)
+        except Exception as exc:
+            # A parser edge case must never take down the whole UI.  Keep the
+            # provisioning/status snapshot usable and surface the parse error
+            # separately so the raw configuration can still be inspected.
+            config_parse_error = str(exc)
+
+    dump = wg_dump(iface) if installed else {"running": False, "listen_port": None, "public_key": None, "peers": {}}
+    runtime = dump.get("peers", {})
+    peers: list[dict[str, Any]] = []
+    for peer in cfg.get("peers", []):
+        merged = dict(peer)
+        live = runtime.get(peer.get("public_key"), {})
+        merged.update(live)
+        pub = peer.get("public_key") or ""
+        meta = load_client_meta(pub) if pub else None
+        merged["managed"] = bool(meta and meta.get("private_key"))
+        if meta:
+            merged["client_endpoint"] = meta.get("endpoint")
+            merged["client_allowed_ips"] = meta.get("client_allowed_ips", [])
+            merged["protect_local_networks"] = bool(meta.get("protect_local_networks"))
+            merged["client_dns"] = meta.get("dns", [])
+        peers.append(merged)
+
+    next_free = next_free_address(cfg) if config_exists else None
+
+    sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
+    rc, out, _ = run([sysctl, "-n", "net.ipv4.ip_forward"])
+    system = {
+        "ip_forwarding": rc == 0 and out.strip() == "1",
+        **route_info,
+    }
+    metrics = system_metrics(cfg.get("detected", {}).get("uplink_interface") or route_info.get("default_uplink"))
+
+    if not installed:
+        server_state = "not_installed"
+    elif not config_exists:
+        server_state = "not_configured"
+    elif dump.get("running"):
+        server_state = "running"
+    else:
+        server_state = "stopped"
+
+    route_items, firewall_items = describe_server_items(cfg, iface) if config_exists and not config_parse_error else ([], [])
+    diagnostic_items = diagnostics(iface, cfg if config_exists else None, dump if installed else None)
+    if config_parse_error:
+        diagnostic_items.insert(2, {
+            "label": "Configuration parse",
+            "ok": False,
+            "detail": config_parse_error,
+        })
+
+    return {
+        "ok": True,
+        "timestamp": int(time.time()),
+        "interface": iface,
+        "running": bool(dump.get("running")),
+        "listen_port": dump.get("listen_port"),
+        "public_key": dump.get("public_key"),
+        "config": cfg,
+        "route_items": route_items,
+        "firewall_items": firewall_items,
+        "peers": peers,
+        "next_free_address": next_free,
+        "system": system,
+        "metrics": metrics,
+        "backups": backup_info(iface),
+        "wireguard": {
+            "installed": installed,
+            "config_exists": config_exists,
+            "config_path": str(config_path),
+            "config_error": config_parse_error,
+            "state": server_state,
+        },
+        "diagnostics": diagnostic_items,
+    }
+
+
+def require_valid_iface(iface: str) -> None:
+    if not ALLOWED_IFACE_RE.fullmatch(iface):
+        raise ValueError("Invalid WireGuard interface name")
+
+
+def install_wireguard() -> dict[str, Any]:
+    if wg_installed():
+        return {"ok": True, "changed": False, "message": "WireGuard is already installed"}
+
+    apt = shutil.which("apt-get")
+    if not apt:
+        raise RuntimeError("apt-get was not found; automatic installation is supported on Debian/Ubuntu systems")
+
+    rc, out, err = run([apt, "update"], timeout=180)
+    if rc != 0:
+        raise RuntimeError(f"apt-get update failed: {(err or out)[-1600:]}")
+
+    rc, out, err = run([apt, "install", "-y", "wireguard", "iptables", "iproute2"], timeout=240)
+    if rc != 0:
+        raise RuntimeError(f"WireGuard installation failed: {(err or out)[-2000:]}")
+    if not wg_installed():
+        raise RuntimeError("Package installation completed, but wg/wg-quick are still unavailable")
+    return {"ok": True, "changed": True, "message": "WireGuard installed successfully"}
+
+
+def validate_server_payload(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    require_valid_iface(iface)
+
+    network_raw = str(payload.get("vpn_network", "")).strip()
+    try:
+        network = ipaddress.ip_network(network_raw, strict=True)
+    except ValueError as exc:
+        raise ValueError("VPN network must be a valid IPv4 network such as 10.77.0.0/24") from exc
+    if network.version != 4:
+        raise ValueError("Only IPv4 VPN networks are supported in this version")
+    if network.prefixlen > 30:
+        raise ValueError("VPN network must contain at least two usable addresses")
+
+    address_raw = str(payload.get("server_address", "")).strip()
+    if not address_raw:
+        try:
+            first_host = next(network.hosts())
+        except StopIteration as exc:
+            raise ValueError("VPN network has no usable host addresses") from exc
+        server_iface = ipaddress.ip_interface(f"{first_host}/{network.prefixlen}")
+    else:
+        try:
+            server_iface = ipaddress.ip_interface(address_raw)
+        except ValueError as exc:
+            raise ValueError("Server address must include a prefix, for example 10.77.0.1/24") from exc
+        if server_iface.version != 4 or server_iface.ip not in network or server_iface.network != network:
+            raise ValueError("Server address must belong to the selected VPN network and use the same prefix")
+        if server_iface.ip == network.network_address or server_iface.ip == network.broadcast_address:
+            raise ValueError("Server address cannot be the network or broadcast address")
+
+    try:
+        listen_port = int(payload.get("listen_port", 51820))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Listen port must be a number") from exc
+    if not 1 <= listen_port <= 65535:
+        raise ValueError("Listen port must be between 1 and 65535")
+
+    uplink = str(payload.get("uplink_interface", "")).strip()
+    if not uplink or not ALLOWED_IFACE_RE.fullmatch(uplink):
+        raise ValueError("A valid uplink interface is required")
+    if not (Path("/sys/class/net") / uplink).exists():
+        raise ValueError(f"Network interface {uplink} does not exist")
+
+    nat_enabled = bool(payload.get("nat_enabled", True))
+    ip_forwarding = bool(payload.get("ip_forwarding", True))
+
+    table_raw = str(payload.get("policy_table", "")).strip()
+    policy_table: int | None = None
+    if table_raw:
+        try:
+            policy_table = int(table_raw)
+        except ValueError as exc:
+            raise ValueError("Policy routing table must be a number") from exc
+        if not 1 <= policy_table <= 32765:
+            raise ValueError("Policy routing table must be between 1 and 32765")
+
+    gateway_raw = str(payload.get("gateway", "")).strip()
+    gateway = None
+    if gateway_raw:
+        try:
+            gateway = str(ipaddress.ip_address(gateway_raw))
+        except ValueError as exc:
+            raise ValueError("Gateway must be a valid IPv4 address") from exc
+    if policy_table is not None and not gateway:
+        raise ValueError("Gateway is required when policy routing is enabled")
+
+    local_raw = str(payload.get("local_network", "")).strip()
+    local_network = None
+    if local_raw:
+        try:
+            local = ipaddress.ip_network(local_raw, strict=True)
+        except ValueError as exc:
+            raise ValueError("Local network must be a valid IPv4 network") from exc
+        if local.version != 4:
+            raise ValueError("Only IPv4 local networks are supported")
+        local_network = str(local)
+
+    return {
+        "network": str(network),
+        "server_address": str(server_iface),
+        "listen_port": listen_port,
+        "uplink_interface": uplink,
+        "nat_enabled": nat_enabled,
+        "ip_forwarding": ip_forwarding,
+        "policy_table": policy_table,
+        "gateway": gateway,
+        "local_network": local_network,
+    }
+
+
+def generate_private_key() -> str:
+    wg = shutil.which("wg")
+    if not wg:
+        raise RuntimeError("WireGuard is not installed")
+    rc, out, err = run([wg, "genkey"])
+    if rc != 0 or not out:
+        raise RuntimeError(err or "Failed to generate WireGuard private key")
+    return out.strip()
+
+
+def private_to_public(private_key: str) -> str | None:
+    wg = shutil.which("wg")
+    if not wg:
+        return None
+    rc, out, _ = run([wg, "pubkey"], input_text=private_key + "\n")
+    return out.strip() if rc == 0 and out else None
+
+
+def create_server(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not wg_installed():
+        raise RuntimeError("WireGuard is not installed")
+
+    config_path = WG_DIR / f"{iface}.conf"
+    if config_path.exists():
+        raise RuntimeError(f"{config_path} already exists; WGTools will not overwrite an existing server configuration")
+
+    settings = validate_server_payload(iface, payload)
+    private_key = generate_private_key()
+    public_key = private_to_public(private_key)
+    network = settings["network"]
+    uplink = settings["uplink_interface"]
+    table = settings["policy_table"]
+    gateway = settings["gateway"]
+    local_network = settings["local_network"]
+
+    post_up: list[str] = []
+    post_down: list[str] = []
+
+    if settings["ip_forwarding"]:
+        post_up.append("sysctl -w net.ipv4.ip_forward=1")
+
+    if table is not None:
+        post_up.append(f"ip rule add from {network} table {table}")
+        post_down.append(f"ip rule del from {network} table {table} 2>/dev/null || true")
+        post_up.append(f"ip route add default via {gateway} dev {uplink} table {table}")
+        post_down.append(f"ip route del default via {gateway} dev {uplink} table {table} 2>/dev/null || true")
+        if local_network:
+            post_up.append(f"ip route add {local_network} dev {uplink} table {table}")
+            post_down.append(f"ip route del {local_network} dev {uplink} table {table} 2>/dev/null || true")
+        post_up.append(f"ip route replace {network} dev {iface} table {table}")
+        post_down.append(f"ip route del {network} dev {iface} table {table} 2>/dev/null || true")
+
+    post_up.append(f"iptables -A FORWARD -i {iface} -j ACCEPT")
+    post_down.append(f"iptables -D FORWARD -i {iface} -j ACCEPT 2>/dev/null || true")
+    post_up.append(f"iptables -A FORWARD -o {iface} -j ACCEPT")
+    post_down.append(f"iptables -D FORWARD -o {iface} -j ACCEPT 2>/dev/null || true")
+
+    if settings["nat_enabled"]:
+        post_up.append(f"iptables -t nat -A POSTROUTING -s {network} -o {uplink} -j MASQUERADE")
+        post_down.append(f"iptables -t nat -D POSTROUTING -s {network} -o {uplink} -j MASQUERADE 2>/dev/null || true")
+
+    lines = [
+        "[Interface]",
+        f"Address = {settings['server_address']}",
+        f"ListenPort = {settings['listen_port']}",
+        f"PrivateKey = {private_key}",
+        "SaveConfig = false",
+        "",
+    ]
+    lines.extend(f"PostUp = {cmd}" for cmd in post_up)
+    if post_down:
+        lines.append("")
+        lines.extend(f"PostDown = {cmd}" for cmd in post_down)
+    lines.append("")
+    config_text = "\n".join(lines)
+
+    WG_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(WG_DIR, 0o700)
+    tmp = WG_DIR / f".{iface}.conf.tmp"
+    tmp.write_text(config_text, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, config_path)
+    os.chmod(config_path, 0o600)
+
+    if settings["ip_forwarding"]:
+        sysctl_file = Path("/etc/sysctl.d/99-wgtools-wireguard.conf")
+        sysctl_file.write_text("net.ipv4.ip_forward=1\n", encoding="utf-8")
+        os.chmod(sysctl_file, 0o644)
+        sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
+        run([sysctl, "-w", "net.ipv4.ip_forward=1"])
+
+    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    rc, out, err = run([systemctl, "enable", "--now", f"wg-quick@{iface}.service"], timeout=30)
+    if rc != 0:
+        run([systemctl, "disable", "--now", f"wg-quick@{iface}.service"], timeout=15)
+        failed_path = WG_DIR / f"{iface}.failed-{time.strftime('%Y%m%d-%H%M%S')}.conf"
+        try:
+            os.replace(config_path, failed_path)
+        except OSError:
+            failed_path = config_path
+        raise RuntimeError(f"wg-quick failed to start. Generated configuration was preserved as {failed_path}. Detail: {(err or out)[-1200:]}")
+
+    dump = wg_dump(iface)
+    if not dump.get("running"):
+        raise RuntimeError("wg-quick started without an error, but the WireGuard interface is not visible in wg show")
+
+    return {
+        "ok": True,
+        "message": "WireGuard server created and started",
+        "interface": iface,
+        "config_path": str(config_path),
+        "public_key": public_key,
+        "server": settings,
+    }
+
+
+
+def client_meta_path(public_key: str) -> Path:
+    digest = hashlib.sha256(public_key.encode("utf-8")).hexdigest()
+    return CLIENT_DIR / f"{digest}.json"
+
+
+def load_client_meta(public_key: str) -> dict[str, Any] | None:
+    if not public_key:
+        return None
+    path = client_meta_path(public_key)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and data.get("public_key") == public_key else None
+    except Exception:
+        return None
+
+
+def save_client_meta(meta: dict[str, Any]) -> None:
+    CLIENT_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CLIENT_DIR, 0o700)
+    path = client_meta_path(str(meta["public_key"]))
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def delete_client_meta(public_key: str) -> None:
+    path = client_meta_path(public_key)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def iter_client_metas() -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    if not CLIENT_DIR.exists():
+        return result
+    for path in sorted(CLIENT_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("public_key"):
+                result.append(data)
+        except Exception:
+            continue
+    return result
+
+
+def client_policy_tag(public_key: str) -> str:
+    return "wgtools-protect-" + hashlib.sha256(public_key.encode("utf-8")).hexdigest()[:12]
+
+
+def protected_networks(cfg: dict[str, Any]) -> list[str]:
+    values: list[str] = []
+    local = str(cfg.get("detected", {}).get("local_network") or default_route_info().get("local_network") or "").strip()
+    if local:
+        values.append(local)
+    values.extend(sorted(_route_remote_networks(cfg)))
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+        except ValueError:
+            continue
+        if net.version != 4:
+            continue
+        value = str(net)
+        if value not in seen:
+            seen.add(value)
+            result.append(value)
+    return result
+
+
+def _policy_exclusions(meta: dict[str, Any]) -> set[str]:
+    result: set[str] = set()
+    for raw in meta.get("protect_local_exclusions") or []:
+        try:
+            net = ipaddress.ip_network(str(raw).strip(), strict=False)
+        except ValueError:
+            continue
+        if net.version == 4:
+            result.add(str(net))
+    return result
+
+
+def _set_policy_exclusion_by_tag(tag: str, destination: str) -> dict[str, Any] | None:
+    meta = find_policy_meta_by_tag(tag)
+    if not meta:
+        return None
+    old_meta = dict(meta)
+    try:
+        network = ipaddress.ip_network(str(destination).strip(), strict=False)
+    except ValueError as exc:
+        raise ValueError("Managed policy destination is not a valid IPv4 network") from exc
+    exclusions = _policy_exclusions(meta)
+    exclusions.add(str(network))
+    meta["protect_local_exclusions"] = sorted(exclusions)
+    meta["updated_at"] = int(time.time())
+    save_client_meta(meta)
+    return old_meta
+
+
+def managed_policy_commands(public_key: str, vpn_address: str, networks: list[str]) -> tuple[list[str], list[str]]:
+    tag = client_policy_tag(public_key)
+    # Client tunnel addresses are /32 in WGTools. Preserve the exact address so
+    # the policy follows only this peer.
+    source = vpn_address
+    up: list[str] = []
+    down: list[str] = []
+    for network in networks:
+        cmd = f"iptables -I FORWARD -s {source} -d {network} -m comment --comment {tag} -j REJECT"
+        up.append(cmd)
+        down.append(cmd.replace("iptables -I FORWARD", "iptables -D FORWARD", 1) + " 2>/dev/null || true")
+    return up, down
+
+
+def _managed_policy_hook_commands(text: str) -> tuple[list[str], list[str]]:
+    up: list[str] = []
+    down: list[str] = []
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        if "=" not in raw:
+            continue
+        key, value = [x.strip() for x in raw.split("=", 1)]
+        if "--comment wgtools-protect-" not in value:
+            continue
+        if key.lower() == "postup":
+            up.append(value)
+        elif key.lower() == "postdown":
+            down.append(value)
+    return up, down
+
+
+def sync_managed_client_policies(text: str, iface: str) -> str:
+    old_up, old_down = _managed_policy_hook_commands(text)
+    if old_up or old_down:
+        text = _edit_interface_hooks(text, old_up, old_down, [], [])
+    cfg = parse_config(text, iface)
+    networks = protected_networks(cfg)
+    peers = {str(p.get("public_key") or ""): p for p in cfg.get("peers", [])}
+    add_up: list[str] = []
+    add_down: list[str] = []
+    for meta in iter_client_metas():
+        if not meta.get("protect_local_networks"):
+            continue
+        public_key = str(meta.get("public_key") or "")
+        peer = peers.get(public_key)
+        if not peer:
+            continue
+        vpn_address = str(peer.get("vpn_address") or meta.get("vpn_address") or "").strip()
+        if not vpn_address:
+            continue
+        exclusions = _policy_exclusions(meta)
+        effective_networks = [network for network in networks if network not in exclusions]
+        up, down = managed_policy_commands(public_key, vpn_address, effective_networks)
+        add_up.extend(up)
+        add_down.extend(down)
+    if add_up or add_down:
+        text = _edit_interface_hooks(text, [], [], add_up, add_down)
+    return text
+
+
+def detach_managed_policy(text: str, tag: str) -> str:
+    if not tag:
+        return text
+    lines = []
+    marker = f"--comment {tag}"
+    for raw in text.splitlines():
+        if marker in raw:
+            raw = raw.replace(f" -m comment --comment {tag}", "")
+        lines.append(raw)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def find_policy_meta_by_tag(tag: str) -> dict[str, Any] | None:
+    if not tag:
+        return None
+    for meta in iter_client_metas():
+        if client_policy_tag(str(meta.get("public_key") or "")) == tag:
+            return meta
+    return None
+
+
+def disable_policy_by_tag(tag: str) -> dict[str, Any] | None:
+    meta = find_policy_meta_by_tag(tag)
+    if not meta:
+        return None
+    old_meta = dict(meta)
+    meta["protect_local_networks"] = False
+    meta["updated_at"] = int(time.time())
+    save_client_meta(meta)
+    return old_meta
+
+
+def next_free_address(cfg: dict[str, Any]) -> str | None:
+    vpn_network = cfg.get("detected", {}).get("vpn_network")
+    if not vpn_network:
+        return None
+    try:
+        network = ipaddress.ip_network(vpn_network, strict=True)
+    except ValueError:
+        return None
+    if network.version != 4:
+        return None
+    used: set[ipaddress.IPv4Address] = set()
+    address = cfg.get("interface", {}).get("address")
+    if address:
+        for raw in str(address).split(","):
+            try:
+                used.add(ipaddress.ip_interface(raw.strip()).ip)
+            except ValueError:
+                pass
+    for peer in cfg.get("peers", []):
+        raw = peer.get("vpn_address")
+        if raw:
+            try:
+                used.add(ipaddress.ip_interface(raw).ip)
+            except ValueError:
+                pass
+    # Keep this bounded even if somebody configured a very large VPN network.
+    for idx, host in enumerate(network.hosts()):
+        if idx > 65535:
+            break
+        if host not in used:
+            return f"{host}/32"
+    return None
+
+
+def normalize_name(value: Any) -> str:
+    name = str(value or "").strip()
+    if not name or len(name) > 64:
+        raise ValueError("Client name must be between 1 and 64 characters")
+    if any(ord(ch) < 32 for ch in name) or "\n" in name or "\r" in name:
+        raise ValueError("Client name contains unsupported control characters")
+    return name
+
+
+def normalize_networks(value: Any, label: str, allow_empty: bool = True) -> list[str]:
+    if value is None:
+        items: list[Any] = []
+    elif isinstance(value, str):
+        items = [x.strip() for x in re.split(r"[,\n]+", value) if x.strip()]
+    elif isinstance(value, list):
+        items = value
+    else:
+        raise ValueError(f"{label} must be a list of networks")
+    result: list[str] = []
+    for raw in items:
+        try:
+            net = ipaddress.ip_network(str(raw).strip(), strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Invalid network in {label}: {raw}") from exc
+        if net.version != 4:
+            raise ValueError(f"Only IPv4 networks are supported in {label}")
+        canonical = str(net)
+        if canonical not in result:
+            result.append(canonical)
+    if not allow_empty and not result:
+        raise ValueError(f"{label} cannot be empty")
+    return result
+
+
+def normalize_dns(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items = [x.strip() for x in value.split(",") if x.strip()]
+    elif isinstance(value, list):
+        items = [str(x).strip() for x in value if str(x).strip()]
+    else:
+        raise ValueError("DNS must be a comma-separated list of IP addresses")
+    result: list[str] = []
+    for raw in items:
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid DNS address: {raw}") from exc
+        if ip.version != 4:
+            raise ValueError("Only IPv4 DNS addresses are supported in this version")
+        text = str(ip)
+        if text not in result:
+            result.append(text)
+    return result
+
+
+def validate_client_payload(iface: str, payload: dict[str, Any], existing_public_key: str | None = None) -> dict[str, Any]:
+    require_valid_iface(iface)
+    config_path = WG_DIR / f"{iface}.conf"
+    if not config_path.exists():
+        raise RuntimeError("WireGuard server is not configured")
+    cfg = parse_config(read_config_text(iface), iface)
+    vpn_raw = cfg.get("detected", {}).get("vpn_network")
+    if not vpn_raw:
+        raise RuntimeError("WGTools could not determine the VPN network from the server configuration")
+    vpn_network = ipaddress.ip_network(vpn_raw, strict=True)
+
+    name = normalize_name(payload.get("name"))
+    client_type = str(payload.get("type", "client")).strip().lower()
+    if client_type not in {"client", "site_to_site"}:
+        raise ValueError("Client type must be client or site_to_site")
+
+    address_raw = str(payload.get("vpn_address", "")).strip()
+    if not address_raw:
+        address_raw = next_free_address(cfg) or ""
+    try:
+        addr_iface = ipaddress.ip_interface(address_raw)
+    except ValueError as exc:
+        raise ValueError("VPN address must be a valid IPv4 address such as 10.77.0.10/32") from exc
+    if addr_iface.version != 4 or addr_iface.ip not in vpn_network:
+        raise ValueError("VPN address must belong to the configured VPN network")
+    if addr_iface.ip in {vpn_network.network_address, vpn_network.broadcast_address}:
+        raise ValueError("VPN address cannot be the network or broadcast address")
+    vpn_address = f"{addr_iface.ip}/32"
+
+    server_address = cfg.get("interface", {}).get("address")
+    if server_address:
+        try:
+            server_ip = ipaddress.ip_interface(str(server_address).split(",")[0].strip()).ip
+            if addr_iface.ip == server_ip:
+                raise ValueError("VPN address is already used by the WireGuard server")
+        except ValueError as exc:
+            if str(exc).startswith("VPN address"):
+                raise
+
+    remote_networks = normalize_networks(payload.get("remote_networks", []), "Remote networks", allow_empty=True)
+    if client_type == "client" and remote_networks:
+        client_type = "site_to_site"
+
+    try:
+        keepalive = int(payload.get("persistent_keepalive", 25))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Persistent keepalive must be a number") from exc
+    if not 0 <= keepalive <= 65535:
+        raise ValueError("Persistent keepalive must be between 0 and 65535")
+
+    endpoint = str(payload.get("endpoint", "")).strip()
+    if endpoint and (len(endpoint) > 255 or any(ch.isspace() for ch in endpoint)):
+        raise ValueError("Endpoint must be a host or IP with optional port and no spaces")
+    if endpoint and ":" not in endpoint:
+        port = cfg.get("interface", {}).get("listen_port") or 51820
+        endpoint = f"{endpoint}:{port}"
+
+    client_allowed_ips = normalize_networks(payload.get("client_allowed_ips", []), "Client routes", allow_empty=existing_public_key is not None)
+    protect_local_networks = bool(payload.get("protect_local_networks")) and client_type == "client"
+    if protect_local_networks:
+        client_allowed_ips = ["0.0.0.0/0"]
+    dns = normalize_dns(payload.get("dns", []))
+
+    candidate_server_allowed = [vpn_address] + remote_networks
+    for peer in cfg.get("peers", []):
+        pub = peer.get("public_key")
+        if existing_public_key and pub == existing_public_key:
+            continue
+        for used_raw in peer.get("allowed_ips", []):
+            try:
+                used = ipaddress.ip_network(used_raw, strict=False)
+            except ValueError:
+                continue
+            for candidate_raw in candidate_server_allowed:
+                candidate = ipaddress.ip_network(candidate_raw, strict=False)
+                if candidate.overlaps(used):
+                    raise ValueError(f"Address/network {candidate} overlaps with peer {peer.get('name') or pub}")
+
+    return {
+        "name": name,
+        "type": client_type,
+        "vpn_address": vpn_address,
+        "remote_networks": remote_networks,
+        "persistent_keepalive": keepalive,
+        "endpoint": endpoint,
+        "client_allowed_ips": client_allowed_ips,
+        "protect_local_networks": protect_local_networks,
+        "dns": dns,
+        "cfg": cfg,
+    }
+
+
+def peer_block(name: str, public_key: str, allowed_ips: list[str], keepalive: int) -> str:
+    lines = [
+        f"# ---{name}---",
+        "",
+        "[Peer]",
+        f"PublicKey = {public_key}",
+        f"AllowedIPs = {','.join(allowed_ips)}",
+    ]
+    if keepalive:
+        lines.append(f"PersistentKeepalive = {keepalive}")
+    return "\n".join(lines)
+
+
+def peer_block_spans(text: str) -> list[dict[str, Any]]:
+    lines = text.splitlines()
+    section_starts = [i for i, line in enumerate(lines) if line.strip().lower() == "[peer]"]
+    block_starts: list[int] = []
+    for section_start in section_starts:
+        block_start = section_start
+        j = section_start - 1
+        while j >= 0 and not lines[j].strip():
+            j -= 1
+        if j >= 0 and parse_comment_name(lines[j]) is not None:
+            block_start = j
+        block_starts.append(block_start)
+
+    spans: list[dict[str, Any]] = []
+    for pos, section_start in enumerate(section_starts):
+        block_start = block_starts[pos]
+        block_end = block_starts[pos + 1] if pos + 1 < len(block_starts) else len(lines)
+        public_key = None
+        for line in lines[section_start + 1:block_end]:
+            if "=" not in line:
+                continue
+            key, value = [x.strip() for x in line.split("=", 1)]
+            if key.lower() == "publickey":
+                public_key = value
+                break
+        spans.append({"start": block_start, "end": block_end, "section_start": section_start, "public_key": public_key})
+    return spans
+
+
+def find_peer_span(text: str, public_key: str) -> tuple[int, int] | None:
+    for span in peer_block_spans(text):
+        if span.get("public_key") == public_key:
+            return int(span["start"]), int(span["end"])
+    return None
+
+
+def replace_peer_block(text: str, public_key: str, replacement: str | None) -> str:
+    span = find_peer_span(text, public_key)
+    if span is None:
+        raise ValueError("Peer was not found in the server configuration")
+    lines = text.splitlines()
+    start, end = span
+    new_lines = lines[:start]
+    if replacement:
+        if new_lines and new_lines[-1].strip():
+            new_lines.append("")
+        new_lines.extend(replacement.splitlines())
+        new_lines.append("")
+    new_lines.extend(lines[end:])
+    result = "\n".join(new_lines).strip() + "\n"
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result
+
+
+def append_peer_block(text: str, block: str) -> str:
+    return text.rstrip() + "\n\n" + block.strip() + "\n"
+
+
+def update_route_hooks(text: str, iface: str, remove_networks: list[str], add_networks: list[str], policy_table: str | int | None) -> str:
+    remove = set(remove_networks)
+    lines = text.splitlines()
+    spans = peer_block_spans(text)
+    first_peer = int(spans[0]["start"]) if spans else len(lines)
+    interface_lines = lines[:first_peer]
+    peer_lines = lines[first_peer:]
+
+    def route_network_from_hook(line: str) -> str | None:
+        if "=" not in line:
+            return None
+        key, cmd = [x.strip() for x in line.split("=", 1)]
+        if key.lower() not in {"postup", "postdown"}:
+            return None
+        m = re.search(r"\bip\s+route\s+(?:add|replace|del)\s+(\S+)\s+dev\s+" + re.escape(iface) + r"(?:\s+table\s+\d+)?\b", cmd)
+        return m.group(1) if m else None
+
+    cleaned: list[str] = []
+    for line in interface_lines:
+        net = route_network_from_hook(line)
+        if net and net in remove:
+            continue
+        cleaned.append(line)
+
+    existing = set()
+    for line in cleaned:
+        net = route_network_from_hook(line)
+        if net:
+            existing.add((line.split("=", 1)[0].strip().lower(), net, "table" in line))
+
+    additions: list[str] = []
+    for net in add_networks:
+        if policy_table:
+            if ("postup", net, True) not in existing:
+                additions.append(f"PostUp = ip route add {net} dev {iface} table {policy_table}")
+            if ("postdown", net, True) not in existing:
+                additions.append(f"PostDown = ip route del {net} dev {iface} table {policy_table} 2>/dev/null || true")
+        if ("postup", net, False) not in existing:
+            additions.append(f"PostUp = ip route replace {net} dev {iface}")
+        if ("postdown", net, False) not in existing:
+            additions.append(f"PostDown = ip route del {net} dev {iface} 2>/dev/null || true")
+
+    while cleaned and not cleaned[-1].strip():
+        cleaned.pop()
+    if additions:
+        cleaned.append("")
+        cleaned.extend(additions)
+    if peer_lines:
+        cleaned.append("")
+        cleaned.extend(peer_lines)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned).strip() + "\n")
+
+
+def make_backup(iface: str, config_path: Path) -> Path:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(BACKUP_DIR, 0o700)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = BACKUP_DIR / f"{iface}-{stamp}-{time.time_ns() % 1000000:06d}.conf"
+    shutil.copy2(config_path, path)
+    os.chmod(path, 0o600)
+    files = sorted(BACKUP_DIR.glob(f"{iface}-*.conf"), key=lambda x: x.stat().st_mtime, reverse=True)
+    for stale in files[backup_retention():]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    return path
+
+
+def validate_config_file(path: Path) -> str:
+    wg_quick = shutil.which("wg-quick")
+    if not wg_quick:
+        raise RuntimeError("wg-quick is not installed")
+    rc, out, err = run([wg_quick, "strip", str(path)], timeout=12)
+    if rc != 0 or not out.strip():
+        raise RuntimeError(f"WireGuard configuration validation failed: {err or out}")
+    return out + "\n"
+
+
+def sync_runtime(iface: str, config_path: Path) -> None:
+    dump = wg_dump(iface)
+    if not dump.get("running"):
+        return
+    stripped = validate_config_file(config_path)
+    sync_path = Path(f"/run/wgtools-{iface}.sync.conf")
+    sync_path.write_text(stripped, encoding="utf-8")
+    os.chmod(sync_path, 0o600)
+    wg = shutil.which("wg")
+    if not wg:
+        raise RuntimeError("wg is not installed")
+    rc, out, err = run([wg, "syncconf", iface, str(sync_path)], timeout=12)
+    try:
+        sync_path.unlink()
+    except FileNotFoundError:
+        pass
+    if rc != 0:
+        raise RuntimeError(f"wg syncconf failed: {err or out}")
+
+
+def apply_remote_routes(iface: str, remove_networks: list[str], add_networks: list[str], policy_table: str | int | None) -> None:
+    if not wg_dump(iface).get("running"):
+        return
+    ip = shutil.which("ip") or "/usr/sbin/ip"
+    for net in remove_networks:
+        run([ip, "route", "del", net, "dev", iface], timeout=5)
+        if policy_table:
+            run([ip, "route", "del", net, "dev", iface, "table", str(policy_table)], timeout=5)
+    for net in add_networks:
+        rc, out, err = run([ip, "route", "replace", net, "dev", iface], timeout=5)
+        if rc != 0:
+            raise RuntimeError(f"Failed to install route {net}: {err or out}")
+        if policy_table:
+            rc, out, err = run([ip, "route", "replace", net, "dev", iface, "table", str(policy_table)], timeout=5)
+            if rc != 0:
+                raise RuntimeError(f"Failed to install route {net} in table {policy_table}: {err or out}")
+
+
+def _managed_runtime_rule(command: str) -> tuple[str, str, str, str] | None:
+    compact = " ".join(str(command).split())
+    match = re.fullmatch(
+        r"iptables -I FORWARD -s ([^\s]+) -d ([^\s]+) -m comment --comment (wgtools-protect-[A-Za-z0-9_-]+) -j (REJECT|DROP|ACCEPT)",
+        compact,
+    )
+    if not match:
+        return None
+    return match.group(1), match.group(2), match.group(3), match.group(4)
+
+
+def _apply_managed_policy_runtime_diff(old_text: str, new_text: str) -> None:
+    # Reconcile the live FORWARD chain against the *new* config instead of
+    # trusting only the old/new file diff. This also heals tagged rules left in
+    # RAM by older WGTools versions or interrupted operations.
+    new_up, _ = _managed_policy_hook_commands(new_text)
+    desired: dict[tuple[str, str, str, str], str] = {}
+    for command in new_up:
+        parsed = _managed_runtime_rule(command)
+        if not parsed:
+            raise RuntimeError(f"Unsupported WGTools-managed firewall rule: {command}")
+        desired[parsed] = command
+
+    iptables = shutil.which("iptables") or "/usr/sbin/iptables"
+
+    def args_for_spec(spec: tuple[str, str, str, str], operation: str) -> list[str]:
+        source, destination, tag, action = spec
+        return [iptables, operation, "FORWARD", "-s", source, "-d", destination, "-m", "comment", "--comment", tag, "-j", action]
+
+    def remove_all(spec: tuple[str, str, str, str]) -> int:
+        removed = 0
+        # Duplicates can exist after upgrades from older versions. Remove every
+        # exact copy, not just the first one. Cap the loop as a safety guard.
+        for _ in range(128):
+            rc, _, _ = run(args_for_spec(spec, "-C"), timeout=8)
+            if rc != 0:
+                break
+            rc, out, err = run(args_for_spec(spec, "-D"), timeout=8)
+            if rc != 0:
+                raise RuntimeError(f"Failed to remove stale WGTools client firewall policy: {err or out}")
+            removed += 1
+        return removed
+
+    # Read all WGTools-tagged rules currently active in FORWARD. iptables -S is
+    # preferred because it preserves the exact match modules and comments.
+    rc, out, err = run([iptables, "-S", "FORWARD"], timeout=8)
+    if rc != 0:
+        raise RuntimeError(f"Failed to inspect live firewall rules: {err or out}")
+    current_specs: list[tuple[str, str, str, str]] = []
+    for raw in out.splitlines():
+        line = " ".join(raw.split())
+        if "wgtools-protect-" not in line:
+            continue
+        try:
+            tokens = shlex.split(raw)
+            if len(tokens) < 4 or tokens[0:2] != ["-A", "FORWARD"]:
+                raise ValueError("not a FORWARD append rule")
+            source = tokens[tokens.index("-s") + 1]
+            destination = tokens[tokens.index("-d") + 1]
+            tag = tokens[tokens.index("--comment") + 1]
+            action = tokens[tokens.index("-j") + 1]
+            if not tag.startswith("wgtools-protect-") or action not in {"REJECT", "DROP", "ACCEPT"}:
+                raise ValueError("unexpected WGTools rule shape")
+        except (ValueError, IndexError) as exc:
+            # A WGTools tag with an unexpected shape should never be silently
+            # ignored: it could otherwise keep blocking traffic forever.
+            raise RuntimeError(f"Unsupported live WGTools firewall rule: {line}") from exc
+        current_specs.append((source, destination, tag, action))
+
+    # Normalize /32 forms because iptables -S may print 10.77.0.10/32 while the
+    # config command may contain 10.77.0.10.
+    def normalize_spec(spec: tuple[str, str, str, str]) -> tuple[str, str, str, str]:
+        source, destination, tag, action = spec
+        try:
+            source = str(ipaddress.ip_network(source, strict=False)) if "/" in source else str(ipaddress.ip_address(source)) + "/32"
+        except ValueError:
+            pass
+        try:
+            destination = str(ipaddress.ip_network(destination, strict=False))
+        except ValueError:
+            pass
+        return source, destination, tag, action
+
+    desired_norm = {normalize_spec(spec): spec for spec in desired}
+    current_norm: dict[tuple[str, str, str, str], list[tuple[str, str, str, str]]] = {}
+    for spec in current_specs:
+        current_norm.setdefault(normalize_spec(spec), []).append(spec)
+
+    # Remove every stale tagged rule and collapse duplicates of desired rules to
+    # exactly one live copy.
+    for norm, specs in list(current_norm.items()):
+        if norm not in desired_norm:
+            for spec in specs:
+                remove_all(spec)
+            continue
+        # Keep one desired rule. If duplicate copies exist, remove all and add
+        # back one below; this is simpler and deterministic.
+        if len(specs) > 1:
+            for spec in specs:
+                remove_all(spec)
+            current_norm.pop(norm, None)
+
+    added: list[tuple[str, str, str, str]] = []
+    try:
+        for norm, desired_spec in desired_norm.items():
+            # Re-check live state after cleanup.
+            rc, _, _ = run(args_for_spec(desired_spec, "-C"), timeout=8)
+            if rc == 0:
+                continue
+            rc, out, err = run(args_for_spec(desired_spec, "-I"), timeout=8)
+            if rc != 0:
+                raise RuntimeError(f"Failed to apply WGTools client firewall policy: {err or out}")
+            added.append(desired_spec)
+    except Exception:
+        for spec in reversed(added):
+            run(args_for_spec(spec, "-D"), timeout=8)
+        raise
+
+
+def write_config_transaction(iface: str, new_text: str, remove_routes: list[str], add_routes: list[str], policy_table: str | int | None) -> Path:
+    config_path = WG_DIR / f"{iface}.conf"
+    old_text = config_path.read_text(encoding="utf-8", errors="strict")
+    backup = make_backup(iface, config_path)
+    validate_dir = Path("/run/wgtools-validate")
+    validate_dir.mkdir(parents=True, exist_ok=True)
+    validate_path = validate_dir / f"{iface}.conf"
+    validate_path.write_text(new_text, encoding="utf-8")
+    os.chmod(validate_path, 0o600)
+    try:
+        validate_config_file(validate_path)
+        tmp = WG_DIR / f".{iface}.conf.wgtools.tmp"
+        tmp.write_text(new_text, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, config_path)
+        os.chmod(config_path, 0o600)
+        try:
+            sync_runtime(iface, config_path)
+            apply_remote_routes(iface, remove_routes, add_routes, policy_table)
+            _apply_managed_policy_runtime_diff(old_text, new_text)
+        except Exception:
+            shutil.copy2(backup, config_path)
+            os.chmod(config_path, 0o600)
+            try:
+                sync_runtime(iface, config_path)
+                apply_remote_routes(iface, add_routes, remove_routes, policy_table)
+                _apply_managed_policy_runtime_diff(new_text, old_text)
+            except Exception:
+                pass
+            raise
+    finally:
+        try:
+            validate_path.unlink()
+        except FileNotFoundError:
+            pass
+    return backup
+
+
+def server_public_key_from_config(iface: str) -> str:
+    text = read_config_text(iface)
+    current = None
+    private = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip().lower()
+            continue
+        if current == "interface" and "=" in line:
+            key, value = [x.strip() for x in line.split("=", 1)]
+            if key.lower() == "privatekey":
+                private = value
+                break
+    if not private:
+        raise RuntimeError("Server private key is missing from the WireGuard configuration")
+    public = private_to_public(private)
+    if not public:
+        raise RuntimeError("Failed to derive the server public key")
+    return public
+
+
+def create_client(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not wg_installed():
+        raise RuntimeError("WireGuard is not installed")
+    settings = validate_client_payload(iface, payload)
+    cfg = settings.pop("cfg")
+    private_key = generate_private_key()
+    public_key = private_to_public(private_key)
+    if not public_key:
+        raise RuntimeError("Failed to generate the client public key")
+    allowed = [settings["vpn_address"]] + settings["remote_networks"]
+    block = peer_block(settings["name"], public_key, allowed, settings["persistent_keepalive"])
+    text = read_config_text(iface)
+    new_text = append_peer_block(text, block)
+    policy_table = cfg.get("detected", {}).get("policy_table")
+    new_text = update_route_hooks(new_text, iface, [], settings["remote_networks"], policy_table)
+    meta = {
+        "public_key": public_key,
+        "private_key": private_key,
+        "name": settings["name"],
+        "vpn_address": settings["vpn_address"],
+        "endpoint": settings["endpoint"],
+        "client_allowed_ips": settings["client_allowed_ips"],
+        "protect_local_networks": settings["protect_local_networks"],
+        "protect_local_exclusions": [],
+        "dns": settings["dns"],
+        "persistent_keepalive": settings["persistent_keepalive"],
+        "created_at": int(time.time()),
+    }
+    save_client_meta(meta)
+    try:
+        new_text = sync_managed_client_policies(new_text, iface)
+        backup = write_config_transaction(iface, new_text, [], settings["remote_networks"], policy_table)
+    except Exception:
+        delete_client_meta(public_key)
+        raise
+    return {
+        "ok": True,
+        "message": "Client created and applied without restarting WireGuard",
+        "public_key": public_key,
+        "vpn_address": settings["vpn_address"],
+        "backup": str(backup),
+        "managed": True,
+    }
+
+
+def update_client(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    public_key = str(payload.get("public_key", "")).strip()
+    if not public_key:
+        raise ValueError("Public key is required")
+    settings = validate_client_payload(iface, payload, existing_public_key=public_key)
+    cfg = settings.pop("cfg")
+    peer = next((p for p in cfg.get("peers", []) if p.get("public_key") == public_key), None)
+    if not peer:
+        raise ValueError("Peer was not found")
+    old_remote = list(peer.get("remote_networks", []))
+    allowed = [settings["vpn_address"]] + settings["remote_networks"]
+    block = peer_block(settings["name"], public_key, allowed, settings["persistent_keepalive"])
+    text = read_config_text(iface)
+    new_text = replace_peer_block(text, public_key, block)
+    policy_table = cfg.get("detected", {}).get("policy_table")
+    new_text = update_route_hooks(new_text, iface, old_remote, settings["remote_networks"], policy_table)
+    meta = load_client_meta(public_key)
+    old_meta = dict(meta) if meta else None
+    if meta:
+        old_protect_local = bool(meta.get("protect_local_networks"))
+        if not settings["protect_local_networks"] or not old_protect_local:
+            meta["protect_local_exclusions"] = []
+        else:
+            meta["protect_local_exclusions"] = sorted(_policy_exclusions(meta))
+        meta.update({
+            "name": settings["name"],
+            "vpn_address": settings["vpn_address"],
+            "endpoint": settings["endpoint"],
+            "client_allowed_ips": settings["client_allowed_ips"],
+            "protect_local_networks": settings["protect_local_networks"],
+            "dns": settings["dns"],
+            "persistent_keepalive": settings["persistent_keepalive"],
+            "updated_at": int(time.time()),
+        })
+        save_client_meta(meta)
+    try:
+        new_text = sync_managed_client_policies(new_text, iface)
+        backup = write_config_transaction(iface, new_text, old_remote, settings["remote_networks"], policy_table)
+    except Exception:
+        if old_meta:
+            save_client_meta(old_meta)
+        raise
+    return {"ok": True, "message": "Client updated", "backup": str(backup), "managed": bool(meta)}
+
+
+def delete_client(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    public_key = str(payload.get("public_key", "")).strip()
+    if not public_key:
+        raise ValueError("Public key is required")
+    cfg = parse_config(read_config_text(iface), iface)
+    peer = next((p for p in cfg.get("peers", []) if p.get("public_key") == public_key), None)
+    if not peer:
+        raise ValueError("Peer was not found")
+    old_remote = list(peer.get("remote_networks", []))
+    text = read_config_text(iface)
+    new_text = replace_peer_block(text, public_key, None)
+    policy_table = cfg.get("detected", {}).get("policy_table")
+    new_text = update_route_hooks(new_text, iface, old_remote, [], policy_table)
+    old_meta = load_client_meta(public_key)
+    delete_client_meta(public_key)
+    try:
+        new_text = sync_managed_client_policies(new_text, iface)
+        backup = write_config_transaction(iface, new_text, old_remote, [], policy_table)
+    except Exception:
+        if old_meta:
+            save_client_meta(old_meta)
+        raise
+    return {"ok": True, "message": f"Client {peer.get('name') or public_key} deleted", "backup": str(backup)}
+
+
+def build_client_config(iface: str, public_key: str) -> dict[str, Any]:
+    meta = load_client_meta(public_key)
+    if not meta or not meta.get("private_key"):
+        raise RuntimeError("Client configuration is unavailable for this existing peer because WGTools does not have its private key")
+    cfg = parse_config(read_config_text(iface), iface)
+    peer = next((p for p in cfg.get("peers", []) if p.get("public_key") == public_key), None)
+    if not peer:
+        raise RuntimeError("Peer no longer exists in the WireGuard configuration")
+    endpoint = str(meta.get("endpoint") or "").strip()
+    if not endpoint:
+        raise RuntimeError("Client endpoint is not configured. Edit the client and set the server IP/domain used by this client")
+    server_public = server_public_key_from_config(iface)
+    lines = [
+        "[Interface]",
+        f"PrivateKey = {meta['private_key']}",
+        f"Address = {peer.get('vpn_address') or meta.get('vpn_address')}",
+    ]
+    dns = meta.get("dns") or []
+    if dns:
+        lines.append(f"DNS = {', '.join(dns)}")
+    lines.extend([
+        "",
+        "[Peer]",
+        f"PublicKey = {server_public}",
+        f"Endpoint = {endpoint}",
+        f"AllowedIPs = {', '.join(meta.get('client_allowed_ips') or [])}",
+    ])
+    keepalive = peer.get("persistent_keepalive") or meta.get("persistent_keepalive") or 0
+    if keepalive:
+        lines.append(f"PersistentKeepalive = {keepalive}")
+    config = "\n".join(lines) + "\n"
+    filename = re.sub(r"[^A-Za-z0-9._-]+", "_", str(peer.get("name") or "wireguard-client")).strip("_") or "wireguard-client"
+    return {"ok": True, "config": config, "filename": f"{filename}.conf", "name": peer.get("name")}
+
+
+
+def _interface_section_parts(text: str) -> tuple[list[str], list[str], list[str]]:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    start = None
+    end = len(lines)
+    for idx, line in enumerate(lines):
+        if re.fullmatch(r"\s*\[Interface\]\s*", line, flags=re.IGNORECASE):
+            start = idx
+            break
+    if start is None:
+        raise ValueError("WireGuard configuration does not contain an [Interface] section")
+    for idx in range(start + 1, len(lines)):
+        if re.fullmatch(r"\s*\[[^\]]+\]\s*", lines[idx]):
+            end = idx
+            break
+    # Peer labels are commonly written as comments immediately before [Peer].
+    # Keep those comments with the peer section instead of absorbing them into [Interface].
+    suffix_start = end
+    if end < len(lines):
+        while suffix_start > start + 1:
+            prev = lines[suffix_start - 1].strip()
+            if not prev or prev.startswith("#") or prev.startswith(";"):
+                suffix_start -= 1
+                continue
+            break
+    return lines[:start], lines[start:suffix_start], lines[suffix_start:]
+
+
+def _extract_interface_values(section: list[str]) -> tuple[str, str, list[str], list[str], list[str]]:
+    private_key = ""
+    save_config = "false"
+    preserved: list[str] = []
+    post_up: list[str] = []
+    post_down: list[str] = []
+    for idx, raw in enumerate(section):
+        if idx == 0:
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            preserved.append(raw)
+            continue
+        if "=" not in raw:
+            preserved.append(raw)
+            continue
+        key, value = [x.strip() for x in raw.split("=", 1)]
+        lk = key.lower()
+        if lk == "privatekey":
+            private_key = value
+        elif lk == "saveconfig":
+            save_config = value or "false"
+        elif lk == "postup":
+            post_up.append(value)
+        elif lk == "postdown":
+            post_down.append(value)
+        elif lk in {"address", "listenport"}:
+            continue
+        else:
+            preserved.append(raw)
+    if not private_key:
+        raise ValueError("The existing [Interface] section does not contain PrivateKey")
+    return private_key, save_config, preserved, post_up, post_down
+
+
+def _managed_hook_kind(cmd: str, iface: str, old_cfg: dict[str, Any], remote_networks: set[str]) -> str | None:
+    old = old_cfg.get("detected", {})
+    old_network = str(old.get("vpn_network") or "")
+    old_table = str(old.get("policy_table") or "")
+    old_uplink = str(old.get("uplink_interface") or "")
+    old_gateway = str(old.get("gateway") or "")
+    old_local = str(old.get("local_network") or "")
+    compact = " ".join(cmd.split())
+
+    if re.search(r"\bsysctl\s+-w\s+net\.ipv4\.ip_forward=1\b", compact):
+        return "forwarding"
+    if re.search(rf"\biptables\b.*\bFORWARD\b.*\s-i\s+{re.escape(iface)}(?:\s|$)", compact) and "-j ACCEPT" in compact:
+        return "forward_from"
+    if re.search(rf"\biptables\b.*\bFORWARD\b.*\s-o\s+{re.escape(iface)}(?:\s|$)", compact) and "-j ACCEPT" in compact:
+        return "forward_to"
+    if "iptables" in compact and "POSTROUTING" in compact and "MASQUERADE" in compact:
+        if (not old_network or old_network in compact) and (not old_uplink or old_uplink in compact):
+            return "nat"
+    if old_table and re.search(r"\bip\s+rule\s+(?:add|del)\b", compact) and f"table {old_table}" in compact:
+        if not old_network or old_network in compact:
+            return "policy_rule"
+    if old_table and re.search(r"\bip\s+route\s+(?:add|replace|del)\b", compact) and f"table {old_table}" in compact:
+        m = re.search(r"\broute\s+(?:add|replace|del)\s+([^\s]+)", compact)
+        target = m.group(1) if m else ""
+        if target in {"default", old_network, old_local}:
+            return "policy_base_route"
+        if target in remote_networks and re.search(rf"\bdev\s+{re.escape(iface)}\b", compact):
+            return "policy_remote_route"
+        if target == "default" and old_gateway and old_gateway in compact:
+            return "policy_base_route"
+    return None
+
+
+def _canonical_hook_lines(iface: str, settings: dict[str, Any], remote_networks: list[str]) -> tuple[list[str], list[str]]:
+    network = settings["network"]
+    uplink = settings["uplink_interface"]
+    table = settings["policy_table"]
+    gateway = settings["gateway"]
+    local_network = settings["local_network"]
+    up: list[str] = []
+    down: list[str] = []
+
+    if settings["ip_forwarding"]:
+        up.append("sysctl -w net.ipv4.ip_forward=1")
+
+    if table is not None:
+        up.append(f"ip rule add from {network} table {table}")
+        down.append(f"ip rule del from {network} table {table} 2>/dev/null || true")
+        up.append(f"ip route add default via {gateway} dev {uplink} table {table}")
+        down.append(f"ip route del default via {gateway} dev {uplink} table {table} 2>/dev/null || true")
+        if local_network:
+            up.append(f"ip route add {local_network} dev {uplink} table {table}")
+            down.append(f"ip route del {local_network} dev {uplink} table {table} 2>/dev/null || true")
+        up.append(f"ip route replace {network} dev {iface} table {table}")
+        down.append(f"ip route del {network} dev {iface} table {table} 2>/dev/null || true")
+        for remote in remote_networks:
+            up.append(f"ip route add {remote} dev {iface} table {table}")
+            down.append(f"ip route del {remote} dev {iface} table {table} 2>/dev/null || true")
+
+    if settings.get("forward_from_vpn", True):
+        up.append(f"iptables -A FORWARD -i {iface} -j ACCEPT")
+        down.append(f"iptables -D FORWARD -i {iface} -j ACCEPT 2>/dev/null || true")
+    if settings.get("forward_to_vpn", True):
+        up.append(f"iptables -A FORWARD -o {iface} -j ACCEPT")
+        down.append(f"iptables -D FORWARD -o {iface} -j ACCEPT 2>/dev/null || true")
+    if settings["nat_enabled"]:
+        up.append(f"iptables -t nat -A POSTROUTING -s {network} -o {uplink} -j MASQUERADE")
+        down.append(f"iptables -t nat -D POSTROUTING -s {network} -o {uplink} -j MASQUERADE 2>/dev/null || true")
+    return up, down
+
+
+def server_settings_apply(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    require_valid_iface(iface)
+    if not wg_installed():
+        raise RuntimeError("WireGuard is not installed")
+    config_path = WG_DIR / f"{iface}.conf"
+    if not config_path.exists():
+        raise RuntimeError(f"{config_path} does not exist")
+
+    old_text = read_config_text(iface)
+    old_cfg = parse_config(old_text, iface)
+    normalized = dict(payload)
+    normalized["forward_from_vpn"] = bool(payload.get("forward_from_vpn", True))
+    normalized["forward_to_vpn"] = bool(payload.get("forward_to_vpn", True))
+    settings = validate_server_payload(iface, normalized)
+    settings["forward_from_vpn"] = normalized["forward_from_vpn"]
+    settings["forward_to_vpn"] = normalized["forward_to_vpn"]
+
+    network = ipaddress.ip_network(settings["network"], strict=True)
+    for peer in old_cfg.get("peers", []):
+        vpn_address = peer.get("vpn_address")
+        if not vpn_address:
+            continue
+        try:
+            peer_ip = ipaddress.ip_interface(vpn_address).ip
+        except ValueError:
+            continue
+        if peer_ip not in network:
+            raise ValueError(
+                f"VPN pool {network} does not contain existing peer {peer.get('name') or 'Unnamed peer'} ({vpn_address}). "
+                "Move or remove that peer before changing the VPN pool."
+            )
+
+    remote_networks = sorted({
+        str(net)
+        for peer in old_cfg.get("peers", [])
+        for net in (peer.get("remote_networks") or [])
+        if str(net).strip()
+    })
+    remote_set = set(remote_networks)
+
+    prefix, section, suffix = _interface_section_parts(old_text)
+    private_key, save_config, preserved_lines, old_up, old_down = _extract_interface_values(section)
+    extra_up = [cmd for cmd in old_up if _managed_hook_kind(cmd, iface, old_cfg, remote_set) is None]
+    extra_down = [cmd for cmd in old_down if _managed_hook_kind(cmd, iface, old_cfg, remote_set) is None]
+    managed_up, managed_down = _canonical_hook_lines(iface, settings, remote_networks)
+
+    # Preserve unknown interface directives and comments, but normalize the common WGTools-managed fields.
+    new_section = [
+        "[Interface]",
+        f"Address = {settings['server_address']}",
+        f"ListenPort = {settings['listen_port']}",
+        f"PrivateKey = {private_key}",
+        f"SaveConfig = {save_config}",
+    ]
+    nonempty_preserved = [line for line in preserved_lines if line.strip()]
+    if nonempty_preserved:
+        new_section.append("")
+        new_section.extend(nonempty_preserved)
+    if managed_up or extra_up:
+        new_section.append("")
+        new_section.extend(f"PostUp = {cmd}" for cmd in [*managed_up, *extra_up])
+    if managed_down or extra_down:
+        new_section.append("")
+        new_section.extend(f"PostDown = {cmd}" for cmd in [*managed_down, *extra_down])
+    new_section.append("")
+
+    new_lines = [*prefix, *new_section, *suffix]
+    new_text = "\n".join(new_lines).rstrip() + "\n"
+    new_text = sync_managed_client_policies(new_text, iface)
+    result = raw_config_apply(iface, {"content": new_text})
+
+    sysctl_file = Path("/etc/sysctl.d/99-wgtools-wireguard.conf")
+    sysctl_value = "1" if settings["ip_forwarding"] else "0"
+    sysctl_file.write_text(f"net.ipv4.ip_forward={sysctl_value}\n", encoding="utf-8")
+    os.chmod(sysctl_file, 0o644)
+    sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
+    rc, out, err = run([sysctl, "-w", f"net.ipv4.ip_forward={sysctl_value}"])
+    if rc != 0:
+        result["warning"] = f"Configuration was applied, but sysctl could not set net.ipv4.ip_forward={sysctl_value}: {err or out}"
+
+    result["server"] = settings
+    result["message"] = "Server settings saved and applied"
+    return result
+
+
+
+def _normalize_route_target(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.lower() == "default":
+        return "default"
+    try:
+        return str(ipaddress.ip_network(text, strict=False))
+    except ValueError as exc:
+        raise ValueError("Route network must be a valid IPv4 network or 'default'") from exc
+
+
+def _normalize_ipv4(value: Any, label: str, allow_empty: bool = True) -> str:
+    text = str(value or "").strip()
+    if not text and allow_empty:
+        return ""
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError as exc:
+        raise ValueError(f"{label} must be a valid IP address") from exc
+
+
+def _normalize_route_table(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text or text == "main":
+        return "main"
+    if not text.isdigit() or not (1 <= int(text) <= 4294967295):
+        raise ValueError("Routing table must be 'main' or a positive numeric table ID")
+    return str(int(text))
+
+
+def _build_route_commands(payload: dict[str, Any]) -> tuple[str, str, dict[str, str]]:
+    network = _normalize_route_target(payload.get("network"))
+    gateway = _normalize_ipv4(payload.get("gateway"), "Gateway")
+    device = str(payload.get("device") or "").strip()
+    if device and not ALLOWED_IFACE_RE.fullmatch(device):
+        raise ValueError("Invalid route interface name")
+    if not gateway and not device:
+        raise ValueError("Specify at least a gateway or an interface for the route")
+    table = _normalize_route_table(payload.get("table"))
+
+    parts = ["ip", "route", "add", network]
+    if gateway:
+        parts += ["via", gateway]
+    if device:
+        parts += ["dev", device]
+    if table != "main":
+        parts += ["table", table]
+    up = " ".join(parts)
+
+    down_parts = ["ip", "route", "del", network]
+    if gateway:
+        down_parts += ["via", gateway]
+    if device:
+        down_parts += ["dev", device]
+    if table != "main":
+        down_parts += ["table", table]
+    down = " ".join(down_parts) + " 2>/dev/null || true"
+    return up, down, {"network": network, "gateway": gateway, "device": device, "table": table}
+
+
+def _normalize_rule_endpoint(value: Any, label: str) -> tuple[str, str]:
+    text = str(value or "").strip()
+    if not text or text.lower() in {"any", "all", "*"}:
+        return "", "any"
+    if "-" in text:
+        left, right = [x.strip() for x in text.split("-", 1)]
+        try:
+            a = ipaddress.ip_address(left)
+            b = ipaddress.ip_address(right)
+        except ValueError as exc:
+            raise ValueError(f"{label} range must contain valid IP addresses") from exc
+        if a.version != 4 or b.version != 4 or int(a) > int(b):
+            raise ValueError(f"{label} range is invalid")
+        return f"{a}-{b}", "range"
+    try:
+        if "/" in text:
+            return str(ipaddress.ip_network(text, strict=False)), "cidr"
+        return str(ipaddress.ip_address(text)), "ip"
+    except ValueError as exc:
+        raise ValueError(f"{label} must be an IP, CIDR, IP range, or empty") from exc
+
+
+def _normalize_port(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if ":" in text:
+        a, b = text.split(":", 1)
+        if not a.isdigit() or not b.isdigit() or not (1 <= int(a) <= int(b) <= 65535):
+            raise ValueError("Destination port range must be in the form 1000:2000")
+        return f"{int(a)}:{int(b)}"
+    if not text.isdigit() or not (1 <= int(text) <= 65535):
+        raise ValueError("Destination port must be between 1 and 65535")
+    return str(int(text))
+
+
+def _normalize_rule_destinations(value: Any) -> list[tuple[str, str]]:
+    text = str(value or "").strip()
+    if not text or text.lower() in {"any", "all", "*"}:
+        return [("", "any")]
+    raw_items = [x.strip() for x in re.split(r"[,\n]+", text) if x.strip()]
+    if not raw_items:
+        return [("", "any")]
+    if len(raw_items) > 32:
+        raise ValueError("Destination may contain at most 32 IPs/networks")
+    result: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        endpoint = _normalize_rule_endpoint(raw, "Destination")
+        if endpoint[0] not in seen:
+            seen.add(endpoint[0])
+            result.append(endpoint)
+    return result
+
+
+def _build_access_rule_commands(payload: dict[str, Any]) -> tuple[list[str], list[str], dict[str, str]]:
+    source, source_kind = _normalize_rule_endpoint(payload.get("source"), "Source")
+    destinations = _normalize_rule_destinations(payload.get("destination"))
+    action = str(payload.get("action") or "REJECT").strip().upper()
+    if action not in {"ACCEPT", "REJECT", "DROP"}:
+        raise ValueError("Action must be ACCEPT, REJECT or DROP")
+    protocol = str(payload.get("protocol") or "any").strip().lower()
+    if protocol not in {"any", "tcp", "udp"}:
+        raise ValueError("Protocol must be any, tcp or udp")
+    dport = _normalize_port(payload.get("destination_port"))
+    if dport and protocol == "any":
+        raise ValueError("Select TCP or UDP when a destination port is specified")
+
+    ups: list[str] = []
+    downs: list[str] = []
+    for destination, destination_kind in destinations:
+        tokens = ["iptables", "-I", "FORWARD"]
+        if source_kind == "range" or destination_kind == "range":
+            tokens += ["-m", "iprange"]
+        if source:
+            if source_kind == "range":
+                tokens += ["--src-range", source]
+            else:
+                tokens += ["-s", source]
+        if destination:
+            if destination_kind == "range":
+                tokens += ["--dst-range", destination]
+            else:
+                tokens += ["-d", destination]
+        if protocol != "any":
+            tokens += ["-p", protocol]
+        if dport:
+            tokens += ["--dport", dport]
+        tokens += ["-j", action]
+        up = " ".join(tokens)
+        ups.append(up)
+        downs.append(up.replace("iptables -I FORWARD", "iptables -D FORWARD", 1) + " 2>/dev/null || true")
+
+    return ups, downs, {
+        "source": source,
+        "destination": ", ".join(destination for destination, _ in destinations if destination),
+        "action": action,
+        "protocol": protocol,
+        "destination_port": dport,
+    }
+
+
+def _edit_interface_hooks(text: str, remove_up: list[str], remove_down: list[str], add_up: list[str], add_down: list[str]) -> str:
+    lines = text.splitlines()
+    start = None
+    end = len(lines)
+    for i, raw in enumerate(lines):
+        stripped = raw.strip().lower()
+        if stripped == "[interface]":
+            start = i
+            continue
+        if start is not None and i > start and stripped.startswith("[") and stripped.endswith("]"):
+            end = i
+            break
+    if start is None:
+        raise ValueError("[Interface] section was not found")
+
+    # Keep comments/blank lines immediately preceding the first peer together
+    # with that peer. Otherwise adding a route/firewall hook can separate a
+    # human-readable peer label from its [Peer] section.
+    suffix_start = end
+    if end < len(lines):
+        while suffix_start > start + 1:
+            prev = lines[suffix_start - 1].strip()
+            if not prev or prev.startswith("#") or prev.startswith(";"):
+                suffix_start -= 1
+                continue
+            break
+    end = suffix_start
+
+    def hook_compare(value: str) -> str:
+        compact = " ".join(value.split())
+        compact = re.sub(r"\s+2>/dev/null\s+\|\|\s+true$", "", compact)
+        return compact
+
+    remove_up_set = {hook_compare(x) for x in remove_up if x}
+    remove_down_set = {hook_compare(x) for x in remove_down if x}
+    new_section: list[str] = []
+    for raw in lines[start:end]:
+        stripped = raw.strip()
+        if "=" in raw:
+            key, value = [x.strip() for x in raw.split("=", 1)]
+            compact = hook_compare(value)
+            if key.lower() == "postup" and compact in remove_up_set:
+                continue
+            if key.lower() == "postdown" and compact in remove_down_set:
+                continue
+        new_section.append(raw)
+
+    while len(new_section) > 1 and not new_section[-1].strip():
+        new_section.pop()
+    if add_up or add_down:
+        new_section.append("")
+        new_section.extend(f"PostUp = {cmd}" for cmd in add_up)
+        new_section.extend(f"PostDown = {cmd}" for cmd in add_down)
+    new_section.append("")
+    return "\n".join([*lines[:start], *new_section, *lines[end:]]).rstrip() + "\n"
+
+
+def _find_route_item(cfg: dict[str, Any], iface: str, command: str) -> dict[str, Any]:
+    for item in describe_server_items(cfg, iface)[0]:
+        if " ".join(str(item.get("command") or "").split()) == " ".join(command.split()):
+            if not item.get("editable"):
+                raise ValueError("This route is managed automatically by WGTools and cannot be edited here")
+            return item
+    raise ValueError("The route no longer exists in wg0.conf; refresh the page and try again")
+
+
+def _find_access_item(cfg: dict[str, Any], iface: str, command: str) -> dict[str, Any]:
+    for item in describe_server_items(cfg, iface)[1]:
+        if " ".join(str(item.get("command") or "").split()) == " ".join(command.split()):
+            if not item.get("editable") or item.get("category") != "access":
+                raise ValueError("This firewall rule is not supported by the simple editor; use the raw configuration editor")
+            return item
+    raise ValueError("The firewall rule no longer exists in wg0.conf; refresh the page and try again")
+
+
+def _expected_route_down(command: str) -> str:
+    compact = " ".join(command.split())
+    return re.sub(r"\bip\s+route\s+(?:add|replace)\b", "ip route del", compact, count=1) + " 2>/dev/null || true"
+
+
+def _expected_access_down(command: str) -> str:
+    compact = " ".join(command.split())
+    compact = re.sub(r"\biptables\s+(?:-I|-A)\s+FORWARD\b", "iptables -D FORWARD", compact, count=1)
+    return compact + " 2>/dev/null || true"
+
+
+def route_create(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    old_text = read_config_text(iface)
+    cfg = parse_config(old_text, iface)
+    up, down, values = _build_route_commands(payload)
+    if any(" ".join(str(r.get("command") or "").split()) == up for r in cfg.get("routes", [])):
+        raise ValueError("An identical route already exists")
+    new_text = _edit_interface_hooks(old_text, [], [], [up], [down])
+    result = raw_config_apply(iface, {"content": new_text})
+    result.update({"route": values, "message": "Route added and applied"})
+    return result
+
+
+def route_update(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    old_command = " ".join(str(payload.get("original_command") or "").split())
+    if not old_command:
+        raise ValueError("original_command is required")
+    old_text = read_config_text(iface)
+    cfg = parse_config(old_text, iface)
+    _find_route_item(cfg, iface, old_command)
+    up, down, values = _build_route_commands(payload)
+    old_down = _expected_route_down(old_command)
+    new_text = _edit_interface_hooks(old_text, [old_command], [old_down], [up], [down])
+    result = raw_config_apply(iface, {"content": new_text})
+    result.update({"route": values, "message": "Route updated and applied"})
+    return result
+
+
+def route_delete(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    old_command = " ".join(str(payload.get("original_command") or "").split())
+    if not old_command:
+        raise ValueError("original_command is required")
+    old_text = read_config_text(iface)
+    cfg = parse_config(old_text, iface)
+    _find_route_item(cfg, iface, old_command)
+    old_down = _expected_route_down(old_command)
+    new_text = _edit_interface_hooks(old_text, [old_command], [old_down], [], [])
+    result = raw_config_apply(iface, {"content": new_text})
+    result["message"] = "Route removed and applied"
+    return result
+
+
+def access_rule_create(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    old_text = read_config_text(iface)
+    cfg = parse_config(old_text, iface)
+    ups, downs, values = _build_access_rule_commands(payload)
+    existing = {" ".join(str(r.get("command") or "").split()) for r in cfg.get("firewall", [])}
+    duplicates = [up for up in ups if " ".join(up.split()) in existing]
+    if duplicates:
+        raise ValueError("One or more identical firewall rules already exist")
+    new_text = _edit_interface_hooks(old_text, [], [], ups, downs)
+    result = raw_config_apply(iface, {"content": new_text})
+    result.update({"access_rule": values, "message": "Access rule added and applied"})
+    return result
+
+
+def access_rule_update(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    old_command = " ".join(str(payload.get("original_command") or "").split())
+    if not old_command:
+        raise ValueError("original_command is required")
+    old_text = read_config_text(iface)
+    cfg = parse_config(old_text, iface)
+    item = _find_access_item(cfg, iface, old_command)
+    ups, downs, values = _build_access_rule_commands(payload)
+    managed_tag = str((item.get("access") or {}).get("managed_tag") or "")
+    old_meta = None
+
+    if managed_tag:
+        # Editing one automatically generated restriction turns only that
+        # destination into an explicit exception. The client's remaining
+        # local-network restrictions keep following Site-to-site changes.
+        old_destination = str((item.get("access") or {}).get("destination") or "").strip()
+        if not old_destination:
+            raise ValueError("Managed client policy destination is missing")
+        old_meta = _set_policy_exclusion_by_tag(managed_tag, old_destination)
+        if not old_meta:
+            raise ValueError("The managed client policy metadata no longer exists")
+        working_text = sync_managed_client_policies(old_text, iface)
+        try:
+            new_text = _edit_interface_hooks(working_text, [], [], ups, downs)
+            result = raw_config_apply(iface, {"content": new_text})
+        except Exception:
+            save_client_meta(old_meta)
+            raise
+    else:
+        old_down = _expected_access_down(old_command)
+        new_text = _edit_interface_hooks(old_text, [old_command], [old_down], ups, downs)
+        result = raw_config_apply(iface, {"content": new_text})
+
+    result.update({"access_rule": values, "message": "Access rule updated and applied"})
+    return result
+
+
+def access_rule_delete(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    old_command = " ".join(str(payload.get("original_command") or "").split())
+    if not old_command:
+        raise ValueError("original_command is required")
+    old_text = read_config_text(iface)
+    cfg = parse_config(old_text, iface)
+    item = _find_access_item(cfg, iface, old_command)
+    managed_tag = str((item.get("access") or {}).get("managed_tag") or "")
+
+    if managed_tag:
+        destination = str((item.get("access") or {}).get("destination") or "").strip()
+        if not destination:
+            raise ValueError("Managed client policy destination is missing")
+        old_meta = _set_policy_exclusion_by_tag(managed_tag, destination)
+        if not old_meta:
+            raise ValueError("The managed client policy metadata no longer exists")
+        try:
+            new_text = sync_managed_client_policies(old_text, iface)
+            backup = write_config_transaction(iface, new_text, [], [], cfg.get("detected", {}).get("policy_table"))
+        except Exception:
+            save_client_meta(old_meta)
+            raise
+        return {
+            "ok": True,
+            "message": "Managed client restriction removed; the destination is now an explicit exception for this client",
+            "backup": str(backup),
+            "restarted": False,
+        }
+
+    command_to_remove = old_command
+    old_down = _expected_access_down(command_to_remove)
+    new_text = _edit_interface_hooks(old_text, [command_to_remove], [old_down], [], [])
+    result = raw_config_apply(iface, {"content": new_text})
+    result["message"] = "Access rule removed and applied"
+    return result
+
+
+def raw_config_get(iface: str) -> dict[str, Any]:
+    require_valid_iface(iface)
+    config_path = WG_DIR / f"{iface}.conf"
+    if not config_path.exists():
+        raise RuntimeError(f"{config_path} does not exist")
+    text = config_path.read_text(encoding="utf-8", errors="strict")
+    stat = config_path.stat()
+    return {
+        "ok": True,
+        "interface": iface,
+        "path": str(config_path),
+        "content": text,
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "modified_at": int(stat.st_mtime),
+        "running": bool(wg_dump(iface).get("running")),
+    }
+
+
+def normalize_raw_config_text(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Configuration content must be text")
+    if not value.strip():
+        raise ValueError("Configuration cannot be empty")
+    if len(value.encode("utf-8")) > 1024 * 1024:
+        raise ValueError("Configuration is too large")
+    if "\x00" in value:
+        raise ValueError("Configuration contains a NUL byte")
+    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    if not re.search(r"(?mi)^\s*\[Interface\]\s*$", text):
+        raise ValueError("WireGuard configuration must contain an [Interface] section")
+    return text
+
+
+def raw_config_apply(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    require_valid_iface(iface)
+    if not wg_installed():
+        raise RuntimeError("WireGuard is not installed")
+
+    config_path = WG_DIR / f"{iface}.conf"
+    if not config_path.exists():
+        raise RuntimeError(f"{config_path} does not exist")
+
+    new_text = normalize_raw_config_text(payload.get("content"))
+    validate_dir = Path("/run/wgtools-validate")
+    validate_dir.mkdir(parents=True, exist_ok=True)
+    validate_path = validate_dir / f"{iface}.conf"
+    validate_path.write_text(new_text, encoding="utf-8")
+    os.chmod(validate_path, 0o600)
+    try:
+        # wg-quick strip parses the file without executing PostUp/PostDown commands.
+        validate_config_file(validate_path)
+    finally:
+        try:
+            validate_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    backup = make_backup(iface, config_path)
+    was_running = bool(wg_dump(iface).get("running"))
+    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    service = f"wg-quick@{iface}.service"
+
+    if was_running:
+        rc, out, err = run([systemctl, "stop", service], timeout=30)
+        if rc != 0:
+            raise RuntimeError(f"Could not stop {service} before applying the raw configuration: {err or out}")
+        if wg_dump(iface).get("running"):
+            raise RuntimeError(f"{iface} is still running after systemd reported that it was stopped; configuration was not changed")
+
+    tmp = WG_DIR / f".{iface}.conf.wgtools-raw.tmp"
+    try:
+        tmp.write_text(new_text, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, config_path)
+        os.chmod(config_path, 0o600)
+
+        if was_running:
+            rc, out, err = run([systemctl, "start", service], timeout=35)
+            if rc != 0 or not wg_dump(iface).get("running"):
+                failure = (err or out or f"{iface} did not return to the running state")[-1800:]
+                shutil.copy2(backup, config_path)
+                os.chmod(config_path, 0o600)
+                rollback_rc, rollback_out, rollback_err = run([systemctl, "start", service], timeout=35)
+                rollback_ok = rollback_rc == 0 and bool(wg_dump(iface).get("running"))
+                if rollback_ok:
+                    raise RuntimeError(f"New configuration failed to start and was rolled back automatically. Detail: {failure}")
+                raise RuntimeError(
+                    "New configuration failed and automatic rollback could not restore the WireGuard interface. "
+                    f"New config error: {failure}. Rollback error: {(rollback_err or rollback_out)[-1200:]}"
+                )
+            # A restart executes PostDown/PostUp once, but older releases could
+            # have left duplicate/stale tagged rules in RAM. Reconcile against
+            # the config that is now active so one restart cannot preserve them.
+            _apply_managed_policy_runtime_diff("", new_text)
+    except Exception:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+    return {
+        "ok": True,
+        "message": "Configuration saved and applied" if was_running else "Configuration saved. The WireGuard interface was already stopped, so it was left stopped.",
+        "backup": str(backup),
+        "running": bool(wg_dump(iface).get("running")),
+        "restarted": was_running,
+    }
+
+
+def _wgtools_version() -> str:
+    for candidate in (Path("/opt/wgtools/VERSION"), Path(__file__).resolve().parents[1] / "VERSION"):
+        try:
+            value = candidate.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+        except Exception:
+            pass
+    return "unknown"
+
+
+def _copy_sqlite_database(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(source, timeout=10)
+    dst = sqlite3.connect(destination, timeout=10)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    os.chmod(destination, 0o600)
+
+
+def _migration_manifest(iface: str, *, has_config: bool, has_database: bool, managed_clients: int, has_sysctl: bool) -> dict[str, Any]:
+    return {
+        "product": "WGTools",
+        "format_version": MIGRATION_FORMAT_VERSION,
+        "created_at": int(time.time()),
+        "wgtools_version": _wgtools_version(),
+        "interface": iface,
+        "source_hostname": os.uname().nodename,
+        "components": {
+            "wireguard_config": has_config,
+            "database": has_database,
+            "managed_clients": managed_clients,
+            "sysctl_forwarding": has_sysctl,
+            "automatic_config_history": False,
+        },
+        "contains_secrets": True,
+    }
+
+
+def _build_migration_archive(iface: str, destination_dir: Path, *, prefix: str = "WGTools-backup") -> Path:
+    require_valid_iface(iface)
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(destination_dir, 0o700)
+    staging = Path(tempfile.mkdtemp(prefix="wgtools-export-", dir="/run"))
+    try:
+        config_path = WG_DIR / f"{iface}.conf"
+        has_config = config_path.exists()
+        has_database = DATABASE_PATH.exists()
+        managed_clients = 0
+        has_sysctl = SYSCTL_FILE.exists()
+
+        (staging / "data" / "clients").mkdir(parents=True, exist_ok=True)
+        if has_database:
+            _copy_sqlite_database(DATABASE_PATH, staging / "data" / "wgtools.db")
+
+        if CLIENT_DIR.exists():
+            for source in sorted(CLIENT_DIR.glob("*.json")):
+                if not source.is_file():
+                    continue
+                target = staging / "data" / "clients" / source.name
+                shutil.copy2(source, target)
+                os.chmod(target, 0o600)
+                managed_clients += 1
+
+        if has_config:
+            target = staging / "wireguard" / f"{iface}.conf"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(config_path, target)
+            os.chmod(target, 0o600)
+
+        if has_sysctl:
+            target = staging / "system" / SYSCTL_FILE.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SYSCTL_FILE, target)
+
+        manifest = _migration_manifest(
+            iface,
+            has_config=has_config,
+            has_database=has_database,
+            managed_clients=managed_clients,
+            has_sysctl=has_sysctl,
+        )
+        (staging / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        filename = f"{prefix}-{stamp}.wgtbackup"
+        archive = destination_dir / filename
+        counter = 1
+        while archive.exists():
+            archive = destination_dir / f"{prefix}-{stamp}-{counter}.wgtbackup"
+            counter += 1
+        with tarfile.open(archive, "w:gz", compresslevel=6) as tf:
+            for rel in ("manifest.json", "wireguard", "data", "system"):
+                item = staging / rel
+                if item.exists():
+                    tf.add(item, arcname=rel, recursive=True)
+        os.chmod(archive, 0o600)
+        return archive
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def migration_backup_create(iface: str) -> dict[str, Any]:
+    archive = _build_migration_archive(iface, EXPORT_DIR)
+    return {
+        "ok": True,
+        "path": str(archive),
+        "filename": archive.name,
+        "size": archive.stat().st_size,
+        "message": "Full migration backup created",
+    }
+
+
+def _safe_extract_migration_archive(archive: Path, destination: Path) -> dict[str, Any]:
+    if not archive.exists() or not archive.is_file():
+        raise RuntimeError("Backup file does not exist")
+    if archive.stat().st_size <= 0 or archive.stat().st_size > MIGRATION_MAX_BYTES:
+        raise RuntimeError("Backup file is empty or exceeds the 64 MB safety limit")
+    total = 0
+    allowed_roots = {"manifest.json", "wireguard", "data", "system"}
+    try:
+        tf = tarfile.open(archive, "r:gz")
+    except (tarfile.TarError, OSError) as exc:
+        raise RuntimeError("The selected file is not a valid WGTools backup archive") from exc
+    with tf:
+        for member in tf.getmembers():
+            name = member.name.replace("\\", "/")
+            while name.startswith("./"):
+                name = name[2:]
+            parts = [part for part in name.split("/") if part not in ("", ".")]
+            if name.startswith("/") or not parts or ".." in parts or parts[0] not in allowed_roots:
+                raise RuntimeError(f"Unsafe or unsupported path in backup: {member.name}")
+            if member.issym() or member.islnk() or not (member.isdir() or member.isfile()):
+                raise RuntimeError(f"Unsupported archive entry: {member.name}")
+            if member.isfile():
+                total += max(0, int(member.size))
+                if total > MIGRATION_MAX_BYTES:
+                    raise RuntimeError("Unpacked backup exceeds the 64 MB safety limit")
+                target = destination.joinpath(*parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = tf.extractfile(member)
+                if source is None:
+                    raise RuntimeError(f"Could not read backup entry: {member.name}")
+                with target.open("wb") as out:
+                    shutil.copyfileobj(source, out)
+            else:
+                destination.joinpath(*parts).mkdir(parents=True, exist_ok=True)
+
+    manifest_path = destination / "manifest.json"
+    if not manifest_path.exists():
+        raise RuntimeError("Backup manifest is missing")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError("Backup manifest is invalid") from exc
+    if manifest.get("product") != "WGTools" or int(manifest.get("format_version", 0)) != MIGRATION_FORMAT_VERSION:
+        raise RuntimeError("Unsupported WGTools backup format")
+    return manifest
+
+
+def _validate_restored_database(path: Path) -> None:
+    if not path.exists():
+        raise RuntimeError("WGTools database is missing from the backup")
+    conn = sqlite3.connect(path, timeout=10)
+    try:
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+        if not row or str(row[0]).lower() != "ok":
+            raise RuntimeError("WGTools database failed SQLite integrity_check")
+        tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "users" not in tables:
+            raise RuntimeError("WGTools database does not contain the users table")
+    finally:
+        conn.close()
+
+
+def _replace_file(source: Path | None, target: Path, mode: int) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source is None or not source.exists():
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    temp = target.parent / f".{target.name}.wgtools-restore-{os.getpid()}"
+    shutil.copy2(source, temp)
+    os.chmod(temp, mode)
+    os.replace(temp, target)
+    os.chmod(target, mode)
+
+
+def _replace_clients(source_dir: Path | None) -> None:
+    CLIENT_DIR.parent.mkdir(parents=True, exist_ok=True)
+    temp = DATA_DIR / f".clients-restore-{os.getpid()}"
+    shutil.rmtree(temp, ignore_errors=True)
+    temp.mkdir(parents=True, exist_ok=True)
+    os.chmod(temp, 0o700)
+    if source_dir is not None and source_dir.exists():
+        for source in source_dir.glob("*.json"):
+            if source.is_file():
+                target = temp / source.name
+                shutil.copy2(source, target)
+                os.chmod(target, 0o600)
+    old = DATA_DIR / f".clients-old-{os.getpid()}"
+    shutil.rmtree(old, ignore_errors=True)
+    if CLIENT_DIR.exists():
+        os.replace(CLIENT_DIR, old)
+    os.replace(temp, CLIENT_DIR)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def _apply_migration_tree(iface: str, tree: Path, manifest: dict[str, Any], *, start_configured_wireguard: bool) -> None:
+    components = manifest.get("components") if isinstance(manifest.get("components"), dict) else {}
+    backup_iface = str(manifest.get("interface") or "")
+    if backup_iface != iface:
+        raise RuntimeError(f"Backup belongs to interface {backup_iface or 'unknown'}, but this WGTools instance manages {iface}")
+
+    db_source = tree / "data" / "wgtools.db"
+    _validate_restored_database(db_source)
+
+    config_source = tree / "wireguard" / f"{iface}.conf"
+    has_config = bool(components.get("wireguard_config")) and config_source.exists()
+    if has_config:
+        if not wg_installed():
+            install_wireguard()
+        validate_config_file(config_source)
+
+    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    run([systemctl, "stop", "wgtools-telegram.service"], timeout=20)
+    if wg_installed():
+        run([systemctl, "stop", f"wg-quick@{iface}.service"], timeout=40)
+
+    db_temp = DATA_DIR / f".wgtools.db.restore-{os.getpid()}"
+    shutil.copy2(db_source, db_temp)
+    os.chmod(db_temp, 0o600)
+    os.replace(db_temp, DATABASE_PATH)
+    os.chmod(DATABASE_PATH, 0o600)
+    for suffix in ("-wal", "-shm"):
+        try:
+            Path(str(DATABASE_PATH) + suffix).unlink()
+        except FileNotFoundError:
+            pass
+
+    _replace_clients(tree / "data" / "clients")
+    _replace_file(config_source if has_config else None, WG_DIR / f"{iface}.conf", 0o600)
+    sysctl_source = tree / "system" / SYSCTL_FILE.name
+    _replace_file(sysctl_source if bool(components.get("sysctl_forwarding")) and sysctl_source.exists() else None, SYSCTL_FILE, 0o644)
+
+    if has_config:
+        run([systemctl, "enable", f"wg-quick@{iface}.service"], timeout=20)
+        if start_configured_wireguard:
+            rc, out, err = run([systemctl, "restart", f"wg-quick@{iface}.service"], timeout=45)
+            if rc != 0 or not wg_dump(iface).get("running"):
+                raise RuntimeError(f"Restored WireGuard configuration could not be started: {(err or out)[-1600:]}")
+    else:
+        run([systemctl, "disable", f"wg-quick@{iface}.service"], timeout=20)
+
+    run([systemctl, "restart", "wgtools-telegram.service"], timeout=20)
+
+
+def _prune_migration_safety_backups() -> None:
+    if not MIGRATION_SAFETY_DIR.exists():
+        return
+    files = sorted(MIGRATION_SAFETY_DIR.glob("*.wgtbackup"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for stale in files[5:]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
+def migration_restore(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    raw_path = str(payload.get("path") or "").strip()
+    if not raw_path:
+        raise ValueError("Backup path is required")
+    archive = Path(raw_path)
+    import_root = DATA_DIR / "imports"
+    try:
+        archive.resolve().relative_to(import_root.resolve())
+    except Exception as exc:
+        raise RuntimeError("Restore file is outside the WGTools import directory") from exc
+
+    restore_tree = Path(tempfile.mkdtemp(prefix="wgtools-restore-", dir="/run"))
+    rollback_tree = Path(tempfile.mkdtemp(prefix="wgtools-rollback-", dir="/run"))
+    was_running = bool(wg_dump(iface).get("running")) if wg_installed() else False
+    safety_archive: Path | None = None
+    try:
+        manifest = _safe_extract_migration_archive(archive, restore_tree)
+        # Validate everything before touching the live installation.
+        _validate_restored_database(restore_tree / "data" / "wgtools.db")
+        restore_config = restore_tree / "wireguard" / f"{iface}.conf"
+        if bool((manifest.get("components") or {}).get("wireguard_config")) and restore_config.exists() and wg_installed():
+            validate_config_file(restore_config)
+
+        safety_archive = _build_migration_archive(iface, MIGRATION_SAFETY_DIR, prefix="WGTools-pre-restore")
+        _prune_migration_safety_backups()
+        rollback_manifest = _safe_extract_migration_archive(safety_archive, rollback_tree)
+
+        try:
+            _apply_migration_tree(iface, restore_tree, manifest, start_configured_wireguard=True)
+        except Exception as exc:
+            try:
+                _apply_migration_tree(iface, rollback_tree, rollback_manifest, start_configured_wireguard=was_running)
+            except Exception as rollback_exc:
+                raise RuntimeError(f"Restore failed: {exc}. Automatic rollback also failed: {rollback_exc}") from exc
+            raise RuntimeError(f"Restore failed and the previous WGTools state was restored automatically: {exc}") from exc
+
+        return {
+            "ok": True,
+            "message": "Full WGTools backup restored successfully",
+            "backup_version": str(manifest.get("wgtools_version") or "unknown"),
+            "created_at": int(manifest.get("created_at") or 0),
+            "safety_backup": str(safety_archive) if safety_archive else None,
+            "running": bool(wg_dump(iface).get("running")) if wg_installed() else False,
+            "relogin_required": True,
+        }
+    finally:
+        shutil.rmtree(restore_tree, ignore_errors=True)
+        shutil.rmtree(rollback_tree, ignore_errors=True)
+
+
+def locked_call(func):
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Another WGTools operation is already running") from exc
+        return func()
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print(json.dumps({"ok": False, "error": "helper must run as root"}))
+        return 1
+    if len(sys.argv) != 3:
+        print(json.dumps({"ok": False, "error": "usage: wgtools-helper <action> <interface>"}))
+        return 2
+
+    action, iface = sys.argv[1], sys.argv[2]
+    if action not in ALLOWED_ACTIONS or not ALLOWED_IFACE_RE.fullmatch(iface):
+        print(json.dumps({"ok": False, "error": "invalid arguments"}))
+        return 2
+
+    try:
+        if action == "snapshot":
+            result = build_snapshot(iface)
+        elif action == "diagnostics":
+            snap = build_snapshot(iface)
+            result = {"ok": True, "interface": iface, "diagnostics": snap["diagnostics"]}
+        elif action == "wireguard_start":
+            result = locked_call(lambda: wireguard_service_action(iface, "start"))
+        elif action == "wireguard_stop":
+            result = locked_call(lambda: wireguard_service_action(iface, "stop"))
+        elif action == "wireguard_restart":
+            result = locked_call(lambda: wireguard_service_action(iface, "restart"))
+        elif action == "install_wireguard":
+            result = locked_call(install_wireguard)
+        elif action == "create_server":
+            payload = read_json_stdin()
+            result = locked_call(lambda: create_server(iface, payload))
+        elif action == "create_client":
+            payload = read_json_stdin()
+            result = locked_call(lambda: create_client(iface, payload))
+        elif action == "update_client":
+            payload = read_json_stdin()
+            result = locked_call(lambda: update_client(iface, payload))
+        elif action == "delete_client":
+            payload = read_json_stdin()
+            result = locked_call(lambda: delete_client(iface, payload))
+        elif action == "client_config":
+            payload = read_json_stdin()
+            result = build_client_config(iface, str(payload.get("public_key", "")).strip())
+        elif action == "server_settings_apply":
+            payload = read_json_stdin()
+            result = locked_call(lambda: server_settings_apply(iface, payload))
+        elif action == "raw_config_get":
+            result = raw_config_get(iface)
+        elif action == "raw_config_apply":
+            payload = read_json_stdin()
+            result = locked_call(lambda: raw_config_apply(iface, payload))
+        elif action == "route_create":
+            payload = read_json_stdin()
+            result = locked_call(lambda: route_create(iface, payload))
+        elif action == "route_update":
+            payload = read_json_stdin()
+            result = locked_call(lambda: route_update(iface, payload))
+        elif action == "route_delete":
+            payload = read_json_stdin()
+            result = locked_call(lambda: route_delete(iface, payload))
+        elif action == "access_rule_create":
+            payload = read_json_stdin()
+            result = locked_call(lambda: access_rule_create(iface, payload))
+        elif action == "access_rule_update":
+            payload = read_json_stdin()
+            result = locked_call(lambda: access_rule_update(iface, payload))
+        elif action == "access_rule_delete":
+            payload = read_json_stdin()
+            result = locked_call(lambda: access_rule_delete(iface, payload))
+        elif action == "migration_backup_create":
+            result = locked_call(lambda: migration_backup_create(iface))
+        elif action == "migration_restore":
+            payload = read_json_stdin()
+            result = locked_call(lambda: migration_restore(iface, payload))
+        else:
+            raise RuntimeError("Unsupported action")
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

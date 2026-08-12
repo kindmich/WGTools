@@ -1,0 +1,198 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="page-head"><h1 data-i18n="settings.title">{{ tr('settings.title') }}</h1><p data-i18n="settings.subtitle">{{ tr('settings.subtitle') }}</p></section>
+<div class="two-col">
+<section class="card">
+  <div class="card-head"><h2 data-i18n="settings.appearance">{{ tr('settings.appearance') }}</h2></div>
+  <div class="form-grid settings-form-pad">
+    <label><span data-i18n="settings.theme">{{ tr('settings.theme') }}</span><select id="theme-select"><option value="dark">{{ tr('settings.theme_dark') }}</option><option value="light">{{ tr('settings.theme_light') }}</option><option value="system">{{ tr('settings.theme_system') }}</option></select></label>
+    <label><span data-i18n="settings.language">{{ tr('settings.language') }}</span><select id="language-select"><option value="en">English</option><option value="ru">Русский</option></select></label>
+  </div>
+</section>
+<section class="card">
+  <div class="card-head"><div><h2 data-i18n="settings.status">{{ tr('settings.status') }}</h2><p>{{ tr('settings.status_help') }}</p></div></div>
+  <form id="app-settings-form" class="settings-form-pad">
+    <div class="setup-grid">
+      <label><span>{{ tr('settings.refresh_interval') }}</span><input id="settings-refresh-seconds" type="number" min="2" max="60" value="{{ refresh_seconds }}"><small>{{ tr('settings.refresh_help') }}</small></label>
+      <label><span>{{ tr('settings.online_threshold') }}</span><input id="settings-online-threshold" type="number" min="30" max="3600" value="{{ online_threshold }}"><small>{{ tr('settings.online_help') }}</small></label>
+      <label><span>{{ tr('server.interface') }}</span><input value="{{ interface }}" disabled><small>{{ tr('settings.interface_help') }}</small></label>
+    </div>
+    <div class="settings-save-row"><button class="btn primary" type="submit">{{ tr('common.save') }}</button></div>
+    <div class="operation-status" id="app-settings-status" hidden></div>
+  </form>
+</section>
+</div>
+
+<section class="card backup-card">
+  <div class="card-head">
+    <div><h2>{{ tr('settings.backups') }}</h2><p>{{ tr('settings.backups_subtitle') }}</p></div>
+    <span class="badge managed">{{ tr('settings.backups_always_on') }}</span>
+  </div>
+  <div class="backup-settings-grid">
+    <label><span>{{ tr('settings.backup_retention') }}</span><input id="settings-backup-retention" type="number" min="1" max="200" value="{{ backup_retention }}"><small>{{ tr('settings.backup_retention_help') }}</small></label>
+    <dl class="kv-list compact-kv"><div><dt>{{ tr('settings.backup_count') }}</dt><dd id="settings-backup-count">—</dd></div><div><dt>{{ tr('settings.last_backup') }}</dt><dd id="settings-last-backup">—</dd></div></dl>
+  </div>
+  <div class="backup-save-row"><button class="btn" type="button" id="save-backup-settings-button">{{ tr('common.save') }}</button></div>
+
+  <div class="migration-backup-block">
+    <div class="migration-backup-copy">
+      <h3>{{ tr('settings.full_backup_title') }}</h3>
+      <p>{{ tr('settings.full_backup_help') }}</p>
+      <div class="inline-note danger-note migration-secret-warning">{{ tr('settings.full_backup_secret_warning') }}</div>
+      <ul class="migration-components">
+        <li>{{ tr('settings.full_backup_component_wg') }}</li>
+        <li>{{ tr('settings.full_backup_component_db') }}</li>
+        <li>{{ tr('settings.full_backup_component_clients') }}</li>
+        <li>{{ tr('settings.full_backup_component_system') }}</li>
+      </ul>
+    </div>
+    <div class="migration-actions">
+      <button class="btn primary" type="button" id="migration-backup-download-button">{{ tr('settings.full_backup_download') }}</button>
+      <div class="migration-restore-box">
+        <input id="migration-backup-file" type="file" accept=".wgtbackup,application/octet-stream" hidden>
+        <button class="btn" type="button" id="migration-backup-select-button">{{ tr('settings.full_backup_select') }}</button>
+        <div class="migration-selected-file" id="migration-selected-file">{{ tr('settings.full_backup_no_file') }}</div>
+        <button class="btn danger" type="button" id="migration-backup-restore-button" disabled>{{ tr('settings.full_backup_restore') }}</button>
+      </div>
+    </div>
+  </div>
+  <div class="operation-status migration-status" id="migration-backup-status" hidden></div>
+</section>
+
+<section class="card telegram-card">
+  <div class="card-head">
+    <div><h2>{{ tr('settings.telegram') }}</h2><p>{{ tr('settings.telegram_subtitle') }}</p></div>
+    <span class="badge" id="telegram-status-badge">{{ tr('settings.telegram_not_configured') }}</span>
+  </div>
+  <form id="telegram-settings-form" class="telegram-settings-body">
+    <div class="telegram-enable-row">
+      <label class="checkbox"><input id="telegram-enabled" type="checkbox"><span>{{ tr('settings.telegram_enabled') }}</span></label>
+      <div class="telegram-runtime"><b id="telegram-bot-name">—</b><span id="telegram-last-poll" class="muted">—</span></div>
+    </div>
+    <div class="telegram-grid">
+      <label><span>{{ tr('settings.telegram_token') }}</span><input id="telegram-token" type="password" maxlength="256" autocomplete="off" placeholder=""><small>{{ tr('settings.telegram_token_help') }} {{ tr('settings.telegram_token_keep') }}</small></label>
+      <label><span>{{ tr('settings.telegram_language') }}</span><select id="telegram-language"><option value="auto">{{ tr('settings.telegram_language_auto') }}</option><option value="en">English</option><option value="ru">Русский</option></select><small>{{ tr('settings.telegram_setup_note') }}</small></label>
+      <label><span>{{ tr('settings.telegram_endpoint') }}</span><input id="telegram-endpoint" maxlength="253" autocomplete="off" placeholder="vpn.example.com"><small>{{ tr('settings.telegram_endpoint_help') }}</small></label>
+      <label><span>{{ tr('settings.telegram_dns') }}</span><input id="telegram-dns" maxlength="255" autocomplete="off" placeholder="1.1.1.1, 8.8.8.8"><small>{{ tr('settings.telegram_dns_help') }}</small></label>
+      <label class="telegram-ids-field"><span>{{ tr('settings.telegram_allowed_ids') }}</span><textarea id="telegram-allowed-ids" class="controlled-textarea mono" rows="5" placeholder="123456789"></textarea><small>{{ tr('settings.telegram_allowed_ids_help') }}</small></label>
+    </div>
+    <div class="operation-status" id="telegram-settings-status" hidden></div>
+    <div class="telegram-actions">
+      <button class="btn small danger" type="button" id="telegram-remove-token-button">{{ tr('settings.telegram_remove_token') }}</button>
+      <span class="telegram-actions-spacer"></span>
+      <button class="btn" type="button" id="telegram-test-button">{{ tr('settings.telegram_test') }}</button>
+      <button class="btn primary" type="submit">{{ tr('settings.telegram_save') }}</button>
+    </div>
+  </form>
+</section>
+
+<section class="card users-card">
+  <div class="card-head">
+    <div>
+      <h2>{{ tr('settings.users') }}</h2>
+      <p>{{ tr('settings.users_subtitle') }}</p>
+    </div>
+    <button type="button" class="btn" id="add-user-button">{{ tr('settings.add_user') }}</button>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>{{ tr('settings.user_name') }}</th><th>{{ tr('settings.user_created') }}</th><th>{{ tr('settings.user_last_login') }}</th><th>{{ tr('settings.user_actions') }}</th></tr></thead>
+      <tbody id="users-table-body"><tr><td colspan="4" class="empty">{{ tr('common.loading') }}</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card advanced-card">
+  <div class="card-head">
+    <div>
+      <h2 data-i18n="settings.advanced">{{ tr('settings.advanced') }}</h2>
+      <p data-i18n="settings.advanced_subtitle">{{ tr('settings.advanced_subtitle') }}</p>
+    </div>
+    <span class="badge warn" data-i18n="settings.expert_mode">{{ tr('settings.expert_mode') }}</span>
+  </div>
+  <div class="advanced-action-row">
+    <div>
+      <b data-i18n="settings.raw_config_title">{{ tr('settings.raw_config_title') }}</b>
+      <p class="hint" data-i18n="settings.raw_config_help">{{ tr('settings.raw_config_help') }}</p>
+    </div>
+    <button class="btn" id="raw-config-button" data-i18n="settings.edit_raw_config">{{ tr('settings.edit_raw_config') }}</button>
+  </div>
+</section>
+
+<section class="card about-card">
+  <div class="card-head"><h2 data-i18n="settings.about">{{ tr('settings.about') }}</h2></div>
+  <dl class="kv-list">
+    <div><dt>WGTools</dt><dd>v{{ version }}</dd></div>
+    <div><dt data-i18n="settings.mode">{{ tr('settings.mode') }}</dt><dd data-i18n="settings.full_mode">{{ tr('settings.full_mode') }}</dd></div>
+  </dl>
+</section>
+
+
+<div class="modal-backdrop" id="user-modal" hidden>
+  <div class="modal-card user-modal" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
+    <div class="modal-head">
+      <div><h2 id="user-modal-title">{{ tr('settings.add_user') }}</h2><p>{{ tr('settings.user_equal_rights') }}</p></div>
+      <button class="icon-btn" type="button" data-modal-close="user-modal">×</button>
+    </div>
+    <form id="user-form">
+      <div class="modal-body">
+        <div class="setup-grid user-form-grid">
+          <label><span>{{ tr('auth.username') }}</span><input id="new-user-name" maxlength="64" autocomplete="off" required></label>
+          <label><span>{{ tr('auth.password') }}</span><input id="new-user-password" type="password" minlength="8" maxlength="256" autocomplete="new-password" required></label>
+          <label><span>{{ tr('auth.password_repeat') }}</span><input id="new-user-password-repeat" type="password" minlength="8" maxlength="256" autocomplete="new-password" required></label>
+        </div>
+        <div class="operation-status" id="user-form-status" hidden></div>
+      </div>
+      <div class="modal-actions"><button type="button" class="btn" data-modal-close="user-modal">{{ tr('common.cancel') }}</button><button type="submit" class="btn primary">{{ tr('common.save') }}</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="password-modal" hidden>
+  <div class="modal-card user-modal" role="dialog" aria-modal="true" aria-labelledby="password-modal-title">
+    <div class="modal-head">
+      <div><h2 id="password-modal-title">{{ tr('settings.change_password') }}</h2><p id="password-user-name"></p></div>
+      <button class="icon-btn" type="button" data-modal-close="password-modal">×</button>
+    </div>
+    <form id="password-form">
+      <div class="modal-body">
+        <input type="hidden" id="password-user-id">
+        <div class="setup-grid user-form-grid">
+          <label><span>{{ tr('settings.new_password') }}</span><input id="password-new" type="password" minlength="8" maxlength="256" autocomplete="new-password" required></label>
+          <label><span>{{ tr('auth.password_repeat') }}</span><input id="password-repeat" type="password" minlength="8" maxlength="256" autocomplete="new-password" required></label>
+        </div>
+        <div class="operation-status" id="password-form-status" hidden></div>
+      </div>
+      <div class="modal-actions"><button type="button" class="btn" data-modal-close="password-modal">{{ tr('common.cancel') }}</button><button type="submit" class="btn primary">{{ tr('common.save') }}</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="raw-config-modal" hidden>
+  <div class="modal-card raw-config-modal" role="dialog" aria-modal="true" aria-labelledby="raw-config-title">
+    <div class="modal-head">
+      <div>
+        <h2 id="raw-config-title" data-i18n="settings.raw_config_title">{{ tr('settings.raw_config_title') }}</h2>
+        <p><span id="raw-config-path" class="mono">/etc/wireguard/{{ interface }}.conf</span></p>
+      </div>
+      <button class="icon-btn" type="button" data-modal-close="raw-config-modal">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="inline-note danger-note" data-i18n="settings.raw_config_warning">{{ tr('settings.raw_config_warning') }}</div>
+      <div class="raw-config-toolbar">
+        <span class="muted" data-i18n="settings.syntax_hint">{{ tr('settings.syntax_hint') }}</span>
+        <button class="btn small" type="button" id="reload-raw-config-button" data-i18n="settings.reload_config">{{ tr('settings.reload_config') }}</button>
+      </div>
+      <div class="wg-config-editor" id="wg-config-editor">
+        <pre id="raw-config-highlight" aria-hidden="true"></pre>
+        <textarea id="raw-config-text" class="mono" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+      </div>
+      <div class="operation-status" id="raw-config-status" hidden></div>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn" data-modal-close="raw-config-modal" data-i18n="common.cancel">{{ tr('common.cancel') }}</button>
+      <button type="button" class="btn primary danger-confirm" id="apply-raw-config-button" data-i18n="settings.save_apply">{{ tr('settings.save_apply') }}</button>
+    </div>
+  </div>
+</div>
+{% endblock %}

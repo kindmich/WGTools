@@ -1,0 +1,148 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="page-head page-head-actions">
+  <div>
+    <h1 data-i18n="clients.title">{{ tr('clients.title') }}</h1>
+    <p data-i18n="clients.subtitle">{{ tr('clients.subtitle') }}</p>
+  </div>
+  <button class="btn primary" id="add-client-button" data-i18n="clients.add">{{ tr('clients.add') }}</button>
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <div>
+      <h2 data-i18n="clients.peers">{{ tr('clients.peers') }}</h2>
+      <p data-i18n="clients.peers_subtitle">{{ tr('clients.peers_subtitle') }}</p>
+    </div>
+    <button class="btn" id="refresh-button" data-i18n="common.refresh">{{ tr('common.refresh') }}</button>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th data-i18n="clients.name">{{ tr('clients.name') }}</th>
+        <th data-i18n="clients.address">{{ tr('clients.address') }}</th>
+        <th data-i18n="clients.remote_networks">{{ tr('clients.remote_networks') }}</th>
+        <th data-i18n="clients.keepalive">{{ tr('clients.keepalive') }}</th>
+        <th data-i18n="clients.status">{{ tr('clients.status') }}</th>
+        <th data-i18n="clients.handshake">{{ tr('clients.handshake') }}</th>
+        <th>RX / TX</th>
+        <th data-i18n="clients.actions">{{ tr('clients.actions') }}</th>
+      </tr></thead>
+      <tbody id="client-body"><tr><td colspan="8" class="empty">{{ tr('common.loading') }}</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<div class="modal-backdrop" id="client-editor-modal" hidden>
+  <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="client-editor-title">
+    <div class="modal-head">
+      <div>
+        <h2 id="client-editor-title" data-i18n="clients.create_title">{{ tr('clients.create_title') }}</h2>
+        <p id="client-editor-subtitle" data-i18n="clients.create_subtitle">{{ tr('clients.create_subtitle') }}</p>
+      </div>
+      <button class="icon-btn" type="button" data-modal-close="client-editor-modal">×</button>
+    </div>
+    <form id="client-editor-form">
+      <div class="modal-body">
+        <div class="setup-section-title" data-i18n="clients.server_peer">{{ tr('clients.server_peer') }}</div>
+        <div class="setup-grid">
+          <label>
+            <span data-i18n="clients.name">{{ tr('clients.name') }}</span>
+            <input id="client-name" maxlength="64" placeholder="Peer name" required>
+          </label>
+          <label>
+            <span data-i18n="clients.type">{{ tr('clients.type') }}</span>
+            <select id="client-type">
+              <option value="client" data-i18n="clients.client">{{ tr('clients.client') }}</option>
+              <option value="site_to_site" data-i18n="clients.site_to_site">{{ tr('clients.site_to_site') }}</option>
+            </select>
+          </label>
+          <label>
+            <span data-i18n="clients.address">{{ tr('clients.address') }}</span>
+            <input id="client-vpn-address" class="mono" placeholder="10.77.0.10/32" required>
+            <small data-i18n="clients.address_hint">{{ tr('clients.address_hint') }}</small>
+          </label>
+          <label>
+            <span data-i18n="clients.keepalive">{{ tr('clients.keepalive') }}</span>
+            <input id="client-keepalive" type="number" min="0" max="65535" value="25">
+            <small data-i18n="clients.keepalive_hint">{{ tr('clients.keepalive_hint') }}</small>
+          </label>
+        </div>
+        <label class="field-block" id="client-remote-networks-field" hidden>
+          <span data-i18n="clients.remote_networks">{{ tr('clients.remote_networks') }}</span>
+          <textarea id="client-remote-networks" class="mono controlled-textarea" rows="3" placeholder="192.168.60.0/24"></textarea>
+          <small data-i18n="clients.remote_hint">{{ tr('clients.remote_hint') }}</small>
+        </label>
+
+        <div id="client-config-fields">
+          <div class="setup-section-title section-space" data-i18n="clients.generated_config">{{ tr('clients.generated_config') }}</div>
+          <div class="setup-grid">
+            <label>
+              <span data-i18n="clients.server_host">{{ tr('clients.server_host') }}</span>
+              <input id="client-server-host" class="mono" list="client-endpoint-history" autocomplete="off" placeholder="vpn.example.com">
+              <datalist id="client-endpoint-history"></datalist>
+              <small data-i18n="clients.server_host_hint">{{ tr('clients.server_host_hint') }}</small>
+            </label>
+            <label>
+              <span data-i18n="clients.server_port">{{ tr('clients.server_port') }}</span>
+              <input id="client-server-port" class="mono" type="number" min="1" max="65535" readonly>
+              <small data-i18n="clients.server_port_hint">{{ tr('clients.server_port_hint') }}</small>
+            </label>
+            <label>
+              <span data-i18n="clients.route_preset">{{ tr('clients.route_preset') }}</span>
+              <select id="client-route-preset">
+                <option value="full" data-i18n="clients.route_full">{{ tr('clients.route_full') }}</option>
+                <option value="full_except_local" data-i18n="clients.route_full_except_local">{{ tr('clients.route_full_except_local') }}</option>
+                <option value="vpn_lan" data-i18n="clients.route_vpn_lan">{{ tr('clients.route_vpn_lan') }}</option>
+                <option value="vpn" data-i18n="clients.route_vpn">{{ tr('clients.route_vpn') }}</option>
+                <option value="custom" data-i18n="clients.route_custom">{{ tr('clients.route_custom') }}</option>
+              </select>
+            </label>
+            <label>
+              <span data-i18n="clients.dns">{{ tr('clients.dns') }}</span>
+              <input id="client-dns" class="mono" placeholder="192.168.50.1">
+              <small data-i18n="clients.dns_hint">{{ tr('clients.dns_hint') }}</small>
+            </label>
+          </div>
+          <label class="field-block section-space-small">
+            <span data-i18n="clients.client_allowed_ips">{{ tr('clients.client_allowed_ips') }}</span>
+            <textarea id="client-allowed-ips" class="mono controlled-textarea" rows="3" placeholder="0.0.0.0/0"></textarea>
+          </label>
+        </div>
+
+        <div class="inline-note warn-note" id="unmanaged-client-note" hidden data-i18n="clients.unmanaged_note">{{ tr('clients.unmanaged_note') }}</div>
+        <div class="operation-status" id="client-editor-status" hidden></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-modal-close="client-editor-modal" data-i18n="common.cancel">{{ tr('common.cancel') }}</button>
+        <button type="submit" class="btn primary" id="save-client-button" data-i18n="common.save">{{ tr('common.save') }}</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="client-config-modal" hidden>
+  <div class="modal-card config-modal" role="dialog" aria-modal="true" aria-labelledby="client-config-title">
+    <div class="modal-head">
+      <div>
+        <h2 id="client-config-title" data-i18n="clients.config_title">{{ tr('clients.config_title') }}</h2>
+        <p data-i18n="clients.config_private_warning">{{ tr('clients.config_private_warning') }}</p>
+      </div>
+      <button class="icon-btn" type="button" data-modal-close="client-config-modal">×</button>
+    </div>
+    <div class="config-layout">
+      <div>
+        <textarea id="client-config-text" class="config-text mono" readonly></textarea>
+        <div class="config-buttons">
+          <button class="btn" type="button" id="copy-config-button" data-i18n="clients.copy_config">{{ tr('clients.copy_config') }}</button>
+          <button class="btn primary" type="button" id="download-config-button" data-i18n="clients.download_config">{{ tr('clients.download_config') }}</button>
+        </div>
+      </div>
+      <div class="qr-panel">
+        <div id="client-qr-loading" class="muted" data-i18n="clients.qr_loading">{{ tr('clients.qr_loading') }}</div>
+        <img id="client-qr-image" alt="WireGuard QR code" hidden>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
