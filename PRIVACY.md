@@ -32,11 +32,11 @@ The bot uses long polling and sends the messages/files necessary for the actions
 
 When an administrator installs packages from the UI or runs the installer, `apt` contacts the Debian repositories configured on the host.
 
-### GitHub bootstrap installer
+### GitHub installation and updates
 
 The public top-level `install.sh` downloads the WGTools source archive from this GitHub repository.
 
-The current runtime application does not otherwise require GitHub access.
+The running application contacts GitHub only when an authenticated administrator explicitly clicks **Check for updates** or **Update WGTools**. It reads the latest published Release metadata from `api.github.com` and, after update confirmation, downloads the corresponding official source archive from GitHub. There is no background update polling or silent auto-update.
 
 ## Local browser data
 

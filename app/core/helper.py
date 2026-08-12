@@ -34,6 +34,9 @@ ALLOWED_ACTIONS = {
     "access_rule_delete",
     "migration_backup_create",
     "migration_restore",
+    "update_check",
+    "update_status",
+    "update_schedule",
 }
 
 
@@ -56,6 +59,12 @@ def run_helper(action: str, payload: dict[str, Any] | None = None) -> dict[str, 
         timeout = 45
     elif action == "migration_restore":
         timeout = 480
+    elif action == "update_check":
+        timeout = 20
+    elif action == "update_status":
+        timeout = 10
+    elif action == "update_schedule":
+        timeout = 30
 
     cmd = [HELPER_PATH, action, WG_INTERFACE]
     input_text = json.dumps(payload or {}) if payload is not None else None

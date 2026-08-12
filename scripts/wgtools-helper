@@ -15,10 +15,12 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
-ALLOWED_ACTIONS = {"snapshot", "diagnostics", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "client_config", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore"}
+ALLOWED_ACTIONS = {"snapshot", "diagnostics", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "client_config", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore", "update_check", "update_status", "update_schedule", "update_apply"}
 ALLOWED_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 LOCK_PATH = Path("/run/wgtools.lock")
 WG_DIR = Path("/etc/wireguard")
@@ -32,6 +34,17 @@ MIGRATION_SAFETY_DIR = DATA_DIR / "migration-backups"
 SYSCTL_FILE = Path("/etc/sysctl.d/99-wgtools-wireguard.conf")
 MIGRATION_FORMAT_VERSION = 1
 MIGRATION_MAX_BYTES = 64 * 1024 * 1024
+APP_DIR = Path("/opt/wgtools")
+ENV_FILE = Path("/etc/wgtools/wgtools.env")
+HELPER_INSTALL_PATH = Path("/usr/local/libexec/wgtools-helper")
+SYSTEMD_DIR = Path("/etc/systemd/system")
+UPDATE_STATUS_PATH = DATA_DIR / "update-status.json"
+UPDATE_LOCK_PATH = Path("/run/wgtools-update.lock")
+UPDATE_BACKUP_DIR = DATA_DIR / "update-backups"
+GITHUB_OWNER = "KindMich"
+GITHUB_REPOSITORY = "WGTools"
+GITHUB_API_VERSION = "2026-03-10"
+UPDATE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 
 def run(cmd: list[str], timeout: int = 8, input_text: str | None = None) -> tuple[int, str, str]:
@@ -2955,6 +2968,475 @@ def migration_restore(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
         shutil.rmtree(rollback_tree, ignore_errors=True)
 
 
+def _current_wgtools_version() -> str:
+    try:
+        value = (APP_DIR / "VERSION").read_text(encoding="utf-8").strip()
+        return value or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _version_tuple(value: str) -> tuple[int, int, int] | None:
+    text = str(value or "").strip()
+    if text.startswith("v"):
+        text = text[1:]
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", text)
+    if not match:
+        return None
+    return tuple(int(match.group(i)) for i in range(1, 4))
+
+
+def _github_json(url: str, *, timeout: int = 10) -> dict[str, Any]:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            "User-Agent": f"WGTools/{_current_wgtools_version()}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if int(getattr(response, "status", 200)) != 200:
+                raise RuntimeError(f"GitHub returned HTTP {getattr(response, 'status', 'unknown')}")
+            raw = response.read(2 * 1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"GitHub update check failed with HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach GitHub: {exc.reason}") from exc
+    if len(raw) > 2 * 1024 * 1024:
+        raise RuntimeError("GitHub response exceeded the safety limit")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError("GitHub returned invalid release metadata") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("GitHub returned unexpected release metadata")
+    return data
+
+
+def _release_payload(release: dict[str, Any]) -> dict[str, Any]:
+    tag = str(release.get("tag_name") or "").strip()
+    match = UPDATE_TAG_RE.fullmatch(tag)
+    if not match:
+        raise RuntimeError(f"Latest GitHub release has an unsupported tag: {tag or 'missing'}")
+    if bool(release.get("draft")) or bool(release.get("prerelease")):
+        raise RuntimeError("Latest GitHub release is not a stable published release")
+    latest_version = ".".join(match.groups())
+    current_version = _current_wgtools_version()
+    current_tuple = _version_tuple(current_version)
+    latest_tuple = _version_tuple(latest_version)
+    update_available = bool(current_tuple and latest_tuple and latest_tuple > current_tuple)
+    return {
+        "ok": True,
+        "current_version": current_version,
+        "latest_version": latest_version,
+        "tag_name": tag,
+        "update_available": update_available,
+        "release_name": str(release.get("name") or tag),
+        "release_notes": str(release.get("body") or "")[:50000],
+        "release_url": str(release.get("html_url") or f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/releases/tag/{tag}"),
+        "published_at": str(release.get("published_at") or ""),
+        "tarball_url": str(release.get("tarball_url") or ""),
+    }
+
+
+def update_check() -> dict[str, Any]:
+    url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/releases/latest"
+    return _release_payload(_github_json(url))
+
+
+def _write_update_status(data: dict[str, Any]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        DATA_DIR.chmod(0o700)
+    except OSError:
+        pass
+    payload = dict(data)
+    payload["updated_at"] = int(time.time())
+    temp = UPDATE_STATUS_PATH.with_name(f".{UPDATE_STATUS_PATH.name}.{os.getpid()}.tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.chmod(0o600)
+    os.replace(temp, UPDATE_STATUS_PATH)
+
+
+def update_status() -> dict[str, Any]:
+    if not UPDATE_STATUS_PATH.exists():
+        return {"ok": True, "state": "idle", "current_version": _current_wgtools_version()}
+    try:
+        data = json.loads(UPDATE_STATUS_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid status")
+    except Exception:
+        return {"ok": True, "state": "idle", "current_version": _current_wgtools_version()}
+    data["ok"] = True
+    data["current_version"] = _current_wgtools_version()
+    return data
+
+
+def _current_web_port() -> int:
+    service = SYSTEMD_DIR / "wgtools.service"
+    try:
+        text = service.read_text(encoding="utf-8", errors="replace")
+        match = re.search(r"--port\s+(\d{1,5})", text)
+        if match:
+            port = int(match.group(1))
+            if 1 <= port <= 65535:
+                return port
+    except Exception:
+        pass
+    return 8341
+
+
+def _download_update_source(url: str, destination: Path) -> None:
+    if not url.startswith("https://api.github.com/") and not url.startswith("https://github.com/") and not url.startswith("https://codeload.github.com/"):
+        raise RuntimeError("GitHub release returned an unexpected download URL")
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            "User-Agent": f"WGTools/{_current_wgtools_version()}",
+        },
+    )
+    total = 0
+    max_bytes = 128 * 1024 * 1024
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response, destination.open("wb") as handle:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError("Update source archive exceeded the 128 MB safety limit")
+                handle.write(chunk)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Could not download the update: GitHub returned HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not download the update from GitHub: {exc.reason}") from exc
+    if total == 0:
+        raise RuntimeError("Downloaded update archive is empty")
+    destination.chmod(0o600)
+
+
+def _extract_update_source(archive: Path, destination: Path) -> Path:
+    destination.mkdir(parents=True, exist_ok=True)
+    root = destination.resolve()
+    with tarfile.open(archive, "r:*") as tar:
+        members = tar.getmembers()
+        if not members:
+            raise RuntimeError("Update source archive is empty")
+        for member in members:
+            name = member.name
+            if member.issym() or member.islnk():
+                raise RuntimeError(f"Update archive contains a link and was rejected: {name}")
+            target = (destination / name).resolve()
+            try:
+                target.relative_to(root)
+            except Exception as exc:
+                raise RuntimeError("Update archive contains an unsafe path") from exc
+        tar.extractall(destination)
+    roots = [p for p in destination.iterdir() if p.is_dir()]
+    if len(roots) != 1:
+        raise RuntimeError("Update archive has an unexpected directory layout")
+    return roots[0]
+
+
+def _validate_update_source(source_root: Path, expected_version: str) -> None:
+    required = [
+        "VERSION",
+        "app/main.py",
+        "app/locales/en.json",
+        "app/locales/ru.json",
+        "scripts/install.sh",
+        "scripts/uninstall.sh",
+        "scripts/wgtools-helper",
+        "systemd/wgtools.service",
+        "systemd/wgtools-telegram.service",
+        "requirements.txt",
+    ]
+    for relative in required:
+        if not (source_root / relative).is_file():
+            raise RuntimeError(f"Update archive is missing required file: {relative}")
+    actual_version = (source_root / "VERSION").read_text(encoding="utf-8").strip()
+    if actual_version != expected_version:
+        raise RuntimeError(f"Update archive version mismatch: expected {expected_version}, got {actual_version or 'empty'}")
+    for locale in (source_root / "app/locales/en.json", source_root / "app/locales/ru.json"):
+        json.loads(locale.read_text(encoding="utf-8"))
+    rc, out, err = run(["bash", "-n", str(source_root / "scripts/install.sh")], timeout=15)
+    if rc != 0:
+        raise RuntimeError(f"Update installer syntax check failed: {err or out}")
+    rc, out, err = run(["python3", "-m", "py_compile", str(source_root / "app/main.py"), str(source_root / "scripts/wgtools-helper")], timeout=30)
+    if rc != 0:
+        raise RuntimeError(f"Update Python syntax check failed: {err or out}")
+
+
+def _create_app_rollback_archive(current_version: str) -> Path:
+    UPDATE_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    UPDATE_BACKUP_DIR.chmod(0o700)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    path = UPDATE_BACKUP_DIR / f"WGTools-app-pre-update-v{current_version}-{stamp}.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        if APP_DIR.exists():
+            tar.add(APP_DIR, arcname="opt/wgtools", recursive=True)
+        files = [
+            (ENV_FILE, "etc/wgtools/wgtools.env"),
+            (HELPER_INSTALL_PATH, "usr/local/libexec/wgtools-helper"),
+            (SYSTEMD_DIR / "wgtools.service", "etc/systemd/system/wgtools.service"),
+            (SYSTEMD_DIR / "wgtools-telegram.service", "etc/systemd/system/wgtools-telegram.service"),
+        ]
+        for source, arcname in files:
+            if source.exists():
+                tar.add(source, arcname=arcname, recursive=False)
+    path.chmod(0o600)
+    return path
+
+
+def _restore_app_rollback_archive(archive: Path) -> None:
+    restore_root = Path(tempfile.mkdtemp(prefix="wgtools-update-rollback-", dir="/run"))
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            root = restore_root.resolve()
+            for member in tar.getmembers():
+                target = (restore_root / member.name).resolve()
+                try:
+                    target.relative_to(root)
+                except Exception as exc:
+                    raise RuntimeError("Rollback archive contains an unsafe path") from exc
+            tar.extractall(restore_root)
+        systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+        run([systemctl, "stop", "wgtools.service"], timeout=30)
+        run([systemctl, "stop", "wgtools-telegram.service"], timeout=30)
+        restored_app = restore_root / "opt/wgtools"
+        if not restored_app.is_dir():
+            raise RuntimeError("Rollback archive does not contain the previous application")
+        shutil.rmtree(APP_DIR, ignore_errors=True)
+        shutil.copytree(restored_app, APP_DIR, symlinks=True)
+        replacements = [
+            (restore_root / "etc/wgtools/wgtools.env", ENV_FILE, 0o644),
+            (restore_root / "usr/local/libexec/wgtools-helper", HELPER_INSTALL_PATH, 0o755),
+            (restore_root / "etc/systemd/system/wgtools.service", SYSTEMD_DIR / "wgtools.service", 0o644),
+            (restore_root / "etc/systemd/system/wgtools-telegram.service", SYSTEMD_DIR / "wgtools-telegram.service", 0o644),
+        ]
+        for source, destination, mode in replacements:
+            if source.exists():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+                destination.chmod(mode)
+        run([systemctl, "daemon-reload"], timeout=30)
+        rc, out, err = run([systemctl, "restart", "wgtools.service"], timeout=45)
+        if rc != 0:
+            raise RuntimeError(f"Could not restart the previous WGTools web service: {err or out}")
+        run([systemctl, "restart", "wgtools-telegram.service"], timeout=30)
+    finally:
+        shutil.rmtree(restore_root, ignore_errors=True)
+
+
+def _prune_update_backups() -> None:
+    if not UPDATE_BACKUP_DIR.exists():
+        return
+    groups = ["WGTools-app-pre-update-*.tar.gz", "WGTools-pre-update-*.wgtbackup"]
+    for pattern in groups:
+        files = sorted(UPDATE_BACKUP_DIR.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in files[3:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+
+def update_schedule(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    existing = update_status()
+    if str(existing.get("state") or "") in {"queued", "running", "rolling_back"}:
+        raise RuntimeError("A WGTools update is already running")
+    latest = update_check()
+    if not latest.get("update_available"):
+        return {**latest, "scheduled": False, "message": "WGTools is already up to date"}
+    requested = str(payload.get("tag") or latest.get("tag_name") or "").strip()
+    if requested != str(latest.get("tag_name") or ""):
+        raise RuntimeError("The requested version is no longer the latest published WGTools release. Check for updates again.")
+    if not UPDATE_TAG_RE.fullmatch(requested):
+        raise RuntimeError("Invalid update tag")
+    unit = f"wgtools-update-{int(time.time())}-{os.getpid()}"
+    _write_update_status({
+        "state": "queued",
+        "target_tag": requested,
+        "target_version": str(latest.get("latest_version") or ""),
+        "current_version": _current_wgtools_version(),
+        "message": "Update queued",
+        "release_url": latest.get("release_url"),
+        "unit": unit,
+    })
+    systemd_run = shutil.which("systemd-run") or "/usr/bin/systemd-run"
+    rc, out, err = run([
+        systemd_run,
+        "--quiet",
+        "--collect",
+        f"--unit={unit}",
+        "--property=Type=oneshot",
+        f"--setenv=WGTOOLS_UPDATE_TAG={requested}",
+        str(HELPER_INSTALL_PATH),
+        "update_apply",
+        iface,
+    ], timeout=20)
+    if rc != 0:
+        _write_update_status({
+            "state": "error",
+            "target_tag": requested,
+            "current_version": _current_wgtools_version(),
+            "message": f"Could not start the update job: {err or out}",
+            "rollback_ok": True,
+        })
+        raise RuntimeError(f"Could not start the update job: {err or out}")
+    return {"ok": True, "scheduled": True, "target_tag": requested, "unit": unit}
+
+
+def update_apply(iface: str) -> dict[str, Any]:
+    tag = str(os.environ.get("WGTOOLS_UPDATE_TAG") or "").strip()
+    match = UPDATE_TAG_RE.fullmatch(tag)
+    if not match:
+        raise RuntimeError("Update job did not receive a valid target tag")
+    target_version = ".".join(match.groups())
+    current_version = _current_wgtools_version()
+    if _version_tuple(target_version) is None or _version_tuple(current_version) is None:
+        raise RuntimeError("WGTools version format is invalid")
+    if _version_tuple(target_version) <= _version_tuple(current_version):
+        _write_update_status({
+            "state": "success",
+            "target_tag": tag,
+            "target_version": target_version,
+            "current_version": current_version,
+            "message": "WGTools is already up to date",
+        })
+        return {"ok": True, "message": "WGTools is already up to date"}
+
+    release_url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/releases/tags/{tag}"
+    release = _github_json(release_url)
+    info = _release_payload(release)
+    if info.get("tag_name") != tag:
+        raise RuntimeError("GitHub returned metadata for a different release")
+    tarball_url = str(info.get("tarball_url") or "")
+    if not tarball_url:
+        raise RuntimeError("GitHub release does not provide a source archive")
+
+    port = _current_web_port()
+    rollback_archive: Path | None = None
+    migration_archive: Path | None = None
+    work_root = Path(tempfile.mkdtemp(prefix="wgtools-update-", dir="/run"))
+    try:
+        _write_update_status({
+            "state": "running",
+            "phase": "backup",
+            "target_tag": tag,
+            "target_version": target_version,
+            "current_version": current_version,
+            "message": "Creating safety backups before the update",
+            "release_url": info.get("release_url"),
+        })
+        migration_archive = locked_call(lambda: _build_migration_archive(iface, UPDATE_BACKUP_DIR, prefix="WGTools-pre-update"))
+        rollback_archive = _create_app_rollback_archive(current_version)
+        _prune_update_backups()
+
+        archive = work_root / f"{tag}.tar.gz"
+        _write_update_status({
+            "state": "running",
+            "phase": "download",
+            "target_tag": tag,
+            "target_version": target_version,
+            "current_version": current_version,
+            "message": "Downloading the published GitHub release source",
+            "state_backup": migration_archive.name,
+            "app_backup": rollback_archive.name,
+            "release_url": info.get("release_url"),
+        })
+        _download_update_source(tarball_url, archive)
+        source_root = _extract_update_source(archive, work_root / "source")
+        _validate_update_source(source_root, target_version)
+
+        _write_update_status({
+            "state": "running",
+            "phase": "install",
+            "target_tag": tag,
+            "target_version": target_version,
+            "current_version": current_version,
+            "message": "Installing the update. The web interface will restart briefly.",
+            "state_backup": migration_archive.name,
+            "app_backup": rollback_archive.name,
+            "release_url": info.get("release_url"),
+        })
+        env = {**os.environ, "WG_INTERFACE": iface, "WGTOOLS_PORT": str(port)}
+        try:
+            proc = subprocess.run(
+                ["bash", str(source_root / "scripts/install.sh")],
+                cwd=str(source_root),
+                capture_output=True,
+                text=True,
+                timeout=900,
+                check=False,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("Update installer timed out after 15 minutes") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "update installer failed").strip()[-5000:]
+            raise RuntimeError(f"Update installer failed: {detail}")
+        installed_version = _current_wgtools_version()
+        if installed_version != target_version:
+            raise RuntimeError(f"Update finished but installed version is {installed_version}, expected {target_version}")
+        systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+        rc, out, err = run([systemctl, "is-active", "wgtools.service"], timeout=15)
+        if rc != 0 or out.strip() != "active":
+            raise RuntimeError(f"Updated WGTools web service is not active: {err or out}")
+        _write_update_status({
+            "state": "success",
+            "phase": "done",
+            "target_tag": tag,
+            "target_version": target_version,
+            "current_version": installed_version,
+            "message": f"WGTools was updated successfully to v{target_version}",
+            "state_backup": migration_archive.name,
+            "app_backup": rollback_archive.name,
+            "release_url": info.get("release_url"),
+        })
+        return {"ok": True, "message": f"WGTools updated to v{target_version}", "version": target_version}
+    except Exception as exc:
+        rollback_ok = False
+        rollback_error = ""
+        if rollback_archive and rollback_archive.exists():
+            _write_update_status({
+                "state": "rolling_back",
+                "phase": "rollback",
+                "target_tag": tag,
+                "target_version": target_version,
+                "current_version": _current_wgtools_version(),
+                "message": "Update failed. Restoring the previous WGTools application automatically.",
+                "error": str(exc),
+                "state_backup": migration_archive.name if migration_archive else None,
+                "app_backup": rollback_archive.name,
+            })
+            try:
+                _restore_app_rollback_archive(rollback_archive)
+                rollback_ok = True
+            except Exception as rollback_exc:
+                rollback_error = str(rollback_exc)
+        _write_update_status({
+            "state": "error",
+            "phase": "done",
+            "target_tag": tag,
+            "target_version": target_version,
+            "current_version": _current_wgtools_version(),
+            "message": "WGTools update failed; the previous application was restored." if rollback_ok else "WGTools update failed and automatic application rollback also failed.",
+            "error": str(exc),
+            "rollback_ok": rollback_ok,
+            "rollback_error": rollback_error,
+            "state_backup": migration_archive.name if migration_archive else None,
+            "app_backup": rollback_archive.name if rollback_archive else None,
+        })
+        raise RuntimeError(str(exc))
+    finally:
+        shutil.rmtree(work_root, ignore_errors=True)
+
 def locked_call(func):
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with LOCK_PATH.open("w") as lock:
@@ -2962,6 +3444,16 @@ def locked_call(func):
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError("Another WGTools operation is already running") from exc
+        return func()
+
+
+def update_locked_call(func):
+    UPDATE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with UPDATE_LOCK_PATH.open("w") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Another WGTools update is already running") from exc
         return func()
 
 
@@ -3038,6 +3530,15 @@ def main() -> int:
         elif action == "migration_restore":
             payload = read_json_stdin()
             result = locked_call(lambda: migration_restore(iface, payload))
+        elif action == "update_check":
+            result = update_check()
+        elif action == "update_status":
+            result = update_status()
+        elif action == "update_schedule":
+            payload = read_json_stdin()
+            result = update_schedule(iface, payload)
+        elif action == "update_apply":
+            result = update_locked_call(lambda: update_apply(iface))
         else:
             raise RuntimeError("Unsupported action")
         print(json.dumps(result, ensure_ascii=False))

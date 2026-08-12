@@ -808,6 +808,124 @@
     $('migration-backup-restore-button')?.addEventListener('click',restoreMigrationBackup);
   }
 
+  let updateRelease=null;
+  let updatePollTimer=null;
+
+  function setUpdateBadge(text,kind=''){
+    const badge=$('update-status-badge'); if(!badge)return;
+    badge.textContent=text; badge.className=`badge ${kind}`.trim();
+  }
+
+  function renderUpdateRelease(data){
+    updateRelease=data||null;
+    const latest=$('update-latest-version'); if(latest)latest.textContent=data?.latest_version?`v${data.latest_version}`:'—';
+    const current=$('update-current-version'); if(current&&data?.current_version)current.textContent=data.current_version;
+    const notesWrap=$('update-release-notes-wrap'), notes=$('update-release-notes'), link=$('update-release-link');
+    if(notesWrap)notesWrap.hidden=!data?.release_notes;
+    if(notes)notes.textContent=data?.release_notes||'';
+    if(link&&data?.release_url)link.href=data.release_url;
+    const apply=$('apply-update-button');
+    if(data?.update_available){
+      setUpdateBadge(t('settings.update_available','Update available'),'warn');
+      if(apply){apply.hidden=false;apply.disabled=false;apply.textContent=`${t('settings.update_wgtools','Update WGTools')} · v${data.latest_version}`;}
+      operationStatus('update-operation-status',`${t('settings.update_available','Update available')}: v${data.current_version} → v${data.latest_version}`,'working');
+    }else{
+      setUpdateBadge(t('settings.update_current','Up to date'),'managed');
+      if(apply){apply.hidden=true;apply.disabled=true;}
+      operationStatus('update-operation-status',t('settings.update_no_update','WGTools is already up to date.'),'success');
+    }
+  }
+
+  async function checkUpdates(){
+    const check=$('check-updates-button'), apply=$('apply-update-button');
+    if(check)check.disabled=true;if(apply)apply.disabled=true;
+    setUpdateBadge(t('common.checking','Checking…'),'warn');
+    operationStatus('update-operation-status',t('settings.update_checking','Checking the latest published GitHub Release…'),'working');
+    try{
+      const r=await fetch('/api/update/check',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||t('settings.update_check_failed','Could not check for updates'));
+      renderUpdateRelease(d);
+    }catch(e){
+      setUpdateBadge(t('settings.update_check_failed','Check failed'),'');
+      operationStatus('update-operation-status',e.message,'error');toast(e.message);
+    }finally{
+      if(check)check.disabled=false;
+      if(apply&&updateRelease?.update_available)apply.disabled=false;
+    }
+  }
+
+  function updateProgressText(data){
+    if(data?.state==='queued')return t('settings.update_queued','Update queued. Waiting for the updater service…');
+    if(data?.state==='rolling_back')return t('settings.update_rolling_back','Update failed. Restoring the previous WGTools application…');
+    if(data?.state==='running'){
+      if(data.phase==='download')return t('settings.update_downloading','Downloading and validating the GitHub release…');
+      if(data.phase==='install')return t('settings.update_installing','Installing the update. The web interface may be unavailable briefly…');
+      return t('settings.update_running','Creating safety backups…');
+    }
+    return data?.message||t('settings.update_status_unknown','Update status is unavailable. Retrying…');
+  }
+
+  async function pollUpdateStatus(deadline=Date.now()+12*60*1000){
+    if(updatePollTimer){clearTimeout(updatePollTimer);updatePollTimer=null;}
+    if(Date.now()>deadline){operationStatus('update-operation-status',t('settings.update_status_unknown','Update status is unavailable. Retrying…'),'error');return;}
+    try{
+      const r=await fetch('/api/update/status',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Status unavailable');
+      if(d.state==='success'){
+        const version=d.target_version||d.current_version||'';
+        setUpdateBadge(t('settings.update_current','Up to date'),'managed');
+        operationStatus('update-operation-status',t('settings.update_success','WGTools was updated successfully to v{version}. Reloading…').replace('{version}',version),'success');
+        setTimeout(()=>location.reload(),1400);return;
+      }
+      if(d.state==='error'){
+        setUpdateBadge(t('settings.update_failed','Update failed'),'');
+        let message=d.error||d.message||t('settings.update_failed','WGTools update failed.');
+        if(d.rollback_ok)message+=`\n${t('settings.update_rollback_ok','The previous WGTools application was restored automatically.')}`;
+        operationStatus('update-operation-status',message,'error');
+        const check=$('check-updates-button'), apply=$('apply-update-button');if(check)check.disabled=false;if(apply)apply.disabled=false;
+        return;
+      }
+      setUpdateBadge(d.state==='rolling_back'?t('settings.update_failed','Update failed'):t('settings.update_available','Updating…'),'warn');
+      operationStatus('update-operation-status',updateProgressText(d),'working');
+    }catch(_){
+      operationStatus('update-operation-status',t('settings.update_installing','Installing the update. The web interface may be unavailable briefly…'),'working');
+    }
+    updatePollTimer=setTimeout(()=>pollUpdateStatus(deadline),2000);
+  }
+
+  async function applyUpdate(){
+    if(!updateRelease?.update_available||!updateRelease?.tag_name)return;
+    const current=updateRelease.current_version||$('update-current-version')?.textContent||'';
+    const latest=updateRelease.latest_version||'';
+    const question=t('settings.update_confirm','Update WGTools from v{current} to v{latest}? A full backup and application rollback copy will be created first. The web interface will restart briefly.').replace('{current}',current).replace('{latest}',latest);
+    if(!confirm(question))return;
+    const check=$('check-updates-button'), apply=$('apply-update-button');if(check)check.disabled=true;if(apply)apply.disabled=true;
+    setUpdateBadge(t('settings.update_available','Updating…'),'warn');
+    operationStatus('update-operation-status',t('settings.update_starting','Starting the update…'),'working');
+    try{
+      const r=await fetch('/api/update/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tag:updateRelease.tag_name})});
+      const d=await r.json();if(!r.ok)throw new Error(d.error||t('settings.update_failed','WGTools update failed.'));
+      if(!d.scheduled){operationStatus('update-operation-status',d.message||t('settings.update_no_update','WGTools is already up to date.'),'success');if(check)check.disabled=false;return;}
+      operationStatus('update-operation-status',t('settings.update_queued','Update queued. Waiting for the updater service…'),'working');
+      setTimeout(()=>pollUpdateStatus(),1200);
+    }catch(e){operationStatus('update-operation-status',e.message,'error');setUpdateBadge(t('settings.update_failed','Update failed'),'');if(check)check.disabled=false;if(apply)apply.disabled=false;}
+  }
+
+  async function resumeUpdateStatus(){
+    if(page!=='settings'||!$('check-updates-button'))return;
+    try{
+      const r=await fetch('/api/update/status',{cache:'no-store'});const d=await r.json();if(!r.ok)return;
+      const age=Date.now()/1000-Number(d.updated_at||0);
+      if(['queued','running','rolling_back'].includes(d.state)){const check=$('check-updates-button'),apply=$('apply-update-button');if(check)check.disabled=true;if(apply)apply.disabled=true;pollUpdateStatus();}
+      else if(d.state==='success'&&age<300){operationStatus('update-operation-status',String(d.message||''),'success');}
+      else if(d.state==='error'&&age<300){let msg=d.error||d.message||t('settings.update_failed','WGTools update failed.');if(d.rollback_ok)msg+=`\n${t('settings.update_rollback_ok','The previous WGTools application was restored automatically.')}`;operationStatus('update-operation-status',msg,'error');}
+    }catch(_){}
+  }
+
+  function bindUpdates(){
+    $('check-updates-button')?.addEventListener('click',checkUpdates);
+    $('apply-update-button')?.addEventListener('click',applyUpdate);
+    resumeUpdateStatus();
+  }
+
   function bindAppSettings(){ $('app-settings-form')?.addEventListener('submit',saveAppSettings); $('save-backup-settings-button')?.addEventListener('click',()=>$('app-settings-form')?.requestSubmit()); }
 
   function setTheme(value){ localStorage.setItem('wgtools.theme',value); let actual=value; if(value==='system')actual=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'; document.documentElement.dataset.theme=actual; }
@@ -822,7 +940,7 @@
   }
 
   async function boot(){
-    setTheme(localStorage.getItem('wgtools.theme')||'dark'); initSettings(); bindHelp(); bindAppSettings(); bindMigrationBackup(); bindTelegramSettings(); bindWireGuardControls(); bindProvisioning(); bindServerEditor(); bindServerRules(); bindClientManagement(); bindRawConfigEditor(); bindUserManagement();
+    setTheme(localStorage.getItem('wgtools.theme')||'dark'); initSettings(); bindHelp(); bindAppSettings(); bindUpdates(); bindMigrationBackup(); bindTelegramSettings(); bindWireGuardControls(); bindProvisioning(); bindServerEditor(); bindServerRules(); bindClientManagement(); bindRawConfigEditor(); bindUserManagement();
     $('refresh-button')?.addEventListener('click',()=>fetchSnapshot(true)); $('diagnostics-button')?.addEventListener('click',diagnostics);
     await fetchSnapshot();
     if(page!=='settings') timer=setInterval(()=>fetchSnapshot(false),Math.max(2,refreshSeconds)*1000);

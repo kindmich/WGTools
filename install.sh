@@ -2,12 +2,12 @@
 set -euo pipefail
 
 # Small public bootstrap installer.
-# It downloads a clean WGTools source snapshot and then runs scripts/install.sh.
+# By default it resolves the latest stable GitHub Release, downloads that exact
+# public source snapshot, and then runs scripts/install.sh.
 # For maximum transparency, inspect this file and scripts/install.sh before use.
 
 REPO="KindMich/WGTools"
-DEFAULT_REF="v0.13.2"
-REF="${WGTOOLS_REF:-$DEFAULT_REF}"
+REF="${WGTOOLS_REF:-}"
 TMP_DIR=""
 
 cleanup() {
@@ -28,6 +28,22 @@ for cmd in curl tar; do
   fi
 done
 
+if [[ -z "$REF" ]]; then
+  echo "Resolving the latest stable WGTools release..."
+  LATEST_URL="$(curl -fsSL --retry 3 --connect-timeout 15 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  REF="${LATEST_URL##*/}"
+  if [[ ! "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Could not resolve a stable WGTools release tag from GitHub." >&2
+    echo "For intentional development testing you can set WGTOOLS_REF=main." >&2
+    exit 1
+  fi
+fi
+
+if [[ "$REF" != "main" && "$REF" != "master" && ! "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Invalid WGTOOLS_REF: $REF" >&2
+  exit 1
+fi
+
 TMP_DIR="$(mktemp -d /tmp/wgtools-bootstrap.XXXXXX)"
 ARCHIVE="$TMP_DIR/wgtools.tar.gz"
 
@@ -43,15 +59,8 @@ archive_url() {
 URL="$(archive_url "$REF")"
 echo "Downloading WGTools source: $REF"
 if ! curl -fL --retry 3 --connect-timeout 15 "$URL" -o "$ARCHIVE"; then
-  if [[ -z "${WGTOOLS_REF:-}" && "$REF" != "main" ]]; then
-    echo "Release tag $REF is not available yet; falling back to main." >&2
-    REF="main"
-    URL="$(archive_url "$REF")"
-    curl -fL --retry 3 --connect-timeout 15 "$URL" -o "$ARCHIVE"
-  else
-    echo "Unable to download WGTools source from GitHub." >&2
-    exit 1
-  fi
+  echo "Unable to download WGTools source ref: $REF" >&2
+  exit 1
 fi
 
 tar -xzf "$ARCHIVE" -C "$TMP_DIR"

@@ -145,6 +145,10 @@ class PasswordRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class UpdateApplyRequest(BaseModel):
+    tag: str = Field(min_length=2, max_length=64)
+
+
 class TelegramSettingsRequest(BaseModel):
     enabled: bool = False
     bot_token: str = Field(default="", max_length=256)
@@ -313,6 +317,29 @@ def api_app_settings_update(payload: AppSettingsRequest):
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
+
+@app.get("/api/update/check")
+def api_update_check():
+    try:
+        return run_helper("update_check")
+    except HelperError as exc:
+        return JSONResponse(status_code=502, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/update/status")
+def api_update_status():
+    try:
+        return run_helper("update_status")
+    except HelperError as exc:
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/update/apply")
+def api_update_apply(payload: UpdateApplyRequest):
+    try:
+        return run_helper("update_schedule", {"tag": payload.tag})
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 def _unlink_quiet(path: Path) -> None:

@@ -120,11 +120,29 @@
 </section>
 
 <section class="card about-card">
-  <div class="card-head"><h2 data-i18n="settings.about">{{ tr('settings.about') }}</h2></div>
-  <dl class="kv-list">
-    <div><dt>WGTools</dt><dd>v{{ version }}</dd></div>
+  <div class="card-head">
+    <div><h2 data-i18n="settings.about">{{ tr('settings.about') }}</h2><p>{{ tr('settings.update_subtitle') }}</p></div>
+    <span class="badge" id="update-status-badge">{{ tr('settings.update_not_checked') }}</span>
+  </div>
+  <dl class="kv-list about-kv">
+    <div><dt>{{ tr('settings.current_version') }}</dt><dd>v<span id="update-current-version">{{ version }}</span></dd></div>
+    <div><dt>{{ tr('settings.latest_version') }}</dt><dd id="update-latest-version">—</dd></div>
     <div><dt data-i18n="settings.mode">{{ tr('settings.mode') }}</dt><dd data-i18n="settings.full_mode">{{ tr('settings.full_mode') }}</dd></div>
   </dl>
+  <div class="update-panel">
+    <div class="update-notes" id="update-release-notes-wrap" hidden>
+      <div class="update-notes-head"><b>{{ tr('settings.release_notes') }}</b><a id="update-release-link" href="https://github.com/KindMich/WGTools/releases" target="_blank" rel="noopener noreferrer">{{ tr('settings.open_release') }}</a></div>
+      <pre id="update-release-notes"></pre>
+    </div>
+    <div class="update-actions">
+      <a class="btn" href="https://github.com/KindMich/WGTools" target="_blank" rel="noopener noreferrer">{{ tr('settings.project_github') }}</a>
+      <span class="update-actions-spacer"></span>
+      <button class="btn" type="button" id="check-updates-button">{{ tr('settings.check_updates') }}</button>
+      <button class="btn primary" type="button" id="apply-update-button" hidden>{{ tr('settings.update_wgtools') }}</button>
+    </div>
+    <div class="operation-status" id="update-operation-status" hidden></div>
+    <p class="hint update-safety-hint">{{ tr('settings.update_safety_hint') }}</p>
+  </div>
 </section>
 
 

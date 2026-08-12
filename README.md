@@ -8,6 +8,18 @@ WGTools provides a web UI for server provisioning, peer management, routing, fir
 
 [Русская версия README](README.ru.md)
 
+## Screenshots
+
+### Dashboard
+
+![WGTools dashboard](docs/screenshots/dashboard.png)
+
+### Server, routing and firewall
+
+![WGTools server management](docs/screenshots/server.png)
+
+> Screenshots use documentation/example data; private infrastructure details are not published.
+
 ## Features
 
 - Dashboard with WireGuard state, peer handshakes, traffic and server CPU/RAM/network metrics.
@@ -39,6 +51,7 @@ WGTools provides a web UI for server provisioning, peer management, routing, fir
 - Portable full `.wgtbackup` migration backup and restore.
 - Optional Telegram Bot for status, peer creation/removal and WireGuard start/restart/stop.
 - Built-in user help.
+- Opt-in update checker and one-click updater using official GitHub Releases, with pre-update backup and automatic application rollback.
 
 ## Supported platform
 
@@ -54,10 +67,10 @@ The shortest installation path is:
 curl -fsSL https://raw.githubusercontent.com/KindMich/WGTools/main/install.sh | sudo bash
 ```
 
-The bootstrap script downloads the public WGTools source tree and runs [`scripts/install.sh`](scripts/install.sh). At the end it prints the detected local URL, for example:
+The bootstrap script first resolves the **latest stable published GitHub Release**, downloads that exact public source tree and runs [`scripts/install.sh`](scripts/install.sh). It never silently installs an unpublished `main` snapshot. At the end it prints the detected local URL, for example:
 
 ```text
-WGTools v0.13.2 is installed.
+WGTools v0.14.0 is installed.
 Open: http://192.168.50.10:8341
 ```
 
@@ -93,7 +106,7 @@ sudo ./scripts/install.sh
 You can also pin a public release tag before installing:
 
 ```bash
-git checkout v0.13.2
+git checkout v0.14.0
 sudo ./scripts/install.sh
 ```
 
@@ -120,8 +133,25 @@ Runtime outbound connections are limited to functionality you explicitly use:
 - **Telegram Bot:** contacts `api.telegram.org` only when Telegram integration is configured and enabled.
 - **Package installation:** Debian `apt` contacts the package repositories configured on your server.
 - **Bootstrap installation:** the public `install.sh` downloads WGTools source from GitHub.
+- **Update check/update:** only when an administrator clicks the update controls, WGTools reads the latest published Release metadata from `api.github.com` and downloads the selected official source archive from GitHub.
 
 See [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md) for details.
+
+## Updates
+
+Open **Settings → About** and click **Check for updates**. WGTools checks the latest stable published GitHub Release; it does not update automatically or silently.
+
+When **Update WGTools** is confirmed, WGTools:
+
+1. creates a full `.wgtbackup` safety copy;
+2. creates a rollback archive of the currently installed application and systemd/helper files;
+3. downloads the source archive for the selected official GitHub Release;
+4. validates its version, required files and basic syntax;
+5. runs the normal WGTools installer in a separate transient systemd job;
+6. restarts the web service;
+7. automatically restores the previous application if installation fails.
+
+The update UI may be briefly unavailable while the web service restarts. WireGuard configuration/state is backed up separately and is not silently replaced by the updater.
 
 ## Authentication
 
@@ -177,7 +207,23 @@ If you intentionally want to remove the preserved data too, inspect it first and
 sudo rm -rf /var/lib/wgtools
 ```
 
-WGTools does not automatically remove an existing WireGuard server during uninstall.
+WGTools does **not** automatically remove an existing WireGuard server during uninstall. This is intentional: uninstalling the web panel should not unexpectedly drop active VPN tunnels.
+
+If you also want to completely remove the managed `wg0` server and Debian WireGuard packages, review the interface name first and then run:
+
+```bash
+sudo systemctl disable --now wg-quick@wg0.service 2>/dev/null || true
+sudo ip link delete wg0 2>/dev/null || true
+sudo rm -f /etc/wireguard/wg0.conf
+sudo rm -f /etc/sysctl.d/99-wgtools-wireguard.conf
+sudo apt-get purge -y wireguard wireguard-tools
+sudo rmdir /etc/wireguard 2>/dev/null || true
+sudo sysctl --system
+```
+
+If Debian reports packages that are no longer required, you can review them separately with `sudo apt-get autoremove` before confirming their removal.
+
+If your installation uses an interface other than `wg0`, replace `wg0` in the commands above. Stopping WireGuard before deleting its configuration allows `wg-quick` to execute the configured `PostDown` cleanup rules.
 
 ## Services and logs
 
@@ -198,7 +244,7 @@ WGTools/
 │   ├── uninstall.sh         # WGTools uninstaller
 │   └── wgtools-helper       # Privileged system/WireGuard helper
 ├── systemd/                 # systemd units
-├── docs/                    # Architecture and maintainer documentation
+├── docs/                    # Architecture, maintainer docs and public screenshots
 ├── install.sh               # Small GitHub bootstrap installer
 ├── requirements.txt
 ├── VERSION

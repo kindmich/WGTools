@@ -2,6 +2,17 @@
 
 All notable public changes to WGTools are documented here.
 
+## v0.14.0
+
+- Added an opt-in update checker under **Settings → About** using official published GitHub Releases.
+- Added one-click WGTools updates with release metadata/changelog display.
+- Updates run in a separate transient systemd job so the web service can safely replace and restart itself.
+- Added pre-update full `.wgtbackup` state backup plus a separate application rollback archive.
+- Added automatic application rollback when update installation fails.
+- Added a neutral Project / GitHub link in About.
+- Expanded uninstall documentation and uninstaller output to make it explicit that WireGuard is preserved, with optional full WireGuard cleanup commands.
+- Added sanitized public interface screenshots to the README.
+
 ## v0.13.2
 
 - Reconciles the live `iptables` FORWARD chain against active WGTools-managed client policy after managed configuration transactions.

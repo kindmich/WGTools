@@ -2,7 +2,7 @@
 
 1. Update `VERSION`.
 2. Update `CHANGELOG.md`.
-3. Update `DEFAULT_REF` in the top-level `install.sh` to the new tag.
+3. Confirm the top-level `install.sh` still resolves the latest stable published GitHub Release by default (do not hard-code the new tag).
 4. Run local validation:
 
 ```bash
@@ -17,10 +17,12 @@ bash -n install.sh scripts/install.sh scripts/uninstall.sh
 7. Create an annotated tag, for example:
 
 ```bash
-git tag -a v0.13.2 -m "WGTools v0.13.2"
-git push origin v0.13.2
+git tag -a v0.14.0 -m "WGTools v0.14.0"
+git push origin v0.14.0
 ```
 
 8. Create a GitHub Release from that tag and paste the relevant changelog section.
 9. Test the public one-line installer on a clean Debian VM.
 10. Test backup/restore and a real client connection before marking the release stable.
+11. From an installed release that already contains the updater, test **Settings → About → Check for updates / Update WGTools** against the new published release. Verify the pre-update backups, temporary web restart and final version.
+12. For the first updater-capable release, a full end-to-end update test can be performed on a disposable VM by installing the release code, temporarily lowering only `/opt/wgtools/VERSION`, then updating back to the real published release. Never use this trick on production.

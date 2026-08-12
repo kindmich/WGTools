@@ -45,7 +45,7 @@ fi
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR"
 cp -a "$SOURCE_DIR"/. "$APP_DIR"/
-rm -rf "$APP_DIR/.venv"
+rm -rf "$APP_DIR/.git" "$APP_DIR/.github" "$APP_DIR/.venv"
 find "$APP_DIR" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 chown -R root:root "$APP_DIR"
 
@@ -58,6 +58,7 @@ install -o root -g root -m 0755 "$APP_DIR/scripts/wgtools-helper" /usr/local/lib
 
 cat > /etc/wgtools/wgtools.env <<ENV
 WGTOOLS_INTERFACE=$WG_INTERFACE
+WGTOOLS_PORT=$WEB_PORT
 WGTOOLS_HELPER=/usr/local/libexec/wgtools-helper
 WGTOOLS_REFRESH_SECONDS=5
 WGTOOLS_ONLINE_THRESHOLD_SECONDS=180

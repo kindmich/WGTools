@@ -12,7 +12,8 @@ This is intentional in the current architecture because WGTools must be able to:
 - run `wg`, `wg-quick`, `ip`, `sysctl` and `iptables`;
 - install WireGuard packages when the administrator explicitly requests it;
 - start, stop and restart the WireGuard systemd unit;
-- create protected backups and perform rollback.
+- create protected backups and perform rollback;
+- stage an explicitly requested WGTools update from an official GitHub Release.
 
 The privileged implementation is visible in [`scripts/wgtools-helper`](scripts/wgtools-helper) and the systemd units under [`systemd/`](systemd/).
 
@@ -49,11 +50,13 @@ Treat the following as secrets:
 
 Never attach these files to a public issue without removing all secrets.
 
-## Backups and rollback
+## Backups, rollback and updates
 
 WGTools creates backups before configuration operations that can disrupt WireGuard. Raw configuration apply and migration restore include validation and rollback paths.
 
-A backup is not a substitute for an independent server/VM backup.
+The built-in updater is opt-in. Before installing a newer stable GitHub Release it creates both a full state backup and an application rollback archive, validates the downloaded source tree, then runs the normal installer in a separate transient systemd job. If installation fails, WGTools attempts to restore the previous application automatically.
+
+A backup or automatic rollback is not a substitute for an independent server/VM backup.
 
 ## Reporting a vulnerability
 

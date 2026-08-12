@@ -21,12 +21,20 @@ It reads and changes WireGuard state, routes, firewall/NAT, backups and server p
 
 `app/telegram_bot.py` runs as a separate systemd service. It reads Telegram configuration from the same local WGTools state and uses the Telegram Bot API only when enabled.
 
+### Update job
+
+Update checks are initiated manually from **Settings → About**. The helper reads the latest stable GitHub Release metadata without authentication. If the administrator confirms an update, WGTools schedules a one-shot transient systemd job outside the web-service cgroup so the updater can safely replace and restart the web application that launched it.
+
+Before replacement, the updater creates a full state backup and a separate rollback archive containing the current `/opt/wgtools` application, helper, environment file and systemd units. The downloaded release source is validated before the normal installer runs. On installation failure the previous application is restored automatically.
+
 ### Storage
 
 - `/var/lib/wgtools/wgtools.db` — users, preferences, Telegram settings and WGTools-managed metadata.
 - `/var/lib/wgtools/session.key` — session-signing secret.
 - `/var/lib/wgtools/backups/` — automatic WireGuard configuration backups.
 - `/var/lib/wgtools/migration-backups/` — pre-restore safety backups.
+- `/var/lib/wgtools/update-backups/` — pre-update state backups and application rollback archives (last few copies retained).
+- `/var/lib/wgtools/update-status.json` — local progress/result of the latest update job.
 - `/etc/wireguard/wg0.conf` — the actual WireGuard configuration.
 
 ## Configuration ownership
