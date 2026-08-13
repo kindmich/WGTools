@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.16.3
+
+- Added 24-hour minimum, average and maximum summaries above the CPU and memory history graphs.
+- Added separate RX and TX minimum, average and maximum rate summaries above the network history graph.
+
+## v0.16.2
+
+- Online peers are now highlighted with green status text and a subtle breathing green indicator on Dashboard and Clients.
+- Respects the browser `prefers-reduced-motion` accessibility setting.
+
+## v0.16.1
+
+- Changed allowed-local-address exceptions from a resizable textarea to a single-line input.
+- Full Tunnel except local networks now keeps the generated client `AllowedIPs` at `0.0.0.0/0` only.
+- Added a read-only reference block showing which local and Site-to-site networks are blocked by the server-side policy.
+
+## v0.16.0
+
+- Added per-client local access exceptions for **Full tunnel except local networks**. Individual IPs/CIDRs can stay reachable inside otherwise blocked LAN/Site-to-site networks.
+- Added managed ACCEPT exception rules ahead of broader managed REJECT policies while preserving automatic cleanup and runtime reconciliation.
+- Route presets now expose current Site-to-site topology: Full tunnel except local networks shows the protected LAN/Site-to-site networks, VPN + local LAN includes them, and Custom routes starts empty when selected.
+- Added WGTools application icon in the browser tab and header/login header based on the new project mark.
+
+## v0.15.1
+
+- Moved the full backup create/select/restore controls to the bottom of the backup block for better visual alignment.
+
+## v0.15.0
+
+- Redesigned full backup/restore controls into a compact Create / Select / filename / Restore row.
+- Raw wg0.conf editor now closes after a successful apply and shows a clear bottom-right result notification.
+- Added client duplication with automatic unique name/VPN address suggestions and duplicate validation.
+- Added delayed contextual tooltips for buttons and controls.
+- Telegram Bot can now resend existing managed client configs and QR codes; WireGuard service controls use compact icon buttons.
+- Dashboard CPU, memory and network cards now keep and display rolling 24-hour history graphs.
+- Simplified multi-destination firewall guidance to comma-separated values.
+
 All notable public changes to WGTools are documented here.
 
 ## v0.14.0

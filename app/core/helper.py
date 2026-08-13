@@ -13,6 +13,8 @@ class HelperError(RuntimeError):
 
 ALLOWED_ACTIONS = {
     "snapshot",
+    "metrics_sample",
+    "metrics_history",
     "diagnostics",
     "wireguard_start",
     "wireguard_stop",

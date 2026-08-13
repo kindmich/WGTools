@@ -39,17 +39,43 @@
     <div class="resource-value"><span id="cpu-percent">—</span><small>%</small></div>
     <div class="resource-sub" id="cpu-detail">—</div>
     <div class="resource-bar"><span id="cpu-bar"></span></div>
+    <div class="resource-history">
+      <div class="history-stats" aria-label="24 hour CPU statistics">
+        <span><small>{{ tr('dashboard.history_min') }}</small><b id="cpu-history-min">—</b></span>
+        <span><small>{{ tr('dashboard.history_avg') }}</small><b id="cpu-history-avg">—</b></span>
+        <span><small>{{ tr('dashboard.history_max') }}</small><b id="cpu-history-max">—</b></span>
+      </div>
+      <svg class="history-chart" viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true"><path class="history-grid" d="M0 63.5H320 M0 32H320 M0 .5H320"></path><path class="history-line primary" id="cpu-history-line"></path></svg>
+      <div class="history-caption"><span>{{ tr('dashboard.history_24h') }}</span><span>{{ tr('dashboard.history_now') }}</span></div>
+    </div>
   </section>
   <section class="card resource-card">
     <div class="resource-head"><span class="resource-icon">▣</span><span>{{ tr('dashboard.memory') }}</span></div>
     <div class="resource-value"><span id="memory-percent">—</span><small>%</small></div>
     <div class="resource-sub" id="memory-detail">—</div>
     <div class="resource-bar"><span id="memory-bar"></span></div>
+    <div class="resource-history">
+      <div class="history-stats" aria-label="24 hour memory statistics">
+        <span><small>{{ tr('dashboard.history_min') }}</small><b id="memory-history-min">—</b></span>
+        <span><small>{{ tr('dashboard.history_avg') }}</small><b id="memory-history-avg">—</b></span>
+        <span><small>{{ tr('dashboard.history_max') }}</small><b id="memory-history-max">—</b></span>
+      </div>
+      <svg class="history-chart" viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true"><path class="history-grid" d="M0 63.5H320 M0 32H320 M0 .5H320"></path><path class="history-line memory" id="memory-history-line"></path></svg>
+      <div class="history-caption"><span>{{ tr('dashboard.history_24h') }}</span><span>{{ tr('dashboard.history_now') }}</span></div>
+    </div>
   </section>
   <section class="card resource-card network-resource-card">
     <div class="resource-head"><span class="resource-icon">⇄</span><span>{{ tr('dashboard.network') }}</span></div>
     <div class="network-speed-row"><div><small>↓ RX</small><b id="network-rx-rate">—</b></div><div><small>↑ TX</small><b id="network-tx-rate">—</b></div></div>
     <div class="resource-sub"><span id="network-interface">—</span> · <span id="server-uptime">—</span></div>
+    <div class="resource-history network-history">
+      <div class="history-stats network-history-stats" aria-label="24 hour network statistics">
+        <div class="network-stat-row rx"><strong>RX</strong><span><small>{{ tr('dashboard.history_min') }}</small><b id="network-rx-history-min">—</b></span><span><small>{{ tr('dashboard.history_avg') }}</small><b id="network-rx-history-avg">—</b></span><span><small>{{ tr('dashboard.history_max') }}</small><b id="network-rx-history-max">—</b></span></div>
+        <div class="network-stat-row tx"><strong>TX</strong><span><small>{{ tr('dashboard.history_min') }}</small><b id="network-tx-history-min">—</b></span><span><small>{{ tr('dashboard.history_avg') }}</small><b id="network-tx-history-avg">—</b></span><span><small>{{ tr('dashboard.history_max') }}</small><b id="network-tx-history-max">—</b></span></div>
+      </div>
+      <svg class="history-chart" viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true"><path class="history-grid" d="M0 63.5H320 M0 32H320 M0 .5H320"></path><path class="history-line network-rx" id="network-rx-history-line"></path><path class="history-line network-tx" id="network-tx-history-line"></path></svg>
+      <div class="history-caption"><span>{{ tr('dashboard.history_24h') }} · RX / TX</span><span>{{ tr('dashboard.history_now') }}</span></div>
+    </div>
   </section>
 </div>
 

@@ -7,12 +7,14 @@
     (()=>{try{const saved=localStorage.getItem('wgtools.theme')||'dark';const actual=saved==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):saved;document.documentElement.dataset.theme=actual;}catch(_){}})();
   </script>
   <title>{{ app_name }}</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/favicon.png?v={{ version }}">
+  <link rel="apple-touch-icon" href="/static/img/wgtools-logo.png?v={{ version }}">
   <link rel="stylesheet" href="/static/css/app.css?v={{ version }}">
 </head>
 <body class="auth-body">
   <header class="auth-topbar">
     <div class="brand">
-      <div class="brand-mark">WG</div>
+      <img class="brand-mark brand-logo" src="/static/img/wgtools-logo.png?v={{ version }}" alt="WGTools">
       <div>
         <div class="brand-title">WGTools</div>
         <div class="brand-subtitle">WireGuard Server Manager · v{{ version }}</div>

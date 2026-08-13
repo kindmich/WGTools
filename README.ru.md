@@ -12,11 +12,19 @@ WGTools — открытая браузерная панель управлен�
 
 ### Главная
 
-![Главная WGTools](docs/screenshots/dashboard-v0140.png)
+![Главная WGTools](docs/screenshots/dashboard-v0163.png)
 
-### Сервер, маршрутизация и firewall
+### Маршрутизация и firewall
 
-![Управление сервером WGTools](docs/screenshots/server-v0140.png)
+![Маршрутизация и firewall WGTools](docs/screenshots/server-v0163.png)
+
+### Клиенты
+
+![Клиенты WGTools](docs/screenshots/clients-v0163.png)
+
+### Политика доступа клиента
+
+![Политика доступа клиента WGTools](docs/screenshots/client-policy-v0163.png)
 
 > На скриншотах используются тестовые/документационные данные; параметры личной инфраструктуры не публикуются.
 
@@ -77,6 +85,8 @@ sudo ./scripts/install.sh
 - обычные и Site-to-site клиенты;
 - QR и готовый `.conf` для клиентов, созданных WGTools;
 - Full Tunnel и Full Tunnel except local networks;
+- исключения IP/CIDR для доступа к отдельным адресам внутри заблокированных локальных/Site-to-site сетей;
+- пресеты маршрутов показывают актуальные локальные и Site-to-site сети в AllowedIPs;
 - firewall-правила с несколькими сетями назначения;
 - пользователи WGTools и авторизация;
 - raw-редактор `wg0.conf` для опытных пользователей;

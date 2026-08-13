@@ -24,12 +24,14 @@
     })();
   </script>
   <title>{{ app_name }}</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/favicon.png?v={{ version }}">
+  <link rel="apple-touch-icon" href="/static/img/wgtools-logo.png?v={{ version }}">
   <link rel="stylesheet" href="/static/css/app.css?v={{ version }}">
 </head>
 <body data-page="{{ page }}" data-refresh="{{ refresh_seconds }}" data-online-threshold="{{ online_threshold }}">
   <header class="topbar">
     <div class="brand">
-      <div class="brand-mark">WG</div>
+      <img class="brand-mark brand-logo" src="/static/img/wgtools-logo.png?v={{ version }}" alt="WGTools">
       <div>
         <div class="brand-title">WGTools</div>
         <div class="brand-subtitle">WireGuard Server Manager · v{{ version }}</div>
@@ -67,7 +69,7 @@
           <h2 id="help-modal-title">{{ tr('help.title') }}</h2>
           <p>{{ tr('help.subtitle') }}</p>
         </div>
-        <button class="icon-btn" type="button" data-modal-close="help-modal">×</button>
+        <button class="icon-btn" type="button" data-modal-close="help-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
       </div>
       <div class="help-layout">
         <nav class="help-nav" aria-label="{{ tr('help.navigation') }}">

@@ -12,11 +12,19 @@ WGTools provides a web UI for server provisioning, peer management, routing, fir
 
 ### Dashboard
 
-![WGTools dashboard](docs/screenshots/dashboard-v0140.png)
+![WGTools dashboard](docs/screenshots/dashboard-v0163.png)
 
-### Server, routing and firewall
+### Server routing and firewall
 
-![WGTools server management](docs/screenshots/server-v0140.png)
+![WGTools routing and firewall](docs/screenshots/server-v0163.png)
+
+### Clients
+
+![WGTools clients](docs/screenshots/clients-v0163.png)
+
+### Client access policy
+
+![WGTools client access policy](docs/screenshots/client-policy-v0163.png)
 
 > Screenshots use documentation/example data; private infrastructure details are not published.
 
@@ -41,6 +49,8 @@ WGTools provides a web UI for server provisioning, peer management, routing, fir
   - normal peers and site-to-site peers;
   - automatic free VPN address suggestion;
   - Full Tunnel, Full Tunnel except local networks, VPN + local network, VPN-only and custom routes;
+  - per-client IP/CIDR exceptions inside otherwise blocked local/Site-to-site networks;
+  - route presets with a clear reference view of local/Site-to-site networks;
   - generated `.conf` and QR code for WGTools-created clients;
   - live WireGuard apply without restarting the interface for normal peer operations.
 - Site-to-site route management with automatic cleanup when a peer is changed or removed.

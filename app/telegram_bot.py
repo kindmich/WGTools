@@ -37,6 +37,12 @@ BOT_TEXT = {
         "clients": "👥 Clients",
         "create": "➕ Create client",
         "delete": "➖ Delete client",
+        "configs": "📄 Configs",
+        "choose_config": "Choose a client. 📄 = configuration available, 🔒 = an older peer whose private key is not stored by WGTools.",
+        "no_configs": "No clients configured.",
+        "legacy_config_unavailable": "🔒 WGTools cannot recreate this older client configuration because the server does not have the client's private key. Only clients created by WGTools can be reissued as .conf/QR.",
+        "sending_config": "Preparing configuration for {name}…",
+        "config_sent": "✅ Configuration sent: {name}",
         "start": "▶️ Start WG",
         "restart": "🔄 Restart WG",
         "stop": "⏹ Stop WG",
@@ -80,6 +86,12 @@ BOT_TEXT = {
         "clients": "👥 Клиенты",
         "create": "➕ Создать клиента",
         "delete": "➖ Удалить клиента",
+        "configs": "📄 Конфиги",
+        "choose_config": "Выберите клиента. 📄 — конфиг доступен, 🔒 — старый peer, приватный ключ которого не хранится в WGTools.",
+        "no_configs": "Клиенты не настроены.",
+        "legacy_config_unavailable": "🔒 WGTools не может заново собрать конфигурацию этого старого клиента: на сервере нет его приватного ключа. Повторно выдавать .conf/QR можно только для клиентов, созданных WGTools.",
+        "sending_config": "Готовлю конфигурацию для {name}…",
+        "config_sent": "✅ Конфигурация отправлена: {name}",
         "start": "▶️ Запустить WG",
         "restart": "🔄 Перезапустить WG",
         "stop": "⏹ Остановить WG",
@@ -166,7 +178,8 @@ def main_keyboard(lang: str) -> dict[str, Any]:
         "inline_keyboard": [
             [{"text": tr(lang, "status"), "callback_data": "status"}, {"text": tr(lang, "clients"), "callback_data": "clients"}],
             [{"text": tr(lang, "create"), "callback_data": "create"}, {"text": tr(lang, "delete"), "callback_data": "delete"}],
-            [{"text": tr(lang, "start"), "callback_data": "start"}, {"text": tr(lang, "restart"), "callback_data": "restart"}, {"text": tr(lang, "stop"), "callback_data": "stop"}],
+            [{"text": tr(lang, "configs"), "callback_data": "configs"}],
+            [{"text": "▶️", "callback_data": "start"}, {"text": "🔄", "callback_data": "restart"}, {"text": "⏹️", "callback_data": "stop"}],
         ]
     }
 
@@ -332,6 +345,19 @@ def delete_keyboard(lang: str, peers: list[dict[str, Any]]) -> dict[str, Any]:
     return {"inline_keyboard": rows}
 
 
+def config_keyboard(lang: str, peers: list[dict[str, Any]]) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    for p in peers[:40]:
+        name = str(p.get("name") or "Peer")[:30]
+        addr = str(p.get("vpn_address") or "")[:20]
+        key = str(p.get("public_key") or "")
+        if key:
+            icon = "📄" if p.get("managed") else "🔒"
+            rows.append([{"text": f"{icon} {name} · {addr}", "callback_data": f"cfgpick:{key}"}])
+    rows.append([{"text": tr(lang, "back"), "callback_data": "menu"}])
+    return {"inline_keyboard": rows}
+
+
 def handle_message(update: dict[str, Any], settings: dict[str, Any], token: str, lang: str) -> None:
     message = update.get("message") or {}
     chat_id = int((message.get("chat") or {}).get("id") or 0)
@@ -424,6 +450,30 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
     if data == "create":
         PENDING[user_id] = {"step": "name", "created_at": int(time.time())}
         send_message(token, chat_id, tr(lang, "create_name"))
+        return
+    if data == "configs":
+        snap = run_helper("snapshot")
+        peers = snap.get("peers") or []
+        if not peers:
+            edit_message(token, chat_id, message_id, tr(lang, "no_configs"), back_keyboard(lang))
+        else:
+            edit_message(token, chat_id, message_id, tr(lang, "choose_config"), config_keyboard(lang, peers))
+        return
+    if data.startswith("cfgpick:"):
+        public_key = data.split(":", 1)[1]
+        snap = run_helper("snapshot")
+        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
+        if not peer:
+            edit_message(token, chat_id, message_id, tr(lang, "no_configs"), back_keyboard(lang))
+            return
+        if not peer.get("managed"):
+            edit_message(token, chat_id, message_id, tr(lang, "legacy_config_unavailable"), back_keyboard(lang))
+            return
+        name = str(peer.get("name") or "Peer")
+        edit_message(token, chat_id, message_id, tr(lang, "sending_config", name=name), back_keyboard(lang))
+        config = run_helper("client_config", {"public_key": public_key})
+        send_client_files(token, chat_id, config, lang)
+        send_message(token, chat_id, tr(lang, "config_sent", name=name), main_keyboard(lang))
         return
     if data == "delete":
         snap = run_helper("snapshot")

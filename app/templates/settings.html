@@ -47,13 +47,11 @@
       </ul>
     </div>
     <div class="migration-actions">
+      <input id="migration-backup-file" type="file" accept=".wgtbackup,application/octet-stream" hidden>
       <button class="btn primary" type="button" id="migration-backup-download-button">{{ tr('settings.full_backup_download') }}</button>
-      <div class="migration-restore-box">
-        <input id="migration-backup-file" type="file" accept=".wgtbackup,application/octet-stream" hidden>
-        <button class="btn" type="button" id="migration-backup-select-button">{{ tr('settings.full_backup_select') }}</button>
-        <div class="migration-selected-file" id="migration-selected-file">{{ tr('settings.full_backup_no_file') }}</div>
-        <button class="btn danger" type="button" id="migration-backup-restore-button" disabled>{{ tr('settings.full_backup_restore') }}</button>
-      </div>
+      <button class="btn" type="button" id="migration-backup-select-button">{{ tr('settings.full_backup_select') }}</button>
+      <div class="migration-selected-file" id="migration-selected-file">{{ tr('settings.full_backup_no_file') }}</div>
+      <button class="btn danger" type="button" id="migration-backup-restore-button" disabled>{{ tr('settings.full_backup_restore') }}</button>
     </div>
   </div>
   <div class="operation-status migration-status" id="migration-backup-status" hidden></div>
@@ -150,7 +148,7 @@
   <div class="modal-card user-modal" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
     <div class="modal-head">
       <div><h2 id="user-modal-title">{{ tr('settings.add_user') }}</h2><p>{{ tr('settings.user_equal_rights') }}</p></div>
-      <button class="icon-btn" type="button" data-modal-close="user-modal">×</button>
+      <button class="icon-btn" type="button" data-modal-close="user-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
     </div>
     <form id="user-form">
       <div class="modal-body">
@@ -170,7 +168,7 @@
   <div class="modal-card user-modal" role="dialog" aria-modal="true" aria-labelledby="password-modal-title">
     <div class="modal-head">
       <div><h2 id="password-modal-title">{{ tr('settings.change_password') }}</h2><p id="password-user-name"></p></div>
-      <button class="icon-btn" type="button" data-modal-close="password-modal">×</button>
+      <button class="icon-btn" type="button" data-modal-close="password-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
     </div>
     <form id="password-form">
       <div class="modal-body">
@@ -193,7 +191,7 @@
         <h2 id="raw-config-title" data-i18n="settings.raw_config_title">{{ tr('settings.raw_config_title') }}</h2>
         <p><span id="raw-config-path" class="mono">/etc/wireguard/{{ interface }}.conf</span></p>
       </div>
-      <button class="icon-btn" type="button" data-modal-close="raw-config-modal">×</button>
+      <button class="icon-btn" type="button" data-modal-close="raw-config-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
     </div>
     <div class="modal-body">
       <div class="inline-note danger-note" data-i18n="settings.raw_config_warning">{{ tr('settings.raw_config_warning') }}</div>

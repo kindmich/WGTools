@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-ALLOWED_ACTIONS = {"snapshot", "diagnostics", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "client_config", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore", "update_check", "update_status", "update_schedule", "update_apply"}
+ALLOWED_ACTIONS = {"snapshot", "metrics_sample", "metrics_history", "diagnostics", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "client_config", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore", "update_check", "update_status", "update_schedule", "update_apply"}
 ALLOWED_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 LOCK_PATH = Path("/run/wgtools.lock")
 WG_DIR = Path("/etc/wireguard")
@@ -29,6 +29,11 @@ CLIENT_DIR = DATA_DIR / "clients"
 BACKUP_DIR = DATA_DIR / "backups"
 DATABASE_PATH = DATA_DIR / "wgtools.db"
 METRICS_CACHE = Path("/run/wgtools-metrics.json")
+METRICS_HISTORY_PATH = DATA_DIR / "metrics-history.json"
+METRICS_HISTORY_STAMP = Path("/run/wgtools-metrics-history.stamp")
+METRICS_HISTORY_LOCK = Path("/run/wgtools-metrics-history.lock")
+METRICS_HISTORY_SECONDS = 24 * 60 * 60
+METRICS_HISTORY_SAMPLE_SECONDS = 60
 EXPORT_DIR = DATA_DIR / "exports"
 MIGRATION_SAFETY_DIR = DATA_DIR / "migration-backups"
 SYSCTL_FILE = Path("/etc/sysctl.d/99-wgtools-wireguard.conf")
@@ -205,6 +210,106 @@ def system_metrics(uplink: str | None) -> dict[str, Any]:
         },
         "uptime_seconds": uptime_seconds,
     }
+
+
+def _load_metrics_history() -> list[dict[str, Any]]:
+    try:
+        raw = json.loads(METRICS_HISTORY_PATH.read_text(encoding="utf-8")) if METRICS_HISTORY_PATH.exists() else []
+    except Exception:
+        raw = []
+    if not isinstance(raw, list):
+        return []
+    now = int(time.time())
+    cutoff = now - METRICS_HISTORY_SECONDS
+    result: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            ts = int(item.get("timestamp") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ts < cutoff or ts > now + 300:
+            continue
+        try:
+            result.append({
+                "timestamp": ts,
+                "cpu": round(float(item.get("cpu") or 0.0), 1),
+                "memory": round(float(item.get("memory") or 0.0), 1),
+                "rx": round(max(0.0, float(item.get("rx") or 0.0)), 1),
+                "tx": round(max(0.0, float(item.get("tx") or 0.0)), 1),
+            })
+        except (TypeError, ValueError):
+            continue
+    result.sort(key=lambda item: item["timestamp"])
+    return result[-1600:]
+
+
+def _record_metrics_history(metrics: dict[str, Any], *, force: bool = False) -> None:
+    METRICS_HISTORY_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with METRICS_HISTORY_LOCK.open("w") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        now = int(time.time())
+        if not force:
+            try:
+                last = int(METRICS_HISTORY_STAMP.read_text(encoding="utf-8").strip() or 0)
+            except Exception:
+                last = 0
+            if now - last < METRICS_HISTORY_SAMPLE_SECONDS:
+                return
+
+        cpu = metrics.get("cpu") or {}
+        memory = metrics.get("memory") or {}
+        network = metrics.get("network") or {}
+        point = {
+            "timestamp": now,
+            "cpu": round(float(cpu.get("percent") or 0.0), 1),
+            "memory": round(float(memory.get("percent") or 0.0), 1),
+            "rx": round(max(0.0, float(network.get("rx_bytes_per_second") or 0.0)), 1),
+            "tx": round(max(0.0, float(network.get("tx_bytes_per_second") or 0.0)), 1),
+        }
+        history = _load_metrics_history()
+        if history and now - int(history[-1].get("timestamp") or 0) < METRICS_HISTORY_SAMPLE_SECONDS:
+            return
+        history.append(point)
+        cutoff = now - METRICS_HISTORY_SECONDS
+        history = [item for item in history if int(item.get("timestamp") or 0) >= cutoff][-1600:]
+        tmp: Path | None = None
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = METRICS_HISTORY_PATH.with_name(f".{METRICS_HISTORY_PATH.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(history, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, METRICS_HISTORY_PATH)
+            os.chmod(METRICS_HISTORY_PATH, 0o600)
+            METRICS_HISTORY_STAMP.write_text(str(now), encoding="utf-8")
+            os.chmod(METRICS_HISTORY_STAMP, 0o600)
+        except Exception:
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+
+
+def metrics_sample(iface: str) -> dict[str, Any]:
+    require_valid_iface(iface)
+    route_info = default_route_info()
+    uplink = route_info.get("default_uplink")
+    config_path = WG_DIR / f"{iface}.conf"
+    if config_path.exists():
+        try:
+            cfg = parse_config(read_config_text(iface), iface)
+            uplink = cfg.get("detected", {}).get("uplink_interface") or uplink
+        except Exception:
+            pass
+    metrics = system_metrics(uplink)
+    _record_metrics_history(metrics)
+    return {"ok": True, "timestamp": int(time.time()), "metrics": metrics}
+
+
+def metrics_history() -> dict[str, Any]:
+    return {"ok": True, "window_seconds": METRICS_HISTORY_SECONDS, "sample_seconds": METRICS_HISTORY_SAMPLE_SECONDS, "history": _load_metrics_history()}
 
 
 def backup_info(iface: str) -> dict[str, Any]:
@@ -699,7 +804,10 @@ def describe_server_items(cfg: dict[str, Any], iface: str) -> tuple[list[dict[st
             editable = False
         elif access is not None:
             category = "access"
-            editable = True
+            # Managed ACCEPT rows are client-local exceptions. They are edited
+            # from the client form so their ordering relative to the broader
+            # managed REJECT policy stays deterministic.
+            editable = not (access.get("managed_tag") and access.get("action") == "ACCEPT")
         else:
             category = "advanced"
             editable = False
@@ -752,6 +860,7 @@ def build_snapshot(iface: str) -> dict[str, Any]:
             merged["client_endpoint"] = meta.get("endpoint")
             merged["client_allowed_ips"] = meta.get("client_allowed_ips", [])
             merged["protect_local_networks"] = bool(meta.get("protect_local_networks"))
+            merged["local_access_exceptions"] = meta.get("local_access_exceptions", [])
             merged["client_dns"] = meta.get("dns", [])
         peers.append(merged)
 
@@ -764,6 +873,7 @@ def build_snapshot(iface: str) -> dict[str, Any]:
         **route_info,
     }
     metrics = system_metrics(cfg.get("detected", {}).get("uplink_interface") or route_info.get("default_uplink"))
+    _record_metrics_history(metrics)
 
     if not installed:
         server_state = "not_installed"
@@ -1130,6 +1240,21 @@ def _policy_exclusions(meta: dict[str, Any]) -> set[str]:
     return result
 
 
+def _local_access_exceptions(meta: dict[str, Any]) -> list[str]:
+    result: list[str] = []
+    for raw in meta.get("local_access_exceptions") or []:
+        try:
+            net = ipaddress.ip_network(str(raw).strip(), strict=False)
+        except ValueError:
+            continue
+        if net.version != 4:
+            continue
+        value = str(net)
+        if value not in result:
+            result.append(value)
+    return result
+
+
 def _set_policy_exclusion_by_tag(tag: str, destination: str) -> dict[str, Any] | None:
     meta = find_policy_meta_by_tag(tag)
     if not meta:
@@ -1147,15 +1272,26 @@ def _set_policy_exclusion_by_tag(tag: str, destination: str) -> dict[str, Any] |
     return old_meta
 
 
-def managed_policy_commands(public_key: str, vpn_address: str, networks: list[str]) -> tuple[list[str], list[str]]:
+def managed_policy_commands(
+    public_key: str,
+    vpn_address: str,
+    networks: list[str],
+    allow_exceptions: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
     tag = client_policy_tag(public_key)
     # Client tunnel addresses are /32 in WGTools. Preserve the exact address so
-    # the policy follows only this peer.
+    # the policy follows only this peer.  REJECT rules are emitted first and
+    # ACCEPT exceptions afterwards because PostUp uses iptables -I; the later
+    # ACCEPT inserts therefore end up above the broader REJECT rules.
     source = vpn_address
     up: list[str] = []
     down: list[str] = []
     for network in networks:
         cmd = f"iptables -I FORWARD -s {source} -d {network} -m comment --comment {tag} -j REJECT"
+        up.append(cmd)
+        down.append(cmd.replace("iptables -I FORWARD", "iptables -D FORWARD", 1) + " 2>/dev/null || true")
+    for destination in allow_exceptions or []:
+        cmd = f"iptables -I FORWARD -s {source} -d {destination} -m comment --comment {tag} -j ACCEPT"
         up.append(cmd)
         down.append(cmd.replace("iptables -I FORWARD", "iptables -D FORWARD", 1) + " 2>/dev/null || true")
     return up, down
@@ -1198,7 +1334,13 @@ def sync_managed_client_policies(text: str, iface: str) -> str:
             continue
         exclusions = _policy_exclusions(meta)
         effective_networks = [network for network in networks if network not in exclusions]
-        up, down = managed_policy_commands(public_key, vpn_address, effective_networks)
+        effective_objs = [ipaddress.ip_network(network, strict=False) for network in effective_networks]
+        allow_exceptions: list[str] = []
+        for raw in _local_access_exceptions(meta):
+            exc = ipaddress.ip_network(raw, strict=False)
+            if any(exc.subnet_of(parent) for parent in effective_objs):
+                allow_exceptions.append(str(exc))
+        up, down = managed_policy_commands(public_key, vpn_address, effective_networks, allow_exceptions)
         add_up.extend(up)
         add_down.extend(down)
     if add_up or add_down:
@@ -1388,8 +1530,27 @@ def validate_client_payload(iface: str, payload: dict[str, Any], existing_public
 
     client_allowed_ips = normalize_networks(payload.get("client_allowed_ips", []), "Client routes", allow_empty=existing_public_key is not None)
     protect_local_networks = bool(payload.get("protect_local_networks")) and client_type == "client"
+    local_access_exceptions = normalize_networks(payload.get("local_access_exceptions", []), "Local access exceptions", allow_empty=True)
     if protect_local_networks:
-        client_allowed_ips = ["0.0.0.0/0"]
+        # Keep full tunnel as the effective route, but also write the currently
+        # known server LAN and Site-to-site networks explicitly so the generated
+        # client configuration makes the protected topology visible.
+        client_allowed_ips = ["0.0.0.0/0", *protected_networks(cfg)]
+        protected_objs = [ipaddress.ip_network(raw, strict=False) for raw in protected_networks(cfg)]
+        validated_exceptions: list[str] = []
+        for raw in local_access_exceptions:
+            exc = ipaddress.ip_network(raw, strict=False)
+            parents = [parent for parent in protected_objs if exc.subnet_of(parent)]
+            if not parents:
+                raise ValueError(f"Local access exception {exc} is outside the protected local/Site-to-site networks")
+            if any(exc == parent for parent in parents):
+                raise ValueError(f"Local access exception {exc} opens an entire protected network; remove that network restriction instead")
+            value = str(exc)
+            if value not in validated_exceptions:
+                validated_exceptions.append(value)
+        local_access_exceptions = validated_exceptions
+    else:
+        local_access_exceptions = []
     dns = normalize_dns(payload.get("dns", []))
 
     candidate_server_allowed = [vpn_address] + remote_networks
@@ -1397,6 +1558,9 @@ def validate_client_payload(iface: str, payload: dict[str, Any], existing_public
         pub = peer.get("public_key")
         if existing_public_key and pub == existing_public_key:
             continue
+        peer_name = str(peer.get("name") or "").strip()
+        if peer_name and peer_name.casefold() == name.casefold():
+            raise ValueError(f"A peer named {name!r} already exists")
         for used_raw in peer.get("allowed_ips", []):
             try:
                 used = ipaddress.ip_network(used_raw, strict=False)
@@ -1416,6 +1580,7 @@ def validate_client_payload(iface: str, payload: dict[str, Any], existing_public
         "endpoint": endpoint,
         "client_allowed_ips": client_allowed_ips,
         "protect_local_networks": protect_local_networks,
+        "local_access_exceptions": local_access_exceptions,
         "dns": dns,
         "cfg": cfg,
     }
@@ -1812,6 +1977,7 @@ def create_client(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
         "client_allowed_ips": settings["client_allowed_ips"],
         "protect_local_networks": settings["protect_local_networks"],
         "protect_local_exclusions": [],
+        "local_access_exceptions": settings["local_access_exceptions"],
         "dns": settings["dns"],
         "persistent_keepalive": settings["persistent_keepalive"],
         "created_at": int(time.time()),
@@ -1857,12 +2023,15 @@ def update_client(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
             meta["protect_local_exclusions"] = []
         else:
             meta["protect_local_exclusions"] = sorted(_policy_exclusions(meta))
+        if not settings["protect_local_networks"]:
+            meta["local_access_exceptions"] = []
         meta.update({
             "name": settings["name"],
             "vpn_address": settings["vpn_address"],
             "endpoint": settings["endpoint"],
             "client_allowed_ips": settings["client_allowed_ips"],
             "protect_local_networks": settings["protect_local_networks"],
+            "local_access_exceptions": settings["local_access_exceptions"],
             "dns": settings["dns"],
             "persistent_keepalive": settings["persistent_keepalive"],
             "updated_at": int(time.time()),
@@ -3273,6 +3442,7 @@ def update_schedule(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
         systemd_run,
         "--quiet",
         "--collect",
+        "--no-block",
         f"--unit={unit}",
         "--property=Type=oneshot",
         f"--setenv=WGTOOLS_UPDATE_TAG={requested}",
@@ -3473,6 +3643,10 @@ def main() -> int:
     try:
         if action == "snapshot":
             result = build_snapshot(iface)
+        elif action == "metrics_sample":
+            result = metrics_sample(iface)
+        elif action == "metrics_history":
+            result = metrics_history()
         elif action == "diagnostics":
             snap = build_snapshot(iface)
             result = {"ok": True, "interface": iface, "diagnostics": snap["diagnostics"]}

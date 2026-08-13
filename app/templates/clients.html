@@ -40,7 +40,7 @@
         <h2 id="client-editor-title" data-i18n="clients.create_title">{{ tr('clients.create_title') }}</h2>
         <p id="client-editor-subtitle" data-i18n="clients.create_subtitle">{{ tr('clients.create_subtitle') }}</p>
       </div>
-      <button class="icon-btn" type="button" data-modal-close="client-editor-modal">×</button>
+      <button class="icon-btn" type="button" data-modal-close="client-editor-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
     </div>
     <form id="client-editor-form">
       <div class="modal-body">
@@ -104,10 +104,21 @@
               <small data-i18n="clients.dns_hint">{{ tr('clients.dns_hint') }}</small>
             </label>
           </div>
+          <label class="field-block section-space-small" id="client-local-access-exceptions-field" hidden>
+            <span data-i18n="clients.local_access_exceptions">{{ tr('clients.local_access_exceptions') }}</span>
+            <input id="client-local-access-exceptions" class="mono" placeholder="192.168.50.10, 192.168.50.20">
+            <small data-i18n="clients.local_access_exceptions_hint">{{ tr('clients.local_access_exceptions_hint') }}</small>
+          </label>
           <label class="field-block section-space-small">
             <span data-i18n="clients.client_allowed_ips">{{ tr('clients.client_allowed_ips') }}</span>
             <textarea id="client-allowed-ips" class="mono controlled-textarea" rows="3" placeholder="0.0.0.0/0"></textarea>
+            <small data-i18n="clients.route_hint">{{ tr('clients.route_hint') }}</small>
           </label>
+          <div class="route-reference section-space-small" id="client-protected-networks-reference" hidden>
+            <span data-i18n="clients.protected_networks_reference">{{ tr('clients.protected_networks_reference') }}</span>
+            <div class="route-reference-list mono" id="client-protected-networks-list"></div>
+            <small data-i18n="clients.protected_networks_reference_hint">{{ tr('clients.protected_networks_reference_hint') }}</small>
+          </div>
         </div>
 
         <div class="inline-note warn-note" id="unmanaged-client-note" hidden data-i18n="clients.unmanaged_note">{{ tr('clients.unmanaged_note') }}</div>
@@ -128,7 +139,7 @@
         <h2 id="client-config-title" data-i18n="clients.config_title">{{ tr('clients.config_title') }}</h2>
         <p data-i18n="clients.config_private_warning">{{ tr('clients.config_private_warning') }}</p>
       </div>
-      <button class="icon-btn" type="button" data-modal-close="client-config-modal">×</button>
+      <button class="icon-btn" type="button" data-modal-close="client-config-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
     </div>
     <div class="config-layout">
       <div>

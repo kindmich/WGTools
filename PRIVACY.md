@@ -44,6 +44,6 @@ The browser may store UI preferences and previously entered endpoint/domain valu
 
 ## Local server data
 
-Persistent application state is stored under `/var/lib/wgtools` and `/etc/wgtools`. WireGuard configuration remains under `/etc/wireguard`.
+Persistent application state is stored under `/var/lib/wgtools` and `/etc/wgtools`. This includes a rolling 24-hour CPU, memory and network-rate history used only for the local Dashboard graphs. WireGuard configuration remains under `/etc/wireguard`.
 
 See [README.md](README.md) for the file layout.

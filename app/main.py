@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import json
 import secrets
+import threading
+import time
 from pathlib import Path
 
 import qrcode
@@ -48,6 +50,27 @@ init_database()
 init_preferences()
 init_telegram_settings()
 
+_metrics_sampler_started = False
+
+
+def _metrics_sampler_loop() -> None:
+    # Keep a rolling host history even when nobody has the Dashboard open.
+    while True:
+        try:
+            run_helper("metrics_sample")
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+@app.on_event("startup")
+def _start_metrics_sampler() -> None:
+    global _metrics_sampler_started
+    if _metrics_sampler_started:
+        return
+    _metrics_sampler_started = True
+    threading.Thread(target=_metrics_sampler_loop, name="wgtools-metrics", daemon=True).start()
+
 
 class CreateServerRequest(BaseModel):
     vpn_network: str = Field(min_length=3, max_length=64)
@@ -84,6 +107,7 @@ class ClientRequest(BaseModel):
     endpoint: str = Field(default="", max_length=255)
     client_allowed_ips: list[str] = Field(default_factory=list)
     protect_local_networks: bool = False
+    local_access_exceptions: list[str] = Field(default_factory=list)
     dns: list[str] = Field(default_factory=list)
 
 
@@ -502,6 +526,14 @@ def api_snapshot():
         return data
     except HelperError as exc:
         return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/metrics/history")
+def api_metrics_history():
+    try:
+        return run_helper("metrics_history")
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.get("/api/diagnostics")
