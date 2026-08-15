@@ -15,6 +15,7 @@ from typing import Any
 import qrcode
 
 from app.core.helper import HelperError, run_helper
+from app.core.settings import WG_INTERFACE
 from app.core.preferences import get_preferences
 from app.core.telegram_config import (
     get_telegram_settings,
@@ -26,9 +27,13 @@ from app.core.telegram_config import (
 )
 
 PENDING: dict[int, dict[str, Any]] = {}
+SELECTED_INTERFACES: dict[int, str] = {}
 
 BOT_TEXT = {
     "en": {
+        "interface": "🧩 Interface",
+        "choose_interface": "Choose the WireGuard interface to manage:",
+        "interface_selected": "Interface selected: {name}",
         "welcome": "WGTools Telegram control is ready. Choose an action:",
         "private_only": "For security, WGTools works only in a private chat with the bot.",
         "denied": "Access denied. Your Telegram user ID is: {user_id}\nAdd this ID in WGTools → Settings → Telegram Bot.",
@@ -52,18 +57,25 @@ BOT_TEXT = {
         "stopped": "Stopped",
         "online": "online",
         "offline": "offline",
+        "blocked_schedule": "blocked by schedule",
+        "blocked_expired": "expired / blocked",
         "never": "never",
         "status_body": "🛡 WireGuard: {state}\nInterface: {interface}\nVPN address: {address}\nPort: {port}\nPeers: {online}/{total} online\nCPU: {cpu}%\nRAM: {memory}%\nNetwork: ↓ {rx}/s · ↑ {tx}/s\nUptime: {uptime}",
         "clients_title": "👥 Clients ({total})",
         "no_clients": "No clients configured.",
+        "choose_create_group": "Choose a group for the new client, or continue without a group:",
+        "create_no_group": "Without group",
         "create_name": "Send a name for the new peer. Send /cancel to stop.",
         "create_endpoint": "The public server address/domain is not configured. Send it now (for example vpn.example.com). It will be saved as the default. Send /cancel to stop.",
         "creating": "Creating client…",
-        "created": "✅ Client created\nName: {name}\nVPN address: {address}\nRoutes: 0.0.0.0/0\nEndpoint: {endpoint}",
+        "created": "✅ Client created\nName: {name}{group_line}\nVPN address: {address}\nRoutes: {routes}\nEndpoint: {endpoint}",
         "config_unavailable": "The peer was created, but a client configuration could not be generated: {error}",
         "choose_delete": "Choose the client to delete:",
-        "confirm_delete": "Delete peer “{name}” ({address})? A wg0.conf backup will be created first.",
+        "confirm_delete": "Delete peer “{name}” ({address})? A backup of the selected WireGuard interface configuration will be created first.",
         "deleted": "✅ Client deleted: {name}",
+        "deleting": "Deleting client…",
+        "already_deleted": "ℹ️ Client is already deleted.",
+        "working": "Working…",
         "confirm_stop": "Stop WireGuard? Active VPN clients will be disconnected.",
         "confirm_restart": "Restart WireGuard? Active clients will reconnect automatically.",
         "started": "✅ WireGuard started.",
@@ -78,6 +90,9 @@ BOT_TEXT = {
         "managed_conf": "Client configuration",
     },
     "ru": {
+        "interface": "🧩 Интерфейс",
+        "choose_interface": "Выберите интерфейс WireGuard для управления:",
+        "interface_selected": "Выбран интерфейс: {name}",
         "welcome": "WGTools Telegram готов к работе. Выберите действие:",
         "private_only": "Для безопасности WGTools работает только в личном чате с ботом.",
         "denied": "Доступ запрещён. Ваш Telegram user ID: {user_id}\nДобавьте этот ID в WGTools → Настройки → Telegram Bot.",
@@ -101,18 +116,25 @@ BOT_TEXT = {
         "stopped": "Остановлен",
         "online": "онлайн",
         "offline": "офлайн",
+        "blocked_schedule": "заблокирован расписанием",
+        "blocked_expired": "срок истёк / заблокирован",
         "never": "никогда",
         "status_body": "🛡 WireGuard: {state}\nИнтерфейс: {interface}\nVPN-адрес: {address}\nПорт: {port}\nКлиенты: {online}/{total} онлайн\nCPU: {cpu}%\nRAM: {memory}%\nСеть: ↓ {rx}/с · ↑ {tx}/с\nUptime: {uptime}",
         "clients_title": "👥 Клиенты ({total})",
         "no_clients": "Клиенты не настроены.",
+        "choose_create_group": "Выберите группу для нового клиента или продолжите без группы:",
+        "create_no_group": "Без группы",
         "create_name": "Отправьте имя нового peer. Для отмены отправьте /cancel.",
         "create_endpoint": "Публичный адрес/домен сервера не настроен. Отправьте его сейчас (например vpn.example.com). Он будет сохранён как адрес по умолчанию. Для отмены отправьте /cancel.",
         "creating": "Создаю клиента…",
-        "created": "✅ Клиент создан\nИмя: {name}\nVPN-адрес: {address}\nМаршруты: 0.0.0.0/0\nEndpoint: {endpoint}",
+        "created": "✅ Клиент создан\nИмя: {name}{group_line}\nVPN-адрес: {address}\nМаршруты: {routes}\nEndpoint: {endpoint}",
         "config_unavailable": "Peer создан, но готовый клиентский конфиг получить не удалось: {error}",
         "choose_delete": "Выберите клиента для удаления:",
-        "confirm_delete": "Удалить peer «{name}» ({address})? Перед изменением будет создан backup wg0.conf.",
+        "confirm_delete": "Удалить peer «{name}» ({address})? Перед изменением будет создана резервная копия конфигурации выбранного WireGuard-интерфейса.",
         "deleted": "✅ Клиент удалён: {name}",
+        "deleting": "Удаляю клиента…",
+        "already_deleted": "ℹ️ Клиент уже удалён.",
+        "working": "Выполняю…",
         "confirm_stop": "Остановить WireGuard? Активные VPN-клиенты будут отключены.",
         "confirm_restart": "Перезапустить WireGuard? Активные клиенты подключатся снова автоматически.",
         "started": "✅ WireGuard запущен.",
@@ -173,9 +195,36 @@ def fmt_uptime(value: Any) -> str:
     return f"{minutes}m"
 
 
-def main_keyboard(lang: str) -> dict[str, Any]:
+def selected_interface(user_id: int) -> str:
+    value = str(SELECTED_INTERFACES.get(int(user_id)) or WG_INTERFACE).strip()
+    return value or WG_INTERFACE
+
+
+def interface_keyboard(lang: str, user_id: int) -> dict[str, Any]:
+    current = selected_interface(user_id)
+    try:
+        data = run_helper("interfaces_list", interface=current)
+        items = [item for item in data.get("interfaces") or [] if item.get("configured")]
+    except Exception:
+        items = []
+    rows: list[list[dict[str, str]]] = []
+    for item in items[:30]:
+        name = str(item.get("name") or "")
+        if not name:
+            continue
+        alias = str(item.get("display_name") or "").strip()
+        label = f"{name} · {alias}" if alias and alias != name else name
+        state = "🟢" if item.get("running") else "🔴"
+        current_mark = "✓ " if name == current else ""
+        rows.append([{"text": f"{current_mark}{state} {label}"[:60], "callback_data": f"iface:{name}"}])
+    rows.append([{"text": tr(lang, "back"), "callback_data": "menu"}])
+    return {"inline_keyboard": rows}
+
+
+def main_keyboard(lang: str, user_id: int = 0) -> dict[str, Any]:
     return {
         "inline_keyboard": [
+            [{"text": f"{tr(lang, 'interface')}: {selected_interface(user_id)}", "callback_data": "interfaces"}],
             [{"text": tr(lang, "status"), "callback_data": "status"}, {"text": tr(lang, "clients"), "callback_data": "clients"}],
             [{"text": tr(lang, "create"), "callback_data": "create"}, {"text": tr(lang, "delete"), "callback_data": "delete"}],
             [{"text": tr(lang, "configs"), "callback_data": "configs"}],
@@ -215,6 +264,72 @@ def answer_callback(token: str, callback_id: str, text: str = "") -> None:
         telegram_api_call(token, "answerCallbackQuery", payload, timeout=10)
     except Exception:
         pass
+
+
+def clear_inline_keyboard(token: str, chat_id: int, message_id: int) -> None:
+    """Best-effort removal of stale inline buttons before a long/destructive action."""
+    if chat_id <= 0 or message_id <= 0:
+        return
+    try:
+        telegram_api_call(
+            token,
+            "editMessageReplyMarkup",
+            {"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def edit_or_send(
+    token: str,
+    chat_id: int,
+    message_id: int,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> Any:
+    """Prefer updating the current bot screen; fall back to a new message if Telegram refuses the edit."""
+    if message_id > 0:
+        try:
+            return edit_message(token, chat_id, message_id, text, reply_markup)
+        except Exception:
+            # Make sure an obsolete confirmation keyboard cannot be pressed again.
+            clear_inline_keyboard(token, chat_id, message_id)
+    return send_message(token, chat_id, text, reply_markup)
+
+
+def pending_prompt(state: dict[str, Any]) -> tuple[int, int]:
+    return int(state.get("chat_id") or 0), int(state.get("message_id") or 0)
+
+
+def update_pending_prompt(
+    token: str,
+    state: dict[str, Any],
+    fallback_chat_id: int,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> Any:
+    prompt_chat, prompt_message = pending_prompt(state)
+    return edit_or_send(token, prompt_chat or fallback_chat_id, prompt_message, text, reply_markup)
+
+
+def send_next_pending_prompt(
+    token: str,
+    state: dict[str, Any],
+    chat_id: int,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> Any:
+    """After a user text reply, send the next bot prompt below it and retire the previous inline keyboard."""
+    prompt_chat, prompt_message = pending_prompt(state)
+    clear_inline_keyboard(token, prompt_chat or chat_id, prompt_message)
+    result = send_message(token, chat_id, text, reply_markup)
+    if isinstance(result, dict):
+        new_message_id = int(result.get("message_id") or 0)
+        if new_message_id > 0:
+            state["chat_id"] = chat_id
+            state["message_id"] = new_message_id
+    return result
 
 
 def multipart_call(token: str, method: str, fields: dict[str, Any], file_field: str, filename: str, content: bytes, content_type: str) -> Any:
@@ -282,13 +397,21 @@ def allowed(update: dict[str, Any], settings: dict[str, Any]) -> bool:
     return user_id > 0 and user_id in set(settings.get("allowed_user_ids") or [])
 
 
-def server_status_text(lang: str) -> str:
-    d = run_helper("snapshot")
+def server_status_text(lang: str, user_id: int) -> str:
+    iface = selected_interface(user_id)
+    d = run_helper("snapshot", interface=iface)
     prefs = get_preferences()
     now = time.time()
     threshold = int(prefs.get("online_threshold_seconds") or 180)
     peers = d.get("peers") or []
-    online_count = sum(1 for p in peers if int(p.get("latest_handshake") or 0) > 0 and now - int(p.get("latest_handshake") or 0) <= threshold)
+    online_count = sum(
+        1
+        for p in peers
+        if not bool(p.get("schedule_disabled"))
+        and not bool(p.get("expired_disabled"))
+        and int(p.get("latest_handshake") or 0) > 0
+        and now - int(p.get("latest_handshake") or 0) <= threshold
+    )
     metrics = d.get("metrics") or {}
     cpu = metrics.get("cpu") or {}
     mem = metrics.get("memory") or {}
@@ -311,8 +434,9 @@ def server_status_text(lang: str) -> str:
     )
 
 
-def clients_text(lang: str) -> str:
-    d = run_helper("snapshot")
+def clients_text(lang: str, user_id: int) -> str:
+    iface = selected_interface(user_id)
+    d = run_helper("snapshot", interface=iface)
     prefs = get_preferences()
     now = time.time()
     threshold = int(prefs.get("online_threshold_seconds") or 180)
@@ -322,9 +446,17 @@ def clients_text(lang: str) -> str:
     lines = [tr(lang, "clients_title", total=len(peers)), ""]
     for p in peers[:50]:
         hs = int(p.get("latest_handshake") or 0)
-        is_on = hs > 0 and now - hs <= threshold
-        icon = "🟢" if is_on else "🔴"
+        schedule_blocked = bool(p.get("schedule_disabled"))
+        expired_blocked = bool(p.get("expired_disabled"))
+        is_on = not schedule_blocked and not expired_blocked and hs > 0 and now - hs <= threshold
+        icon = "🟢" if is_on else ("⛔" if schedule_blocked or expired_blocked else "🔴")
         line = f"{icon} {p.get('name') or 'Peer'} · {p.get('vpn_address') or '—'}"
+        if p.get("group_name"):
+            line += f" · [{p.get('group_name')}]"
+        if schedule_blocked:
+            line += f" · {tr(lang, 'blocked_schedule')}"
+        elif expired_blocked:
+            line += f" · {tr(lang, 'blocked_expired')}"
         if is_on and p.get("endpoint"):
             line += f"\n   ↳ {p.get('endpoint')}"
         lines.append(line)
@@ -358,74 +490,183 @@ def config_keyboard(lang: str, peers: list[dict[str, Any]]) -> dict[str, Any]:
     return {"inline_keyboard": rows}
 
 
+def create_group_keyboard(lang: str, groups: list[dict[str, Any]]) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = [[{"text": f"— {tr(lang, 'create_no_group')}", "callback_data": "creategroup:none"}]]
+    for group in groups[:40]:
+        group_id = str(group.get("id") or "")
+        if not group_id:
+            continue
+        name = str(group.get("name") or group_id)[:48]
+        rows.append([{"text": f"👥 {name}", "callback_data": f"creategroup:{group_id}"}])
+    rows.append([{"text": tr(lang, "back"), "callback_data": "menu"}])
+    return {"inline_keyboard": rows}
+
+
 def handle_message(update: dict[str, Any], settings: dict[str, Any], token: str, lang: str) -> None:
     message = update.get("message") or {}
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     user_id = int((message.get("from") or {}).get("id") or 0)
     text = str(message.get("text") or "").strip()
+
     if text in {"/start", "/menu"}:
-        PENDING.pop(user_id, None)
-        send_message(token, chat_id, tr(lang, "welcome"), main_keyboard(lang))
+        state = PENDING.pop(user_id, None)
+        if state:
+            prompt_chat, prompt_message = pending_prompt(state)
+            clear_inline_keyboard(token, prompt_chat or chat_id, prompt_message)
+        send_message(token, chat_id, tr(lang, "welcome"), main_keyboard(lang, user_id))
         return
+
     if text == "/cancel":
-        PENDING.pop(user_id, None)
-        send_message(token, chat_id, tr(lang, "cancelled"), main_keyboard(lang))
+        state = PENDING.pop(user_id, None)
+        if state:
+            prompt_chat, prompt_message = pending_prompt(state)
+            clear_inline_keyboard(token, prompt_chat or chat_id, prompt_message)
+        send_message(token, chat_id, tr(lang, "cancelled"), main_keyboard(lang, user_id))
         return
+
     pending = PENDING.get(user_id)
     if not pending:
-        send_message(token, chat_id, tr(lang, "unknown"), main_keyboard(lang))
+        send_message(token, chat_id, tr(lang, "unknown"), main_keyboard(lang, user_id))
         return
+
     if pending.get("step") == "name":
         name = text.strip()
         if not name or len(name) > 64 or any(ord(ch) < 32 for ch in name):
-            send_message(token, chat_id, tr(lang, "error", error="Peer name must be 1–64 characters."))
+            send_next_pending_prompt(
+                token,
+                pending,
+                chat_id,
+                f"{tr(lang, 'error', error='Peer name must be 1–64 characters.')}\n\n{tr(lang, 'create_name')}",
+                back_keyboard(lang),
+            )
             return
         endpoint = str(settings.get("default_endpoint") or "").strip()
         pending["name"] = name
         if not endpoint:
             pending["step"] = "endpoint"
-            send_message(token, chat_id, tr(lang, "create_endpoint"))
+            send_next_pending_prompt(token, pending, chat_id, tr(lang, "create_endpoint"), back_keyboard(lang))
             return
-        finish_create(user_id, chat_id, token, lang, settings, name, endpoint)
+        finish_create(
+            user_id,
+            chat_id,
+            token,
+            lang,
+            settings,
+            name,
+            endpoint,
+            str(pending.get("interface") or selected_interface(user_id)),
+            str(pending.get("group_id") or ""),
+            pending,
+        )
         return
+
     if pending.get("step") == "endpoint":
         endpoint = text.strip()
         try:
             set_default_endpoint(endpoint)
         except Exception as exc:
-            send_message(token, chat_id, tr(lang, "error", error=str(exc)))
+            send_next_pending_prompt(
+                token,
+                pending,
+                chat_id,
+                f"{tr(lang, 'error', error=str(exc))}\n\n{tr(lang, 'create_endpoint')}",
+                back_keyboard(lang),
+            )
             return
         name = str(pending.get("name") or "Peer")
         settings = get_telegram_settings(include_token=True)
-        finish_create(user_id, chat_id, token, lang, settings, name, endpoint)
+        finish_create(
+            user_id,
+            chat_id,
+            token,
+            lang,
+            settings,
+            name,
+            endpoint,
+            str(pending.get("interface") or selected_interface(user_id)),
+            str(pending.get("group_id") or ""),
+            pending,
+        )
+        return
 
-
-def finish_create(user_id: int, chat_id: int, token: str, lang: str, settings: dict[str, Any], name: str, endpoint_host: str) -> None:
     PENDING.pop(user_id, None)
-    send_message(token, chat_id, tr(lang, "creating"))
-    snapshot = run_helper("snapshot")
-    port = int(snapshot.get("listen_port") or ((snapshot.get("config") or {}).get("interface") or {}).get("listen_port") or 51820)
-    endpoint = f"{endpoint_host}:{port}"
-    result = run_helper(
-        "create_client",
-        {
-            "name": name,
-            "type": "client",
-            "vpn_address": "",
-            "remote_networks": [],
-            "persistent_keepalive": 25,
-            "endpoint": endpoint,
-            "client_allowed_ips": ["0.0.0.0/0"],
-            "dns": settings.get("default_dns") or [],
-        },
-    )
-    public_key = str(result.get("public_key") or "")
-    send_message(token, chat_id, tr(lang, "created", name=name, address=result.get("vpn_address") or "—", endpoint=endpoint), main_keyboard(lang))
+    update_pending_prompt(token, pending, chat_id, tr(lang, "unknown"), main_keyboard(lang, user_id))
+
+
+def finish_create(
+    user_id: int,
+    chat_id: int,
+    token: str,
+    lang: str,
+    settings: dict[str, Any],
+    name: str,
+    endpoint_host: str,
+    iface: str,
+    group_id: str = "",
+    state: dict[str, Any] | None = None,
+) -> None:
+    state = dict(state or {})
+    PENDING.pop(user_id, None)
+    send_next_pending_prompt(token, state, chat_id, tr(lang, "creating"), {"inline_keyboard": []})
+
     try:
-        config = run_helper("client_config", {"public_key": public_key})
+        snapshot = run_helper("snapshot", interface=iface)
+        port = int(snapshot.get("listen_port") or ((snapshot.get("config") or {}).get("interface") or {}).get("listen_port") or 51820)
+        endpoint = f"{endpoint_host}:{port}"
+        group = next((g for g in snapshot.get("client_groups") or [] if str(g.get("id") or "") == group_id), None) if group_id else None
+        defaults = (group or {}).get("resolved_defaults") or (group or {}).get("defaults") or {}
+        routes = list(defaults.get("client_allowed_ips") or ["0.0.0.0/0"])
+        dns = list(defaults.get("dns") or []) if group else list(settings.get("default_dns") or [])
+        keepalive = int(defaults.get("persistent_keepalive", 25) or 0)
+        route_preset = str(defaults.get("route_preset") or "full")
+        result = run_helper(
+            "create_client",
+            {
+                "name": name,
+                "type": "client",
+                "vpn_address": "",
+                "remote_networks": [],
+                "persistent_keepalive": keepalive,
+                "endpoint": endpoint,
+                "client_allowed_ips": routes,
+                "route_preset": route_preset,
+                "dns": dns,
+                "group_id": str((group or {}).get("id") or ""),
+                "policy_mode": "inherit" if group else "",
+                "internet_access": "inherit" if group else "",
+                "local_access": "inherit" if group else "",
+                "policy_allow": [],
+                "policy_deny": [],
+                # Keep Telegram-created clients aligned with the web UI default.
+                "use_preshared_key": True,
+            },
+            interface=iface,
+        )
+    except Exception as exc:
+        update_pending_prompt(token, state, chat_id, tr(lang, "error", error=str(exc)), main_keyboard(lang, user_id))
+        return
+
+    public_key = str(result.get("public_key") or "")
+    group_line = f"\nGroup: {group.get('name')}" if group and lang == "en" else (f"\nГруппа: {group.get('name')}" if group else "")
+    created_text = tr(
+        lang,
+        "created",
+        name=name,
+        group_line=group_line,
+        address=result.get("vpn_address") or "—",
+        routes=", ".join(routes),
+        endpoint=endpoint,
+    )
+    update_pending_prompt(token, state, chat_id, created_text, {"inline_keyboard": []})
+
+    try:
+        config = run_helper("client_config", {"public_key": public_key}, interface=iface)
         send_client_files(token, chat_id, config, lang)
     except Exception as exc:
-        send_message(token, chat_id, tr(lang, "config_unavailable", error=str(exc)), main_keyboard(lang))
+        send_message(token, chat_id, tr(lang, "config_unavailable", error=str(exc)))
+
+    # Always end a completed create flow on a fresh main-menu screen below the files.
+    send_message(token, chat_id, tr(lang, "welcome"), main_keyboard(lang, user_id))
 
 
 def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str, lang: str) -> None:
@@ -436,92 +677,223 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
     user_id = int((callback.get("from") or {}).get("id") or 0)
+    iface = selected_interface(user_id)
     answer_callback(token, callback_id)
+
     if data == "menu":
         PENDING.pop(user_id, None)
-        edit_message(token, chat_id, message_id, tr(lang, "welcome"), main_keyboard(lang))
-        return
-    if data == "status":
-        edit_message(token, chat_id, message_id, server_status_text(lang), back_keyboard(lang))
-        return
-    if data == "clients":
-        edit_message(token, chat_id, message_id, clients_text(lang), back_keyboard(lang))
-        return
-    if data == "create":
-        PENDING[user_id] = {"step": "name", "created_at": int(time.time())}
-        send_message(token, chat_id, tr(lang, "create_name"))
-        return
-    if data == "configs":
-        snap = run_helper("snapshot")
-        peers = snap.get("peers") or []
-        if not peers:
-            edit_message(token, chat_id, message_id, tr(lang, "no_configs"), back_keyboard(lang))
-        else:
-            edit_message(token, chat_id, message_id, tr(lang, "choose_config"), config_keyboard(lang, peers))
-        return
-    if data.startswith("cfgpick:"):
-        public_key = data.split(":", 1)[1]
-        snap = run_helper("snapshot")
-        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
-        if not peer:
-            edit_message(token, chat_id, message_id, tr(lang, "no_configs"), back_keyboard(lang))
-            return
-        if not peer.get("managed"):
-            edit_message(token, chat_id, message_id, tr(lang, "legacy_config_unavailable"), back_keyboard(lang))
-            return
-        name = str(peer.get("name") or "Peer")
-        edit_message(token, chat_id, message_id, tr(lang, "sending_config", name=name), back_keyboard(lang))
-        config = run_helper("client_config", {"public_key": public_key})
-        send_client_files(token, chat_id, config, lang)
-        send_message(token, chat_id, tr(lang, "config_sent", name=name), main_keyboard(lang))
-        return
-    if data == "delete":
-        snap = run_helper("snapshot")
-        peers = snap.get("peers") or []
-        if not peers:
-            edit_message(token, chat_id, message_id, tr(lang, "no_clients"), back_keyboard(lang))
-        else:
-            edit_message(token, chat_id, message_id, tr(lang, "choose_delete"), delete_keyboard(lang, peers))
-        return
-    if data.startswith("delpick:"):
-        public_key = data.split(":", 1)[1]
-        snap = run_helper("snapshot")
-        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
-        if not peer:
-            send_message(token, chat_id, tr(lang, "error", error="Peer not found"), main_keyboard(lang))
-            return
-        keyboard = {"inline_keyboard": [[{"text": tr(lang, "yes"), "callback_data": f"delyes:{public_key}"}, {"text": tr(lang, "no"), "callback_data": "menu"}]]}
-        edit_message(token, chat_id, message_id, tr(lang, "confirm_delete", name=peer.get("name") or "Peer", address=peer.get("vpn_address") or "—"), keyboard)
-        return
-    if data.startswith("delyes:"):
-        public_key = data.split(":", 1)[1]
-        snap = run_helper("snapshot")
-        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
-        name = str((peer or {}).get("name") or "Peer")
-        run_helper("delete_client", {"public_key": public_key})
-        edit_message(token, chat_id, message_id, tr(lang, "deleted", name=name), main_keyboard(lang))
-        return
-    if data == "start":
-        run_helper("wireguard_start")
-        edit_message(token, chat_id, message_id, tr(lang, "started"), main_keyboard(lang))
-        return
-    if data == "stop":
-        keyboard = {"inline_keyboard": [[{"text": tr(lang, "yes"), "callback_data": "stop_yes"}, {"text": tr(lang, "no"), "callback_data": "menu"}]]}
-        edit_message(token, chat_id, message_id, tr(lang, "confirm_stop"), keyboard)
-        return
-    if data == "restart":
-        keyboard = {"inline_keyboard": [[{"text": tr(lang, "yes"), "callback_data": "restart_yes"}, {"text": tr(lang, "no"), "callback_data": "menu"}]]}
-        edit_message(token, chat_id, message_id, tr(lang, "confirm_restart"), keyboard)
-        return
-    if data == "stop_yes":
-        run_helper("wireguard_stop")
-        edit_message(token, chat_id, message_id, tr(lang, "stopped_ok"), main_keyboard(lang))
-        return
-    if data == "restart_yes":
-        run_helper("wireguard_restart")
-        edit_message(token, chat_id, message_id, tr(lang, "restarted"), main_keyboard(lang))
+        edit_or_send(token, chat_id, message_id, tr(lang, "welcome"), main_keyboard(lang, user_id))
         return
 
+    if data == "interfaces":
+        PENDING.pop(user_id, None)
+        edit_or_send(token, chat_id, message_id, tr(lang, "choose_interface"), interface_keyboard(lang, user_id))
+        return
+
+    if data.startswith("iface:"):
+        candidate = data.split(":", 1)[1]
+        listing = run_helper("interfaces_list", interface=iface)
+        valid = {str(item.get("name") or "") for item in listing.get("interfaces") or [] if item.get("configured")}
+        if candidate not in valid:
+            raise HelperError("WireGuard interface is no longer available")
+        SELECTED_INTERFACES[user_id] = candidate
+        PENDING.pop(user_id, None)
+        edit_or_send(token, chat_id, message_id, tr(lang, "interface_selected", name=candidate), main_keyboard(lang, user_id))
+        return
+
+    if data == "status":
+        PENDING.pop(user_id, None)
+        edit_or_send(token, chat_id, message_id, server_status_text(lang, user_id), back_keyboard(lang))
+        return
+
+    if data == "clients":
+        PENDING.pop(user_id, None)
+        edit_or_send(token, chat_id, message_id, clients_text(lang, user_id), back_keyboard(lang))
+        return
+
+    if data == "create":
+        snap = run_helper("snapshot", interface=iface)
+        groups = snap.get("client_groups") or []
+        PENDING[user_id] = {
+            "step": "group" if groups else "name",
+            "created_at": int(time.time()),
+            "interface": iface,
+            "group_id": "",
+            "chat_id": chat_id,
+            "message_id": message_id,
+        }
+        if groups:
+            edit_or_send(token, chat_id, message_id, tr(lang, "choose_create_group"), create_group_keyboard(lang, groups))
+        else:
+            edit_or_send(token, chat_id, message_id, tr(lang, "create_name"), back_keyboard(lang))
+        return
+
+    if data.startswith("creategroup:"):
+        state = PENDING.get(user_id) or {}
+        if state.get("step") != "group":
+            PENDING.pop(user_id, None)
+            edit_or_send(token, chat_id, message_id, tr(lang, "cancelled"), main_keyboard(lang, user_id))
+            return
+        requested = data.split(":", 1)[1]
+        snap = run_helper("snapshot", interface=str(state.get("interface") or iface))
+        groups = snap.get("client_groups") or []
+        valid = {str(g.get("id") or "") for g in groups}
+        group_id = "" if requested == "none" else requested
+        if group_id and group_id not in valid:
+            raise HelperError("Client group is no longer available")
+        state["group_id"] = group_id
+        state["step"] = "name"
+        state["chat_id"] = chat_id
+        state["message_id"] = message_id
+        edit_or_send(token, chat_id, message_id, tr(lang, "create_name"), back_keyboard(lang))
+        return
+
+    if data == "configs":
+        PENDING.pop(user_id, None)
+        snap = run_helper("snapshot", interface=iface)
+        peers = snap.get("peers") or []
+        if not peers:
+            edit_or_send(token, chat_id, message_id, tr(lang, "no_configs"), back_keyboard(lang))
+        else:
+            edit_or_send(token, chat_id, message_id, tr(lang, "choose_config"), config_keyboard(lang, peers))
+        return
+
+    if data.startswith("cfgpick:"):
+        public_key = data.split(":", 1)[1]
+        snap = run_helper("snapshot", interface=iface)
+        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
+        if not peer:
+            edit_or_send(token, chat_id, message_id, tr(lang, "no_configs"), main_keyboard(lang, user_id))
+            return
+        if not peer.get("managed"):
+            edit_or_send(token, chat_id, message_id, tr(lang, "legacy_config_unavailable"), main_keyboard(lang, user_id))
+            return
+        name = str(peer.get("name") or "Peer")
+        clear_inline_keyboard(token, chat_id, message_id)
+        edit_or_send(token, chat_id, message_id, tr(lang, "sending_config", name=name), {"inline_keyboard": []})
+        config = run_helper("client_config", {"public_key": public_key}, interface=iface)
+        send_client_files(token, chat_id, config, lang)
+        edit_or_send(token, chat_id, message_id, tr(lang, "config_sent", name=name), main_keyboard(lang, user_id))
+        return
+
+    if data == "delete":
+        PENDING.pop(user_id, None)
+        snap = run_helper("snapshot", interface=iface)
+        peers = snap.get("peers") or []
+        if not peers:
+            edit_or_send(token, chat_id, message_id, tr(lang, "no_clients"), back_keyboard(lang))
+        else:
+            edit_or_send(token, chat_id, message_id, tr(lang, "choose_delete"), delete_keyboard(lang, peers))
+        return
+
+    if data.startswith("delpick:"):
+        public_key = data.split(":", 1)[1]
+        snap = run_helper("snapshot", interface=iface)
+        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
+        if not peer:
+            edit_or_send(token, chat_id, message_id, tr(lang, "error", error="Peer not found"), main_keyboard(lang, user_id))
+            return
+        keyboard = {
+            "inline_keyboard": [[
+                {"text": tr(lang, "yes"), "callback_data": f"delyes:{public_key}"},
+                {"text": tr(lang, "no"), "callback_data": "menu"},
+            ]]
+        }
+        PENDING[user_id] = {
+            "step": "confirm_delete",
+            "created_at": int(time.time()),
+            "interface": iface,
+            "public_key": public_key,
+            "chat_id": chat_id,
+            "message_id": message_id,
+        }
+        edit_or_send(
+            token,
+            chat_id,
+            message_id,
+            tr(lang, "confirm_delete", name=peer.get("name") or "Peer", address=peer.get("vpn_address") or "—"),
+            keyboard,
+        )
+        return
+
+    if data.startswith("delyes:"):
+        public_key = data.split(":", 1)[1]
+        state = PENDING.get(user_id) or {}
+        snap = run_helper("snapshot", interface=iface)
+        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
+        if state.get("step") != "confirm_delete" or str(state.get("public_key") or "") != public_key:
+            # A queued second tap after a successful delete is harmless. A stale confirmation
+            # after navigation is never allowed to delete a still-existing peer.
+            text = tr(lang, "already_deleted") if not peer else tr(lang, "cancelled")
+            edit_or_send(token, chat_id, message_id, text, main_keyboard(lang, user_id))
+            return
+        PENDING.pop(user_id, None)
+        if not peer:
+            edit_or_send(token, chat_id, message_id, tr(lang, "already_deleted"), main_keyboard(lang, user_id))
+            return
+        name = str(peer.get("name") or "Peer")
+        clear_inline_keyboard(token, chat_id, message_id)
+        edit_or_send(token, chat_id, message_id, tr(lang, "deleting"), {"inline_keyboard": []})
+        run_helper("delete_client", {"public_key": public_key}, interface=iface)
+        edit_or_send(token, chat_id, message_id, tr(lang, "deleted", name=name), main_keyboard(lang, user_id))
+        return
+
+    if data == "start":
+        PENDING.pop(user_id, None)
+        clear_inline_keyboard(token, chat_id, message_id)
+        edit_or_send(token, chat_id, message_id, tr(lang, "working"), {"inline_keyboard": []})
+        run_helper("wireguard_start", interface=iface)
+        edit_or_send(token, chat_id, message_id, tr(lang, "started"), main_keyboard(lang, user_id))
+        return
+
+    if data == "stop":
+        PENDING[user_id] = {"step": "confirm_stop", "created_at": int(time.time()), "interface": iface, "chat_id": chat_id, "message_id": message_id}
+        keyboard = {
+            "inline_keyboard": [[
+                {"text": tr(lang, "yes"), "callback_data": "stop_yes"},
+                {"text": tr(lang, "no"), "callback_data": "menu"},
+            ]]
+        }
+        edit_or_send(token, chat_id, message_id, tr(lang, "confirm_stop"), keyboard)
+        return
+
+    if data == "restart":
+        PENDING[user_id] = {"step": "confirm_restart", "created_at": int(time.time()), "interface": iface, "chat_id": chat_id, "message_id": message_id}
+        keyboard = {
+            "inline_keyboard": [[
+                {"text": tr(lang, "yes"), "callback_data": "restart_yes"},
+                {"text": tr(lang, "no"), "callback_data": "menu"},
+            ]]
+        }
+        edit_or_send(token, chat_id, message_id, tr(lang, "confirm_restart"), keyboard)
+        return
+
+    if data == "stop_yes":
+        state = PENDING.get(user_id) or {}
+        if state.get("step") != "confirm_stop":
+            edit_or_send(token, chat_id, message_id, tr(lang, "cancelled"), main_keyboard(lang, user_id))
+            return
+        PENDING.pop(user_id, None)
+        clear_inline_keyboard(token, chat_id, message_id)
+        edit_or_send(token, chat_id, message_id, tr(lang, "working"), {"inline_keyboard": []})
+        run_helper("wireguard_stop", interface=str(state.get("interface") or iface))
+        edit_or_send(token, chat_id, message_id, tr(lang, "stopped_ok"), main_keyboard(lang, user_id))
+        return
+
+    if data == "restart_yes":
+        state = PENDING.get(user_id) or {}
+        if state.get("step") != "confirm_restart":
+            edit_or_send(token, chat_id, message_id, tr(lang, "cancelled"), main_keyboard(lang, user_id))
+            return
+        PENDING.pop(user_id, None)
+        clear_inline_keyboard(token, chat_id, message_id)
+        edit_or_send(token, chat_id, message_id, tr(lang, "working"), {"inline_keyboard": []})
+        run_helper("wireguard_restart", interface=str(state.get("interface") or iface))
+        edit_or_send(token, chat_id, message_id, tr(lang, "restarted"), main_keyboard(lang, user_id))
+        return
+
+    PENDING.pop(user_id, None)
+    edit_or_send(token, chat_id, message_id, tr(lang, "unknown"), main_keyboard(lang, user_id))
 
 def handle_update(update: dict[str, Any], settings: dict[str, Any], token: str) -> None:
     user = actor(update)
@@ -546,10 +918,17 @@ def handle_update(update: dict[str, Any], settings: dict[str, Any], token: str) 
             handle_callback(update, settings, token, lang)
         elif update.get("message"):
             handle_message(update, settings, token, lang)
-    except HelperError as exc:
-        send_message(token, chat_id, tr(lang, "error", error=str(exc)), main_keyboard(lang))
     except Exception as exc:
-        send_message(token, chat_id, tr(lang, "error", error=str(exc)), main_keyboard(lang))
+        user_id = int(user.get("id") or 0)
+        callback = update.get("callback_query") or {}
+        if callback:
+            message = callback.get("message") or {}
+            message_id = int(message.get("message_id") or 0)
+            PENDING.pop(user_id, None)
+            clear_inline_keyboard(token, chat_id, message_id)
+            edit_or_send(token, chat_id, message_id, tr(lang, "error", error=str(exc)), main_keyboard(lang, user_id))
+        else:
+            send_message(token, chat_id, tr(lang, "error", error=str(exc)), main_keyboard(lang, user_id))
 
 
 def cleanup_pending() -> None:

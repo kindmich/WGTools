@@ -18,7 +18,7 @@ fi
 
 echo "[1/8] Installing WGTools runtime packages..."
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip iproute2 curl
+DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip iproute2 curl openssh-client sshpass
 
 echo "[2/8] Preparing directories..."
 install -d -o root -g root -m 0755 /var/lib/wgtools /etc/wgtools /usr/local/libexec
@@ -38,6 +38,9 @@ echo "[3/8] Installing application..."
 # Stop only the WGTools web service while replacing its files. WireGuard itself is not touched.
 if systemctl is-active --quiet wgtools-telegram.service 2>/dev/null; then
   systemctl stop wgtools-telegram.service
+fi
+if systemctl is-active --quiet wgtools-expiry.timer 2>/dev/null; then
+  systemctl stop wgtools-expiry.timer
 fi
 if systemctl is-active --quiet wgtools.service 2>/dev/null; then
   systemctl stop wgtools.service
@@ -72,11 +75,15 @@ rm -f /etc/sudoers.d/wgtools
 echo "[5/8] Installing systemd services (run as root)..."
 cp "$APP_DIR/systemd/wgtools.service" /etc/systemd/system/wgtools.service
 cp "$APP_DIR/systemd/wgtools-telegram.service" /etc/systemd/system/wgtools-telegram.service
+cp "$APP_DIR/systemd/wgtools-expiry.service" /etc/systemd/system/wgtools-expiry.service
+cp "$APP_DIR/systemd/wgtools-expiry.timer" /etc/systemd/system/wgtools-expiry.timer
 sed -i "s/--port 8341/--port ${WEB_PORT}/" /etc/systemd/system/wgtools.service
 systemctl daemon-reload
 systemctl enable wgtools.service >/dev/null
 systemctl enable wgtools-telegram.service >/dev/null
+systemctl enable wgtools-expiry.timer >/dev/null
 systemctl restart wgtools.service
+systemctl restart wgtools-expiry.timer
 
 echo "[6/8] Waiting for web service..."
 READY=0
@@ -113,6 +120,7 @@ assert data.get('ok') is True, data
 wg=data.get('wireguard', {})
 assert isinstance(data.get('route_items', []), list), data
 assert isinstance(data.get('firewall_items', []), list), data
+assert isinstance(data.get('client_groups', []), list), data
 assert isinstance(data.get('metrics', {}), dict) and isinstance(data.get('backups', {}), dict), data
 print(f"Helper OK: state={wg.get('state')} interface={data.get('interface')} peers={len(data.get('peers', []))} routes={len(data.get('route_items', []))} firewall={len(data.get('firewall_items', []))} CPU={data.get('metrics', {}).get('cpu', {}).get('percent')}%")
 PY
@@ -156,5 +164,6 @@ echo "If it is missing, install it later from Server -> Install WireGuard."
 echo "Open: http://$(hostname -I | awk '{print $1}'):${WEB_PORT}"
 echo "Web:      systemctl status wgtools --no-pager"
 echo "Telegram: systemctl status wgtools-telegram --no-pager"
+echo "Access:   systemctl status wgtools-expiry.timer --no-pager"
 echo "Web logs: journalctl -u wgtools -f"
 echo "Bot logs: journalctl -u wgtools-telegram -f"

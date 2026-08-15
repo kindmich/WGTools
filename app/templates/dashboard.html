@@ -80,7 +80,7 @@
 </div>
 
 <section class="card">
-  <div class="card-head"><div><h2 data-i18n="dashboard.active_peers">{{ tr('dashboard.active_peers') }}</h2><p data-i18n="dashboard.active_peers_subtitle">{{ tr('dashboard.active_peers_subtitle') }}</p></div><button class="btn" id="refresh-button" data-i18n="common.refresh">{{ tr('common.refresh') }}</button></div>
+  <div class="card-head"><div><h2 data-i18n="dashboard.active_peers">{{ tr('dashboard.active_peers') }}</h2><p data-i18n="dashboard.active_peers_subtitle">{{ tr('dashboard.active_peers_subtitle') }}</p></div><div class="dashboard-peer-tools"><div class="quick-search-wrap"><input id="dashboard-peer-search" class="quick-search-input" type="search" autocomplete="off" placeholder="{{ tr('dashboard.quick_search') }}" aria-label="{{ tr('dashboard.quick_search') }}"><button class="quick-search-clear" id="dashboard-peer-search-clear" type="button" aria-label="{{ tr('dashboard.quick_search_clear') }}" data-tooltip="{{ tr('dashboard.quick_search_clear') }}" hidden>×</button></div><button class="btn" id="refresh-button" data-i18n="common.refresh">{{ tr('common.refresh') }}</button></div></div>
   <div class="table-wrap"><table><thead><tr><th data-i18n="clients.name">{{ tr('clients.name') }}</th><th data-i18n="clients.address">{{ tr('clients.address') }}</th><th data-i18n="clients.type">{{ tr('clients.type') }}</th><th data-i18n="clients.status">{{ tr('clients.status') }}</th><th data-i18n="clients.handshake">{{ tr('clients.handshake') }}</th><th>RX</th><th>TX</th></tr></thead><tbody id="dashboard-peer-body"><tr><td colspan="7" class="empty">{{ tr('common.loading') }}</td></tr></tbody></table></div>
 </section>
 

@@ -28,7 +28,7 @@
   <link rel="apple-touch-icon" href="/static/img/wgtools-logo.png?v={{ version }}">
   <link rel="stylesheet" href="/static/css/app.css?v={{ version }}">
 </head>
-<body data-page="{{ page }}" data-refresh="{{ refresh_seconds }}" data-online-threshold="{{ online_threshold }}">
+<body data-page="{{ page }}" data-interface="{{ interface }}" data-refresh="{{ refresh_seconds }}" data-online-threshold="{{ online_threshold }}">
   <header class="topbar">
     <div class="brand">
       <img class="brand-mark brand-logo" src="/static/img/wgtools-logo.png?v={{ version }}" alt="WGTools">
@@ -38,7 +38,14 @@
       </div>
     </div>
     <div class="topbar-right">
-      <div class="top-status"><span id="header-dot" class="status-dot unknown"></span><span id="header-status">{{ interface }} · {{ tr('common.checking') }}</span></div>
+      <div class="interface-switcher-wrap">
+        <button type="button" class="top-status interface-switcher-button" id="interface-switcher-button" aria-expanded="false" aria-haspopup="menu">
+          <span id="header-dot" class="status-dot unknown"></span>
+          <span id="header-status">{{ interface }} · {{ tr('common.checking') }}</span>
+          <span class="interface-switcher-caret">▾</span>
+        </button>
+        <div class="interface-switcher-menu" id="interface-switcher-menu" role="menu" hidden></div>
+      </div>
       {% if current_user %}
       <button type="button" class="topbar-help" id="help-button" title="{{ tr('help.open') }}" aria-label="{{ tr('help.open') }}">?</button>
       <div class="user-chip"><span class="user-chip-name">{{ current_user.username }}</span><button type="button" class="topbar-logout" id="logout-button">{{ tr('auth.sign_out') }}</button></div>
@@ -53,7 +60,13 @@
       <a href="/clients" class="nav-item {% if page == 'clients' %}active{% endif %}"><span class="nav-icon">≡</span><span data-i18n="nav.clients">{{ tr('nav.clients') }}</span></a>
       <a href="/settings" class="nav-item {% if page == 'settings' %}active{% endif %}"><span class="nav-icon">◈</span><span data-i18n="nav.settings">{{ tr('nav.settings') }}</span></a>
     </nav>
-    <div class="sidebar-footer">WGTools<br><span>v{{ version }}</span></div>
+    <div class="sidebar-footer">
+      <a class="sidebar-update-notice" id="sidebar-update-notice" href="/settings#about" hidden title="{{ tr('settings.update_sidebar_hint') }}">
+        <span class="sidebar-update-mark">↑</span>
+        <span class="sidebar-update-copy"><strong>{{ tr('settings.update_sidebar') }}</strong><small id="sidebar-update-version"></small></span>
+      </a>
+      <div class="sidebar-version">WGTools<br><span>v{{ version }}</span></div>
+    </div>
   </aside>
 
   <main class="content">

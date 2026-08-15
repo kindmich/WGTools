@@ -43,6 +43,7 @@
         <li>{{ tr('settings.full_backup_component_wg') }}</li>
         <li>{{ tr('settings.full_backup_component_db') }}</li>
         <li>{{ tr('settings.full_backup_component_clients') }}</li>
+        <li>{{ tr('settings.full_backup_component_relay') }}</li>
         <li>{{ tr('settings.full_backup_component_system') }}</li>
       </ul>
     </div>
@@ -100,24 +101,9 @@
   </div>
 </section>
 
-<section class="card advanced-card">
-  <div class="card-head">
-    <div>
-      <h2 data-i18n="settings.advanced">{{ tr('settings.advanced') }}</h2>
-      <p data-i18n="settings.advanced_subtitle">{{ tr('settings.advanced_subtitle') }}</p>
-    </div>
-    <span class="badge warn" data-i18n="settings.expert_mode">{{ tr('settings.expert_mode') }}</span>
-  </div>
-  <div class="advanced-action-row">
-    <div>
-      <b data-i18n="settings.raw_config_title">{{ tr('settings.raw_config_title') }}</b>
-      <p class="hint" data-i18n="settings.raw_config_help">{{ tr('settings.raw_config_help') }}</p>
-    </div>
-    <button class="btn" id="raw-config-button" data-i18n="settings.edit_raw_config">{{ tr('settings.edit_raw_config') }}</button>
-  </div>
-</section>
 
-<section class="card about-card">
+
+<section class="card about-card" id="about">
   <div class="card-head">
     <div><h2 data-i18n="settings.about">{{ tr('settings.about') }}</h2><p>{{ tr('settings.update_subtitle') }}</p></div>
     <span class="badge" id="update-status-badge">{{ tr('settings.update_not_checked') }}</span>
@@ -184,31 +170,5 @@
   </div>
 </div>
 
-<div class="modal-backdrop" id="raw-config-modal" hidden>
-  <div class="modal-card raw-config-modal" role="dialog" aria-modal="true" aria-labelledby="raw-config-title">
-    <div class="modal-head">
-      <div>
-        <h2 id="raw-config-title" data-i18n="settings.raw_config_title">{{ tr('settings.raw_config_title') }}</h2>
-        <p><span id="raw-config-path" class="mono">/etc/wireguard/{{ interface }}.conf</span></p>
-      </div>
-      <button class="icon-btn" type="button" data-modal-close="raw-config-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
-    </div>
-    <div class="modal-body">
-      <div class="inline-note danger-note" data-i18n="settings.raw_config_warning">{{ tr('settings.raw_config_warning') }}</div>
-      <div class="raw-config-toolbar">
-        <span class="muted" data-i18n="settings.syntax_hint">{{ tr('settings.syntax_hint') }}</span>
-        <button class="btn small" type="button" id="reload-raw-config-button" data-i18n="settings.reload_config">{{ tr('settings.reload_config') }}</button>
-      </div>
-      <div class="wg-config-editor" id="wg-config-editor">
-        <pre id="raw-config-highlight" aria-hidden="true"></pre>
-        <textarea id="raw-config-text" class="mono" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
-      </div>
-      <div class="operation-status" id="raw-config-status" hidden></div>
-    </div>
-    <div class="modal-actions">
-      <button type="button" class="btn" data-modal-close="raw-config-modal" data-i18n="common.cancel">{{ tr('common.cancel') }}</button>
-      <button type="button" class="btn primary danger-confirm" id="apply-raw-config-button" data-i18n="settings.save_apply">{{ tr('settings.save_apply') }}</button>
-    </div>
-  </div>
-</div>
+
 {% endblock %}

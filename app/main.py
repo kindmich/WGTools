@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import secrets
 import threading
 import time
@@ -23,6 +24,10 @@ from app.core.settings import APP_NAME, ONLINE_THRESHOLD_SECONDS, REFRESH_SECOND
 from app.core.preferences import get_preferences, init_preferences, update_preferences
 from app.core.telegram_config import get_telegram_settings, init_telegram_settings, test_telegram_connection, update_telegram_settings
 from app.core.help_content import get_help_sections
+from app.core.vps import (
+    delete_vps_candidate, detach_vps, init_vps_database, install_relay, list_vps,
+    preflight_vps, reconcile_local_relays, relay_health, save_vps_candidate,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 LOCALE_DIR = BASE_DIR / "locales"
@@ -49,8 +54,13 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="stat
 init_database()
 init_preferences()
 init_telegram_settings()
+init_vps_database()
+# Installed Relay state is durable in SQLite. If this is a restored/reinstalled
+# WGTools host, rebuild only the missing local transport and reuse the VPS tenant.
+reconcile_local_relays()
 
 _metrics_sampler_started = False
+_update_notice_started = False
 
 
 def _metrics_sampler_loop() -> None:
@@ -72,7 +82,28 @@ def _start_metrics_sampler() -> None:
     threading.Thread(target=_metrics_sampler_loop, name="wgtools-metrics", daemon=True).start()
 
 
+def _update_notice_loop() -> None:
+    # The helper caches GitHub metadata for six hours. Polling this inexpensive
+    # cached action keeps the notification fresh without tying checks to an open browser.
+    while True:
+        try:
+            run_helper("update_notice")
+        except Exception:
+            pass
+        time.sleep(30 * 60)
+
+
+@app.on_event("startup")
+def _start_update_notice_checker() -> None:
+    global _update_notice_started
+    if _update_notice_started:
+        return
+    _update_notice_started = True
+    threading.Thread(target=_update_notice_loop, name="wgtools-update-notice", daemon=True).start()
+
+
 class CreateServerRequest(BaseModel):
+    display_name: str = Field(default="", max_length=64)
     vpn_network: str = Field(min_length=3, max_length=64)
     server_address: str = Field(default="", max_length=64)
     listen_port: int = Field(default=51820, ge=1, le=65535)
@@ -82,6 +113,19 @@ class CreateServerRequest(BaseModel):
     policy_table: str = Field(default="", max_length=12)
     nat_enabled: bool = True
     ip_forwarding: bool = True
+
+
+class CreateInterfaceRequest(CreateServerRequest):
+    interface: str = Field(min_length=1, max_length=15, pattern=r"^[A-Za-z0-9_.-]+$")
+
+
+class InterfaceNameRequest(BaseModel):
+    interface: str = Field(min_length=1, max_length=15, pattern=r"^[A-Za-z0-9_.-]+$")
+    display_name: str = Field(default="", max_length=64)
+
+
+class InterfaceDeleteRequest(BaseModel):
+    interface: str = Field(min_length=1, max_length=15, pattern=r"^[A-Za-z0-9_.-]+$")
 
 
 class ServerSettingsRequest(BaseModel):
@@ -106,9 +150,26 @@ class ClientRequest(BaseModel):
     persistent_keepalive: int = Field(default=25, ge=0, le=65535)
     endpoint: str = Field(default="", max_length=255)
     client_allowed_ips: list[str] = Field(default_factory=list)
+    route_preset: str = Field(default="", max_length=32)
     protect_local_networks: bool = False
     local_access_exceptions: list[str] = Field(default_factory=list)
     dns: list[str] = Field(default_factory=list)
+    group_id: str = Field(default="", max_length=64)
+    policy_mode: str = Field(default="", max_length=16)
+    internet_access: str = Field(default="", max_length=16)
+    local_access: str = Field(default="", max_length=16)
+    policy_allow: list[str] = Field(default_factory=list)
+    policy_deny: list[str] = Field(default_factory=list)
+    config_mode: str = Field(default="", max_length=16)
+    use_preshared_key: bool = True
+    expires_at: int = Field(default=0, ge=0, le=4102444800)
+    expiration_action: str = Field(default="delete", max_length=16)
+    access_schedule_enabled: bool = False
+    access_schedule_days: list[int] = Field(default_factory=list)
+    access_schedule_start: str = Field(default="08:00", max_length=5)
+    access_schedule_end: str = Field(default="19:00", max_length=5)
+    connection_mode: str = Field(default="direct", max_length=16)
+    relay_vps_id: str = Field(default="", max_length=64)
 
 
 class UpdateClientRequest(ClientRequest):
@@ -117,6 +178,53 @@ class UpdateClientRequest(ClientRequest):
 
 class ClientKeyRequest(BaseModel):
     public_key: str = Field(min_length=20, max_length=128)
+
+
+class ClientGroupRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=240)
+    internet_access: str = Field(default="allow", max_length=16)
+    local_access: str = Field(default="allow", max_length=16)
+    policy_allow: list[str] = Field(default_factory=list)
+    policy_deny: list[str] = Field(default_factory=list)
+    route_preset: str = Field(default="full", max_length=32)
+    client_allowed_ips: list[str] = Field(default_factory=list)
+    dns: list[str] = Field(default_factory=list)
+    persistent_keepalive: int = Field(default=25, ge=0, le=65535)
+
+
+class UpdateClientGroupRequest(ClientGroupRequest):
+    group_id: str = Field(min_length=3, max_length=64)
+
+
+class DeleteClientGroupRequest(BaseModel):
+    group_id: str = Field(min_length=3, max_length=64)
+    move_to_group_id: str = Field(default="", max_length=64)
+
+
+class VpsPreflightRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    host: str = Field(min_length=1, max_length=255)
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    ssh_user: str = Field(min_length=1, max_length=64)
+    auth_method: str = Field(default="password", max_length=16)
+    password: str = Field(default="", max_length=512)
+    private_key: str = Field(default="", max_length=32768)
+    key_passphrase: str = Field(default="", max_length=512)
+    endpoint_domain: str = Field(default="", max_length=255)
+    relay_port: int = Field(default=51820, ge=1, le=65535)
+    transport_port: int = Field(default=51900, ge=1, le=65535)
+
+
+class VpsCandidateSaveRequest(VpsPreflightRequest):
+    preflight: dict = Field(default_factory=dict)
+
+
+class VpsInstallRequest(BaseModel):
+    auth_method: str = Field(default="password", max_length=16)
+    password: str = Field(default="", max_length=512)
+    private_key: str = Field(default="", max_length=32768)
+    key_passphrase: str = Field(default="", max_length=512)
 
 
 class RouteRequest(BaseModel):
@@ -188,6 +296,23 @@ def request_language(request: Request) -> str:
     return value if value in SUPPORTED_LANGUAGES else DEFAULT_LANGUAGE
 
 
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+INTERNAL_INTERFACE_PREFIXES = ("wgrly",)
+
+
+def is_internal_interface(name: str) -> bool:
+    value = str(name or "").strip().lower()
+    return any(value.startswith(prefix) for prefix in INTERNAL_INTERFACE_PREFIXES)
+
+
+def request_interface(request: Request) -> str:
+    value = (request.cookies.get("wgtools_interface") or WG_INTERFACE).strip()
+    if not IFACE_RE.fullmatch(value) or is_internal_interface(value):
+        fallback = str(WG_INTERFACE or "wg0").strip()
+        return fallback if IFACE_RE.fullmatch(fallback) and not is_internal_interface(fallback) else "wg0"
+    return value
+
+
 def render(request: Request, template: str, page: str, title_key: str) -> HTMLResponse:
     language = request_language(request)
     messages = LOCALES.get(language) or LOCALES.get(DEFAULT_LANGUAGE, {})
@@ -205,7 +330,7 @@ def render(request: Request, template: str, page: str, title_key: str) -> HTMLRe
             "version": VERSION,
             "page": page,
             "title_key": title_key,
-            "interface": WG_INTERFACE,
+            "interface": request_interface(request),
             "refresh_seconds": preferences["refresh_seconds"],
             "online_threshold": preferences["online_threshold_seconds"],
             "backup_retention": preferences["backup_retention"],
@@ -350,6 +475,15 @@ def api_update_check():
         return JSONResponse(status_code=502, content={"ok": False, "error": str(exc)})
 
 
+@app.get("/api/update/notice")
+def api_update_notice():
+    try:
+        return run_helper("update_notice")
+    except HelperError as exc:
+        # Notification checks are informational and must never break navigation.
+        return {"ok": True, "update_available": False, "latest_version": "", "check_error": str(exc)}
+
+
 @app.get("/api/update/status")
 def api_update_status():
     try:
@@ -417,6 +551,9 @@ async def api_migration_restore(request: Request):
         if total == 0:
             raise ValueError("Backup file is empty")
         result = run_helper("migration_restore", {"path": str(path)})
+        # The restored database contains the original Relay tenant identity and
+        # transport keys. Rebuild the home side only; never provision a new VPS tenant.
+        result["relay_reconcile"] = reconcile_local_relays()
         request.session.clear()
         return result
     except ValueError as exc:
@@ -512,10 +649,128 @@ def settings(request: Request):
     return render(request, "settings.html", "settings", "nav.settings")
 
 
-@app.get("/api/snapshot")
-def api_snapshot():
+@app.get("/api/vps")
+def api_vps_list():
+    return {"ok": True, "items": list_vps()}
+
+
+@app.post("/api/vps/preflight")
+def api_vps_preflight(payload: VpsPreflightRequest):
     try:
-        data = run_helper("snapshot")
+        return preflight_vps(payload.model_dump())
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/vps/candidates")
+def api_vps_candidate_save(payload: VpsCandidateSaveRequest):
+    try:
+        data = payload.model_dump()
+        preflight = dict(data.pop("preflight") or {})
+        if not preflight.get("ok"):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "Run a successful VPS check before saving"})
+        item = save_vps_candidate(data, preflight)
+        return {"ok": True, "item": item}
+    except (ValueError, TypeError) as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.delete("/api/vps/candidates/{vps_id}")
+def api_vps_candidate_delete(vps_id: str):
+    try:
+        delete_vps_candidate(vps_id)
+        return {"ok": True}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.delete("/api/vps/{vps_id}")
+def api_vps_detach(vps_id: str):
+    try:
+        return detach_vps(vps_id)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/vps/{vps_id}/install")
+def api_vps_install(request: Request, vps_id: str, payload: VpsInstallRequest):
+    try:
+        iface = request_interface(request)
+        snap = run_helper("snapshot", interface=iface)
+        listen_port = int(snap.get("listen_port") or 0)
+        if not listen_port:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "Start and configure the selected WireGuard interface before installing Relay"})
+        return install_relay(
+            vps_id, payload.model_dump(),
+            published_interface=iface, home_wg_port=listen_port,
+        )
+    except (ValueError, HelperError, TypeError) as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/vps/{vps_id}/health")
+def api_vps_health(vps_id: str):
+    try:
+        return relay_health(vps_id)
+    except ValueError as exc:
+        return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/interfaces")
+def api_interfaces(request: Request):
+    try:
+        return run_helper("interfaces_list", interface=request_interface(request))
+    except HelperError as exc:
+        return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/interfaces/create")
+def api_interface_create(payload: CreateInterfaceRequest):
+    try:
+        data = payload.model_dump()
+        iface = data.pop("interface")
+        return run_helper("create_server", data, interface=iface)
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/interfaces/name")
+def api_interface_name(payload: InterfaceNameRequest):
+    try:
+        return run_helper("interface_meta_set", {"display_name": payload.display_name}, interface=payload.interface)
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/interfaces/delete")
+def api_interface_delete(payload: InterfaceDeleteRequest):
+    try:
+        return run_helper("interface_delete", {}, interface=payload.interface)
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/snapshot")
+def api_snapshot(request: Request):
+    try:
+        iface = request_interface(request)
+        data = run_helper("snapshot", interface=iface)
+        data["vps_relays"] = [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "host": item.get("host"),
+                "endpoint_domain": item.get("endpoint_domain"),
+                "relay_port": item.get("relay_port"),
+                "status": item.get("status"),
+                "published_interface": item.get("published_interface"),
+                "last_health": item.get("last_health"),
+                "last_error": item.get("last_error"),
+            }
+            for item in list_vps()
+            if str(item.get("status") or "") == "installed"
+            and str(item.get("published_interface") or "") == iface
+        ]
         preferences = get_preferences()
         data["ui"] = {
             "version": VERSION,
@@ -537,33 +792,33 @@ def api_metrics_history():
 
 
 @app.get("/api/diagnostics")
-def api_diagnostics():
+def api_diagnostics(request: Request):
     try:
-        return run_helper("diagnostics")
+        return run_helper("diagnostics", interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/start")
-def api_server_start():
+def api_server_start(request: Request):
     try:
-        return run_helper("wireguard_start")
+        return run_helper("wireguard_start", interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/stop")
-def api_server_stop():
+def api_server_stop(request: Request):
     try:
-        return run_helper("wireguard_stop")
+        return run_helper("wireguard_stop", interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/restart")
-def api_server_restart():
+def api_server_restart(request: Request):
     try:
-        return run_helper("wireguard_restart")
+        return run_helper("wireguard_restart", interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -577,121 +832,153 @@ def api_install_wireguard():
 
 
 @app.post("/api/server/create")
-def api_create_server(request: CreateServerRequest):
+def api_create_server(payload: CreateServerRequest, request: Request):
     try:
-        return run_helper("create_server", request.model_dump())
+        return run_helper("create_server", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/settings/apply")
-def api_server_settings_apply(request: ServerSettingsRequest):
+def api_server_settings_apply(payload: ServerSettingsRequest, request: Request):
     try:
-        return run_helper("server_settings_apply", request.model_dump())
+        return run_helper("server_settings_apply", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/routes/create")
-def api_route_create(payload: RouteRequest):
+def api_route_create(payload: RouteRequest, request: Request):
     try:
-        return run_helper("route_create", payload.model_dump())
+        return run_helper("route_create", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/routes/update")
-def api_route_update(payload: UpdateRouteRequest):
+def api_route_update(payload: UpdateRouteRequest, request: Request):
     try:
-        return run_helper("route_update", payload.model_dump())
+        return run_helper("route_update", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/routes/delete")
-def api_route_delete(payload: RouteKeyRequest):
+def api_route_delete(payload: RouteKeyRequest, request: Request):
     try:
-        return run_helper("route_delete", payload.model_dump())
+        return run_helper("route_delete", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/access-rules/create")
-def api_access_rule_create(payload: AccessRuleRequest):
+def api_access_rule_create(payload: AccessRuleRequest, request: Request):
     try:
-        return run_helper("access_rule_create", payload.model_dump())
+        return run_helper("access_rule_create", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/access-rules/update")
-def api_access_rule_update(payload: UpdateAccessRuleRequest):
+def api_access_rule_update(payload: UpdateAccessRuleRequest, request: Request):
     try:
-        return run_helper("access_rule_update", payload.model_dump())
+        return run_helper("access_rule_update", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/access-rules/delete")
-def api_access_rule_delete(payload: AccessRuleKeyRequest):
+def api_access_rule_delete(payload: AccessRuleKeyRequest, request: Request):
     try:
-        return run_helper("access_rule_delete", payload.model_dump())
+        return run_helper("access_rule_delete", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.get("/api/server/config/raw")
-def api_raw_config_get():
+def api_raw_config_get(request: Request):
     try:
-        return run_helper("raw_config_get")
+        return run_helper("raw_config_get", interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/config/apply")
-def api_raw_config_apply(request: RawConfigRequest):
+def api_raw_config_apply(payload: RawConfigRequest, request: Request):
     try:
-        return run_helper("raw_config_apply", request.model_dump())
+        return run_helper("raw_config_apply", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/clients/create")
-def api_create_client(request: ClientRequest):
+def api_create_client(payload: ClientRequest, request: Request):
     try:
-        return run_helper("create_client", request.model_dump())
+        return run_helper("create_client", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/clients/update")
-def api_update_client(request: UpdateClientRequest):
+def api_update_client(payload: UpdateClientRequest, request: Request):
     try:
-        return run_helper("update_client", request.model_dump())
+        return run_helper("update_client", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/clients/delete")
-def api_delete_client(request: ClientKeyRequest):
+def api_delete_client(payload: ClientKeyRequest, request: Request):
     try:
-        return run_helper("delete_client", request.model_dump())
+        return run_helper("delete_client", payload.model_dump(), interface=request_interface(request))
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/clients/psk/rotate")
+def api_rotate_client_psk(payload: ClientKeyRequest, request: Request):
+    try:
+        return run_helper("rotate_psk", payload.model_dump(), interface=request_interface(request))
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/client-groups/create")
+def api_create_client_group(payload: ClientGroupRequest, request: Request):
+    try:
+        return run_helper("group_create", payload.model_dump(), interface=request_interface(request))
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/client-groups/update")
+def api_update_client_group(payload: UpdateClientGroupRequest, request: Request):
+    try:
+        return run_helper("group_update", payload.model_dump(), interface=request_interface(request))
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/client-groups/delete")
+def api_delete_client_group(payload: DeleteClientGroupRequest, request: Request):
+    try:
+        return run_helper("group_delete", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/clients/config")
-def api_client_config(request: ClientKeyRequest):
+def api_client_config(payload: ClientKeyRequest, request: Request):
     try:
-        return run_helper("client_config", request.model_dump())
+        return run_helper("client_config", payload.model_dump(), interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/clients/config/download")
-def api_client_config_download(request: ClientKeyRequest):
+def api_client_config_download(payload: ClientKeyRequest, request: Request):
     try:
-        data = run_helper("client_config", request.model_dump())
+        data = run_helper("client_config", payload.model_dump(), interface=request_interface(request))
         filename = data.get("filename") or "wireguard-client.conf"
         return Response(
             content=data["config"],
@@ -703,9 +990,9 @@ def api_client_config_download(request: ClientKeyRequest):
 
 
 @app.post("/api/clients/qr")
-def api_client_qr(request: ClientKeyRequest):
+def api_client_qr(payload: ClientKeyRequest, request: Request):
     try:
-        data = run_helper("client_config", request.model_dump())
+        data = run_helper("client_config", payload.model_dump(), interface=request_interface(request))
         image = qrcode.make(data["config"], image_factory=qrcode.image.svg.SvgPathImage, border=2)
         stream = io.BytesIO()
         image.save(stream)

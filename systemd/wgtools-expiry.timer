@@ -1,0 +1,12 @@
+[Unit]
+Description=WGTools client access policy timer
+
+[Timer]
+OnBootSec=30s
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=true
+Unit=wgtools-expiry.service
+
+[Install]
+WantedBy=timers.target

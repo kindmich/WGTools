@@ -1,32 +1,167 @@
 # WGTools
 
-WGTools — открытая браузерная панель управления сервером WireGuard на Debian.
+WGTools — открытая браузерная панель управления WireGuard-серверами на **Debian и Ubuntu**.
 
-В репозитории опубликован **полный исходный код** приложения: Python/FastAPI, HTML, JavaScript, CSS, systemd units, установочные скрипты и привилегированный helper. Это позволяет до установки проверить, какие команды выполняет программа и какие данные она хранит.
+В одном self-hosted интерфейсе собраны установка и настройка WireGuard, несколько интерфейсов, клиенты и Site-to-site, маршрутизация/firewall, VPS Relay, мониторинг, резервное копирование, расписания доступа, Telegram и безопасное обновление приложения.
 
-> **Важно:** WGTools работает от `root`, потому что управляет WireGuard, маршрутами и firewall. Встроенный веб-сервер по умолчанию использует HTTP. Размещайте панель только в доверенной LAN/VPN либо за HTTPS reverse proxy. Не публикуйте порт `8341` напрямую в Интернет.
+> **Важно по безопасности:** WGTools выполняет привилегированные сетевые операции, поэтому его службы работают от `root`. Встроенный веб-сервис по умолчанию использует HTTP на порту `8341`. Размещайте его в доверенной LAN/VPN или за HTTPS reverse proxy. Не пробрасывайте `8341` напрямую в Интернет.
 
 [English README](README.md)
 
+## Поддерживаемые системы
+
+WGTools поддерживает **Debian и Ubuntu** с `apt` и `systemd`.
+
+Установщик и проверка VPS Relay рассчитывают на стандартный стек Debian/Ubuntu: `iproute2`, `iptables`, `wg`/`wg-quick`, Python 3 и systemd. На чистой машине WireGuard можно установить прямо со страницы **Сервер**.
+
 ## Скриншоты
 
-### Главная
+<details>
+<summary><strong>Показать скриншоты WGTools</strong></summary>
 
-![Главная WGTools](docs/screenshots/dashboard-v0163.png)
+<br>
 
-### Маршрутизация и firewall
+### Создание первого пользователя
 
-![Маршрутизация и firewall WGTools](docs/screenshots/server-v0163.png)
+![Создание первого пользователя WGTools](docs/screenshots/first-user.png)
+
+### Dashboard и переключатель интерфейсов
+
+![Dashboard WGTools](docs/screenshots/dashboard.png)
+
+### Сервер и несколько WireGuard-интерфейсов
+
+![Управление сервером WGTools](docs/screenshots/server.png)
 
 ### Клиенты
 
-![Клиенты WGTools](docs/screenshots/clients-v0163.png)
+![Клиенты WGTools](docs/screenshots/clients.png)
 
-### Политика доступа клиента
+### Создание клиента
 
-![Политика доступа клиента WGTools](docs/screenshots/client-policy-v0163.png)
+![Создание клиента WGTools](docs/screenshots/create-client.png)
 
-> На скриншотах используются тестовые/документационные данные; параметры личной инфраструктуры не публикуются.
+### Настройки и резервные копии
+
+![Настройки и backup WGTools](docs/screenshots/settings-backup.png)
+
+</details>
+
+> На скриншотах должны использоваться только тестовые данные. Никогда не публикуйте приватные ключи, реальные QR-коды клиентских конфигов или содержимое `.wgtbackup`.
+
+## Основные возможности
+
+### WireGuard-сервер и интерфейсы
+
+- Установка WireGuard из UI на чистой Debian/Ubuntu машине.
+- Создание первого сервера (`wg0`) с необязательным понятным **Display name**.
+- Пул по умолчанию для первого интерфейса: `10.0.0.0/24`, адрес сервера `10.0.0.1/24`.
+- Добавление независимых `wg1`, `wg2`, … с автоматическим предложением непересекающегося пула, свободного UDP-порта и policy table. При стандартной схеме для `wg1` предлагается `10.0.1.0/24`.
+- Глобальный переключатель интерфейсов в верхней панели; Dashboard, Server, Clients и raw config работают с выбранным интерфейсом.
+- Start / Restart / Stop выбранного WireGuard-интерфейса.
+- Внутренние Relay-интерфейсы `wgrly*` скрыты из обычного пользовательского управления.
+
+### Маршрутизация, NAT и firewall
+
+- IPv4 forwarding и NAT/MASQUERADE.
+- Uplink-интерфейс, gateway и локальная сеть.
+- Необязательная отдельная таблица source policy routing для каждого WireGuard-интерфейса.
+- Управляемые маршруты и Site-to-site сети.
+- Серверные правила доступа с собственными тегами WGTools и синхронизацией live `iptables`.
+- Raw-редактор `/etc/wireguard/<interface>.conf` с проверкой, backup и rollback.
+
+### Клиенты и Site-to-site
+
+- Обычные WireGuard-клиенты и Site-to-site peer'ы.
+- Автоматическое предложение первого свободного VPN-адреса.
+- Генерация `.conf` и QR-кода для WGTools-managed клиентов.
+- Необязательный PresharedKey (PSK), включая безопасную ротацию PSK.
+- DNS и PersistentKeepalive.
+- Пресеты маршрутов: весь трафик, весь трафик кроме защищённых локальных сетей, VPN + локальные сети, только VPN и Custom.
+- Исключения доступа к отдельным локальным IP/CIDR и серверная политика доступа.
+- Группы клиентов с общими политиками/defaults и индивидуальными override'ами.
+- Временные клиенты: 1/3/6 часов, 1 день или произвольная дата/время.
+- Повторяющиеся расписания доступа по дням недели и времени, включая окна через полночь, например `22:00–06:00`.
+- Обычные операции с peer'ами применяются через `wg syncconf` без перезапуска всего интерфейса.
+
+### VPS Relay
+
+WGTools может использовать публичный Debian/Ubuntu VPS как UDP Relay, если реальный WGTools/WireGuard-сервер находится за NAT или напрямую недоступен извне.
+
+```text
+WireGuard-клиент
+      │ зашифрованные WireGuard-пакеты клиента
+      ▼
+Публичный VPS Relay Agent
+      │ защищённый транспорт Home ↔ VPS
+      ▼
+WGTools / реальный WireGuard-сервер
+      ├── локальные сети
+      └── Интернет, если это разрешено политикой клиента
+```
+
+Relay является транспортом: он **не завершает клиентский WireGuard-туннель** и не превращается в отдельный VPN-шлюз для выхода в Интернет. Реальным WireGuard-сервером остаётся машина WGTools.
+
+Возможности Relay:
+
+- SSH preflight перед установкой: ОС, права, инструменты и свободные UDP-порты.
+- Пароль и вставленный приватный SSH-ключ используются только для текущей операции и не сохраняются WGTools.
+- Один Relay Agent хранит несколько изолированных tenant'ов для разных экземпляров WGTools.
+- Один WGTools может иметь несколько VPS Relay и назначать клиенту конкретный Relay.
+- Существующий Relay Agent не перезаписывается; для нового tenant автоматически выбираются свободные UDP-порты.
+- Защищённый management/transport туннель и health-проверка.
+- **Удалить VPS** отсоединяет Relay от текущего WGTools, но специально оставляет remote tenant на VPS для аварийного восстановления.
+- Повторное добавление того же VPS умеет подключиться к существующему tenant, не создавая новый.
+- Restore полной резервной копии может восстановить домашнюю сторону transport к сохранившемуся tenant на VPS.
+
+### Dashboard и мониторинг
+
+- Состояние WireGuard, адрес/порт выбранного интерфейса, peer'ы, handshake и RX/TX.
+- CPU, RAM и скорость сети.
+- 24-часовые графики с min/avg/max.
+- Поиск по спискам peer'ов.
+
+### Пользователи и Telegram
+
+- Создание первого администратора и локальное управление пользователями WGTools.
+- Пароли хранятся как salted PBKDF2-HMAC-SHA256 hashes.
+- Необязательный Telegram Bot с allow-list числовых Telegram user ID.
+- Через Telegram доступны статус, выбор интерфейса, создание/удаление клиента, повторная выдача config/QR и Start/Restart/Stop WireGuard.
+
+### Резервное копирование и восстановление
+
+WGTools использует два уровня backup:
+
+1. **Автоматическая история конфигурации** перед изменяющими конфиг операциями.
+2. **Полная переносимая `.wgtbackup`** для миграции/аварийного восстановления.
+
+Полная `.wgtbackup` может содержать:
+
+- конфиги всех обнаруженных WireGuard-интерфейсов и их running/stopped state;
+- SQLite WGTools с пользователями, настройками и записями VPS Relay;
+- managed-client metadata, приватные клиентские ключи и PSK;
+- группы, расписания/сроки действия и Display name интерфейсов;
+- настройки/токен Telegram, если он настроен;
+- sysctl-состояние forwarding;
+- controller/tenant identity Relay, management token и домашний transport private key, необходимые для подключения к сохранившемуся remote tenant.
+
+Файловая система удалённого VPS внутрь `.wgtbackup` не копируется. Для бесшовного аварийного восстановления Relay Agent/tenant должен продолжать существовать на VPS.
+
+> `.wgtbackup` содержит секреты. Храните такой файл как пароль или приватный SSH-ключ и никогда не прикладывайте его к публичному issue.
+
+### Обновления
+
+WGTools периодически проверяет metadata последнего **стабильного GitHub Release** в фоне; результат кэшируется на шесть часов. При появлении новой версии в левой панели появляется заметное уведомление. Нажатие открывает **Настройки → О программе**.
+
+Само обновление всегда **только по подтверждению администратора**. WGTools не устанавливает обновления молча. При подтверждении:
+
+1. создаётся полная `.wgtbackup`;
+2. создаётся отдельный rollback-архив текущего приложения/systemd/helper;
+3. скачивается source archive выбранного официального GitHub Release;
+4. проверяются версия, обязательные файлы и базовый синтаксис;
+5. обычный installer запускается отдельной transient systemd-задачей;
+6. веб-сервис перезапускается;
+7. при ошибке WGTools пытается автоматически вернуть предыдущую версию приложения.
 
 ## Быстрая установка
 
@@ -34,145 +169,155 @@ WGTools — открытая браузерная панель управлен�
 curl -fsSL https://raw.githubusercontent.com/KindMich/WGTools/main/install.sh | sudo bash
 ```
 
-Bootstrap-скрипт сначала определяет **последний стабильный опубликованный GitHub Release**, скачивает исходники именно этого тега и только затем запускает установку. Неопубликованный `main` сам по себе не устанавливается. В конце установщик покажет локальный адрес, например:
+Bootstrap сначала определяет последний стабильный опубликованный GitHub Release, скачивает исходники именно этого релиза и запускает [`scripts/install.sh`](scripts/install.sh). Неопубликованный `main` сам по себе не устанавливается.
 
-```text
-WGTools v0.14.0 is installed.
-Open: http://192.168.50.10:8341
-```
+Откройте показанный установщиком адрес (обычно `http://IP-СЕРВЕРА:8341`) и создайте первого пользователя.
 
-Откройте адрес в браузере и создайте первого пользователя WGTools.
+WireGuard специально не ставится молча bootstrap-скриптом. На чистом сервере используйте **Сервер → Установить WireGuard**.
 
-WireGuard на чистой машине не ставится «тихо» вместе с панелью. Если его нет, перейдите **Сервер → Установить WireGuard**, а затем создайте сервер через мастер.
-
-## Если хотите сначала проверить исходники
+### Проверить код до установки
 
 ```bash
 git clone https://github.com/KindMich/WGTools.git
 cd WGTools
-```
-
-Можно изучить весь проект, а особенно:
-
-```bash
 less install.sh
 less scripts/install.sh
 less scripts/wgtools-helper
-cat systemd/wgtools.service
-cat systemd/wgtools-telegram.service
-```
-
-После проверки:
-
-```bash
 sudo ./scripts/install.sh
 ```
 
-Для конкретного релиза:
+Установка конкретного публичного релиза:
 
 ```bash
-git checkout v0.14.0
+git checkout v0.20.0
 sudo ./scripts/install.sh
 ```
 
-## Основные возможности
+## Что устанавливается
 
-- состояние WireGuard, peers, handshakes и трафик;
-- CPU/RAM/сеть сервера;
-- Start / Restart / Stop интерфейса WireGuard;
-- установка WireGuard и первичная настройка на чистой Debian;
-- визуальное управление адресами, портом, NAT, forwarding, policy routing и маршрутами;
-- обычные и Site-to-site клиенты;
-- QR и готовый `.conf` для клиентов, созданных WGTools;
-- Full Tunnel и Full Tunnel except local networks;
-- исключения IP/CIDR для доступа к отдельным адресам внутри заблокированных локальных/Site-to-site сетей;
-- пресеты маршрутов показывают актуальные локальные и Site-to-site сети в AllowedIPs;
-- firewall-правила с несколькими сетями назначения;
-- пользователи WGTools и авторизация;
-- raw-редактор `wg0.conf` для опытных пользователей;
-- автоматические резервные копии и rollback;
-- полная переносимая `.wgtbackup` копия для миграции;
-- встроенный Telegram Bot;
-- русский и английский интерфейс;
-- встроенная справка;
-- ручная проверка обновлений и обновление из официальных GitHub Releases с резервной копией и автоматическим откатом приложения.
+| Путь | Назначение |
+|---|---|
+| `/opt/wgtools` | Исходники приложения и Python virtualenv |
+| `/var/lib/wgtools` | SQLite, session secret, managed-client state, backup и домашние данные Relay |
+| `/etc/wgtools/wgtools.env` | Runtime-настройки |
+| `/usr/local/libexec/wgtools-helper` | Привилегированный helper веб-приложения |
+| `/etc/systemd/system/wgtools*.service` | Web/Telegram/expiry службы WGTools |
+| `/etc/wireguard/*.conf` | Пользовательские WireGuard-конфиги |
+| `/var/lib/wgtools-relay` | Состояние VPS Relay Agent, если машина используется как Relay VPS |
+| `/opt/wgtools-relay` | Код VPS Relay Agent, если машина используется как Relay VPS |
 
-## Приватность
+Отдельный Linux-пользователь не создаётся. Службы работают от root, потому что управляют WireGuard, маршрутизацией, firewall и защищёнными конфигурационными файлами.
 
-WGTools не содержит аналитики или телеметрии приложения и не отправляет конфигурацию WireGuard, ключи, peers, логины или статистику разработчику.
+## Сеть и приватность
 
-Внешние соединения возникают только для явно используемых функций:
+В WGTools нет аналитики, рекламы или телеметрии, отправляемой разработчику проекта. Приложение не выгружает ваши WireGuard-ключи, peer list, локальную топологию, пользователей или traffic counters.
 
-- Telegram Bot → `api.telegram.org`, если интеграция настроена и включена;
-- `apt` → настроенные Debian-репозитории во время установки пакетов;
-- bootstrap installer → GitHub для скачивания открытого исходного кода WGTools;
-- проверка/установка обновлений → `api.github.com` и архив официального GitHub Release только после явного нажатия администратором кнопки обновления.
+Ожидаемые исходящие соединения ограничены включёнными функциями:
 
-Подробности: [PRIVACY.md](PRIVACY.md) и [SECURITY.md](SECURITY.md).
+- **GitHub:** bootstrap-установка, периодическая проверка metadata стабильного релиза и явно подтверждённое обновление.
+- **Telegram:** только когда Telegram Bot включён.
+- **APT repositories:** установка пакетов на Debian/Ubuntu.
 
-## Обновления
+Подробнее: [PRIVACY.md](PRIVACY.md) и [SECURITY.md](SECURITY.md).
 
-Откройте **Настройки → О программе** и нажмите **Проверить обновления**. WGTools проверяет только последний стабильный опубликованный GitHub Release. Автоматических или фоновых обновлений без подтверждения нет.
+## Удаление и полная очистка
 
-После подтверждения **Обновить WGTools** программа:
+### Безопасное удаление только WGTools
 
-1. создаёт полную `.wgtbackup` копию состояния;
-2. создаёт отдельную копию текущего приложения, helper и systemd units для отката;
-3. скачивает исходный код выбранного официального GitHub Release;
-4. проверяет версию, обязательные файлы и базовый синтаксис;
-5. запускает штатный installer отдельной временной systemd-службой;
-6. перезапускает веб-интерфейс;
-7. при ошибке автоматически возвращает предыдущую версию приложения.
-
-Во время обновления веб-интерфейс может быть недоступен несколько секунд. Конфигурация WireGuard отдельно резервируется и не подменяется обновлятором скрытно.
-
-## Полная резервная копия
-
-Файл `.wgtbackup` может содержать приватные ключи WireGuard, приватные ключи клиентов, хэши паролей WGTools и Telegram Bot Token. Храните его как пароль/SSH private key и никогда не прикладывайте к публичным GitHub Issues.
-
-## Удаление
+Удаляет веб-приложение, но специально сохраняет WireGuard и `/var/lib/wgtools`:
 
 ```bash
 sudo /opt/wgtools/scripts/uninstall.sh
 ```
 
-Каталог `/var/lib/wgtools` намеренно сохраняется, чтобы случайно не уничтожить базу и резервные копии. Если эти данные больше не нужны:
+### Полная очистка выделенного WGTools-сервера
+
+> **Разрушительная операция.** Удаляет WGTools state, все WireGuard-интерфейсы/конфиги на машине и пакеты WireGuard. Используйте только на машине, выделенной под этот WGTools. Сначала прочитайте команды.
 
 ```bash
-sudo rm -rf /var/lib/wgtools
+sudo bash <<'EOF'
+set -e
+
+systemctl disable --now wgtools-expiry.timer 2>/dev/null || true
+systemctl disable --now wgtools-expiry.service 2>/dev/null || true
+systemctl disable --now wgtools-telegram.service 2>/dev/null || true
+systemctl disable --now wgtools.service 2>/dev/null || true
+
+for service in /etc/systemd/system/wgtools-relay-home-*.service; do
+  [ -e "$service" ] || continue
+  systemctl disable --now "$(basename "$service")" 2>/dev/null || true
+  rm -f "$service"
+done
+
+for unit in $(systemctl list-unit-files --no-legend 'wg-quick@*.service' 2>/dev/null | awk '{print $1}'); do
+  systemctl disable --now "$unit" 2>/dev/null || true
+done
+
+if command -v wg >/dev/null 2>&1; then
+  for iface in $(wg show interfaces 2>/dev/null || true); do
+    ip link delete "$iface" 2>/dev/null || true
+  done
+fi
+
+rm -f /etc/systemd/system/wgtools.service \
+      /etc/systemd/system/wgtools-telegram.service \
+      /etc/systemd/system/wgtools-expiry.service \
+      /etc/systemd/system/wgtools-expiry.timer \
+      /etc/sudoers.d/wgtools \
+      /usr/local/libexec/wgtools-helper
+rm -rf /opt/wgtools /etc/wgtools /var/lib/wgtools
+rm -rf /etc/wireguard
+rm -f /etc/sysctl.d/99-wgtools-wireguard.conf
+
+apt-get purge -y wireguard wireguard-tools || true
+apt-get autoremove -y --purge || true
+systemctl daemon-reload
+systemctl reset-failed
+sysctl --system >/dev/null 2>&1 || true
+EOF
 ```
 
-**WireGuard при удалении WGTools тоже намеренно остаётся установленным и продолжает работать.** Удаление панели управления не должно неожиданно обрывать действующие VPN-подключения.
+### Полная очистка VPS Relay
 
-Если нужно полностью удалить и сервер `wg0`, сначала проверьте имя интерфейса и затем выполните:
+> **Удалит Relay для всех экземпляров WGTools на этом VPS.** Удаляются Relay Agent и **все сохранённые tenant'ы**.
 
 ```bash
-sudo systemctl disable --now wg-quick@wg0.service 2>/dev/null || true
-sudo ip link delete wg0 2>/dev/null || true
-sudo rm -f /etc/wireguard/wg0.conf
-sudo rm -f /etc/sysctl.d/99-wgtools-wireguard.conf
+sudo bash <<'EOF'
+set -e
+
+for service in /etc/systemd/system/wgtools-relay-transport-*.service; do
+  [ -e "$service" ] || continue
+  systemctl disable --now "$(basename "$service")" 2>/dev/null || true
+  rm -f "$service"
+done
+
+systemctl disable --now wgtools-relay-agent.service 2>/dev/null || true
+rm -f /etc/systemd/system/wgtools-relay-agent.service
+
+for iface in $(ls /sys/class/net 2>/dev/null | grep '^wgrly' || true); do
+  ip link delete "$iface" 2>/dev/null || true
+done
+
+rm -rf /opt/wgtools-relay /var/lib/wgtools-relay
+systemctl daemon-reload
+systemctl reset-failed
+EOF
+```
+
+Если VPS выделен только под WGTools Relay и нужно удалить с него также сам WireGuard:
+
+```bash
 sudo apt-get purge -y wireguard wireguard-tools
-sudo rmdir /etc/wireguard 2>/dev/null || true
-sudo sysctl --system
+sudo apt-get autoremove -y --purge
+sudo rm -rf /etc/wireguard
 ```
 
-Если после удаления Debian показывает больше не нужные зависимости, отдельно проверьте их командой `sudo apt-get autoremove` и подтвердите удаление только после просмотра списка.
+## Безопасность
 
-Если интерфейс называется не `wg0`, замените имя в командах. WireGuard останавливается **до** удаления `wg0.conf`, чтобы `wg-quick` успел выполнить правила `PostDown` и убрать созданные им runtime-правила.
+WGTools — привилегированное приложение администрирования. Перед публикацией веб-панели за пределами доверенной сети прочитайте [SECURITY.md](SECURITY.md).
 
-## Примеры в документации
-
-Все сети и имена в документации вымышлены, например:
-
-```text
-VPN:              10.77.0.0/24
-Сервер:           10.77.0.1/24
-LAN:              192.168.50.0/24
-Gateway:          192.168.50.1
-Site-to-site LAN: 192.168.60.0/24
-Endpoint:         vpn.example.com
-```
+При сообщении об уязвимости не публикуйте приватные ключи, `.wgtbackup`, пароли, bot token или production-конфигурацию в открытом issue.
 
 ## Лицензия
 
-MIT — см. [LICENSE](LICENSE).
+См. [LICENSE](LICENSE).

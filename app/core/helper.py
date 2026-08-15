@@ -13,6 +13,9 @@ class HelperError(RuntimeError):
 
 ALLOWED_ACTIONS = {
     "snapshot",
+    "interfaces_list",
+    "interface_meta_set",
+    "interface_delete",
     "metrics_sample",
     "metrics_history",
     "diagnostics",
@@ -24,7 +27,11 @@ ALLOWED_ACTIONS = {
     "create_client",
     "update_client",
     "delete_client",
+    "rotate_psk",
     "client_config",
+    "group_create",
+    "group_update",
+    "group_delete",
     "raw_config_get",
     "raw_config_apply",
     "server_settings_apply",
@@ -42,7 +49,7 @@ ALLOWED_ACTIONS = {
 }
 
 
-def run_helper(action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def run_helper(action: str, payload: dict[str, Any] | None = None, *, interface: str | None = None) -> dict[str, Any]:
     if action not in ALLOWED_ACTIONS:
         raise HelperError(f"Unsupported helper action: {action}")
 
@@ -51,10 +58,14 @@ def run_helper(action: str, payload: dict[str, Any] | None = None) -> dict[str, 
         timeout = 430
     elif action == "create_server":
         timeout = 60
-    elif action in {"wireguard_start", "wireguard_stop", "wireguard_restart"}:
+    elif action in {"wireguard_start", "wireguard_stop", "wireguard_restart", "interface_delete"}:
         timeout = 45
-    elif action in {"create_client", "update_client", "delete_client"}:
-        timeout = 30
+    elif action in {"create_client", "update_client", "delete_client", "rotate_psk", "group_create", "group_update", "group_delete"}:
+        # Group policy reconciliation may rebuild many WGTools-managed firewall
+        # rules on installations with a large peer count.  Give the privileged
+        # helper enough time to finish its transactional rollback/commit path
+        # instead of killing it mid-update.
+        timeout = 120
     elif action in {"raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete"}:
         timeout = 90
     elif action == "migration_backup_create":
@@ -68,7 +79,8 @@ def run_helper(action: str, payload: dict[str, Any] | None = None) -> dict[str, 
     elif action == "update_schedule":
         timeout = 30
 
-    cmd = [HELPER_PATH, action, WG_INTERFACE]
+    iface = (interface or WG_INTERFACE).strip()
+    cmd = [HELPER_PATH, action, iface]
     input_text = json.dumps(payload or {}) if payload is not None else None
     try:
         proc = subprocess.run(

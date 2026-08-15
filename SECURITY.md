@@ -54,7 +54,7 @@ Never attach these files to a public issue without removing all secrets.
 
 WGTools creates backups before configuration operations that can disrupt WireGuard. Raw configuration apply and migration restore include validation and rollback paths.
 
-The built-in updater is opt-in. Before installing a newer stable GitHub Release it creates both a full state backup and an application rollback archive, validates the downloaded source tree, then runs the normal installer in a separate transient systemd job. If installation fails, WGTools attempts to restore the previous application automatically.
+Release discovery may run periodically in the background, but the built-in updater itself is opt-in. Before installing a newer stable GitHub Release it creates both a full state backup and an application rollback archive, validates the downloaded source tree, then runs the normal installer in a separate transient systemd job. If installation fails, WGTools attempts to restore the previous application automatically.
 
 A backup or automatic rollback is not a substitute for an independent server/VM backup.
 

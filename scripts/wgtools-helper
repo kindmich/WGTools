@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import shlex
 import sqlite3
@@ -17,15 +18,18 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-ALLOWED_ACTIONS = {"snapshot", "metrics_sample", "metrics_history", "diagnostics", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "client_config", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore", "update_check", "update_status", "update_schedule", "update_apply"}
+ALLOWED_ACTIONS = {"snapshot", "interfaces_list", "interface_meta_set", "interface_delete", "metrics_sample", "metrics_history", "diagnostics", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "rotate_psk", "expire_clients", "client_config", "group_create", "group_update", "group_delete", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore", "update_check", "update_notice", "update_status", "update_schedule", "update_apply"}
 ALLOWED_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+INTERNAL_INTERFACE_PREFIXES = ("wgrly",)
 LOCK_PATH = Path("/run/wgtools.lock")
 WG_DIR = Path("/etc/wireguard")
 DATA_DIR = Path("/var/lib/wgtools")
 CLIENT_DIR = DATA_DIR / "clients"
+GROUPS_PATH = DATA_DIR / "groups.json"
 BACKUP_DIR = DATA_DIR / "backups"
 DATABASE_PATH = DATA_DIR / "wgtools.db"
 METRICS_CACHE = Path("/run/wgtools-metrics.json")
@@ -37,15 +41,18 @@ METRICS_HISTORY_SAMPLE_SECONDS = 60
 EXPORT_DIR = DATA_DIR / "exports"
 MIGRATION_SAFETY_DIR = DATA_DIR / "migration-backups"
 SYSCTL_FILE = Path("/etc/sysctl.d/99-wgtools-wireguard.conf")
-MIGRATION_FORMAT_VERSION = 1
+MIGRATION_FORMAT_VERSION = 3
 MIGRATION_MAX_BYTES = 64 * 1024 * 1024
 APP_DIR = Path("/opt/wgtools")
 ENV_FILE = Path("/etc/wgtools/wgtools.env")
 HELPER_INSTALL_PATH = Path("/usr/local/libexec/wgtools-helper")
 SYSTEMD_DIR = Path("/etc/systemd/system")
 UPDATE_STATUS_PATH = DATA_DIR / "update-status.json"
+UPDATE_NOTICE_PATH = DATA_DIR / "update-notice.json"
+UPDATE_NOTICE_MAX_AGE = 6 * 60 * 60
 UPDATE_LOCK_PATH = Path("/run/wgtools-update.lock")
 UPDATE_BACKUP_DIR = DATA_DIR / "update-backups"
+INTERFACES_META_PATH = DATA_DIR / "interfaces.json"
 GITHUB_OWNER = "KindMich"
 GITHUB_REPOSITORY = "WGTools"
 GITHUB_API_VERSION = "2026-03-10"
@@ -88,6 +95,44 @@ def read_app_setting(key: str, default: int) -> int:
 
 def backup_retention() -> int:
     return max(1, min(read_app_setting("backup_retention", 20), 200))
+
+
+def installed_relay_for_interface(vps_id: str, iface: str) -> dict[str, Any] | None:
+    wanted = str(vps_id or "").strip()
+    if not wanted or not DATABASE_PATH.exists():
+        return None
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                """SELECT id,name,host,endpoint_domain,relay_port,status,published_interface
+                   FROM vps_relays WHERE id=?""",
+                (wanted,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    item = dict(row)
+    if str(item.get("status") or "") != "installed":
+        return None
+    if str(item.get("published_interface") or "") != iface:
+        return None
+    return item
+
+
+def relay_client_endpoint(item: dict[str, Any]) -> str:
+    host = str(item.get("endpoint_domain") or item.get("host") or "").strip()
+    try:
+        port = int(item.get("relay_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not host or not (1 <= port <= 65535):
+        raise ValueError("Selected VPS Relay does not have a valid public endpoint")
+    return f"{host}:{port}"
 
 
 def _read_proc_cpu() -> tuple[int, int]:
@@ -294,22 +339,321 @@ def _record_metrics_history(metrics: dict[str, Any], *, force: bool = False) -> 
 
 def metrics_sample(iface: str) -> dict[str, Any]:
     require_valid_iface(iface)
+    # CPU, memory and Network on Dashboard are host metrics, not metrics of the
+    # selected WireGuard interface.  Always sample the host default uplink so
+    # switching wg0/wg1 cannot mix different NICs in the same 24-hour graph.
     route_info = default_route_info()
-    uplink = route_info.get("default_uplink")
-    config_path = WG_DIR / f"{iface}.conf"
-    if config_path.exists():
-        try:
-            cfg = parse_config(read_config_text(iface), iface)
-            uplink = cfg.get("detected", {}).get("uplink_interface") or uplink
-        except Exception:
-            pass
-    metrics = system_metrics(uplink)
+    metrics = system_metrics(route_info.get("default_uplink"))
     _record_metrics_history(metrics)
     return {"ok": True, "timestamp": int(time.time()), "metrics": metrics}
 
 
 def metrics_history() -> dict[str, Any]:
     return {"ok": True, "window_seconds": METRICS_HISTORY_SECONDS, "sample_seconds": METRICS_HISTORY_SAMPLE_SECONDS, "history": _load_metrics_history()}
+
+
+
+def _load_interface_meta() -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(INTERFACES_META_PATH.read_text(encoding="utf-8")) if INTERFACES_META_PATH.exists() else {}
+    except Exception:
+        raw = {}
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for name, value in raw.items():
+        if ALLOWED_IFACE_RE.fullmatch(str(name)) and isinstance(value, dict):
+            result[str(name)] = dict(value)
+    return result
+
+
+def _save_interface_meta(data: dict[str, dict[str, Any]]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(DATA_DIR, 0o755)
+    temp = INTERFACES_META_PATH.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(temp, 0o600)
+    os.replace(temp, INTERFACES_META_PATH)
+    os.chmod(INTERFACES_META_PATH, 0o600)
+
+
+def interface_meta_set(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    require_valid_iface(iface)
+    display_name = str(payload.get("display_name") or "").strip()
+    if len(display_name) > 64:
+        raise ValueError("Interface display name must be 64 characters or fewer")
+    if any(ord(ch) < 32 for ch in display_name):
+        raise ValueError("Interface display name contains unsupported control characters")
+    data = _load_interface_meta()
+    current = dict(data.get(iface) or {})
+    current["display_name"] = display_name or iface
+    current["updated_at"] = int(time.time())
+    data[iface] = current
+    _save_interface_meta(data)
+    return {"ok": True, "interface": iface, "display_name": current["display_name"]}
+
+
+def interface_delete(iface: str) -> dict[str, Any]:
+    require_valid_iface(iface)
+    config_path = WG_DIR / f"{iface}.conf"
+    if not config_path.exists():
+        raise ValueError(f"WireGuard interface configuration {iface}.conf was not found")
+
+    configured = sorted(
+        path.stem for path in WG_DIR.glob("*.conf")
+        if path.is_file() and ALLOWED_IFACE_RE.fullmatch(path.stem)
+    )
+    if len(configured) <= 1:
+        raise ValueError("The last configured WireGuard interface cannot be deleted")
+
+    # Keep the exact server configuration before any destructive action.
+    backup = make_backup(iface, config_path)
+
+    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    rc, out, err = run([systemctl, "disable", "--now", f"wg-quick@{iface}.service"], timeout=30)
+    if rc != 0:
+        raise RuntimeError(f"Could not stop WireGuard interface {iface}: {(err or out)[-1200:]}")
+
+    # A manually-created/runtime-only interface can survive a service stop.
+    # Try wg-quick down using the still-present config before deleting the file.
+    if wg_dump(iface).get("running"):
+        wg_quick = shutil.which("wg-quick") or "/usr/bin/wg-quick"
+        run([wg_quick, "down", str(config_path)], timeout=20)
+    if wg_dump(iface).get("running"):
+        raise RuntimeError(f"WireGuard interface {iface} is still running; configuration was not deleted")
+
+    # Remove WGTools-managed private metadata belonging only to this interface.
+    removed_clients = 0
+    for meta in iter_client_metas():
+        if str(meta.get("interface") or "").strip() != iface:
+            continue
+        public_key = str(meta.get("public_key") or "").strip()
+        if public_key:
+            delete_client_meta(public_key)
+            removed_clients += 1
+
+    groups_doc = _load_groups_document()
+    groups_doc["groups"] = [
+        item for item in groups_doc.get("groups", [])
+        if str(item.get("interface") or "") != iface
+    ]
+    _save_groups_document(groups_doc)
+
+    config_path.unlink()
+
+    meta = _load_interface_meta()
+    if iface in meta:
+        meta.pop(iface, None)
+        _save_interface_meta(meta)
+
+    remaining = [name for name in configured if name != iface]
+    def _sort_key(name: str) -> tuple[int, int | str]:
+        match = re.fullmatch(r"wg(\d+)", name)
+        return (0, int(match.group(1))) if match else (1, name)
+    remaining.sort(key=_sort_key)
+    next_interface = remaining[0] if remaining else ""
+
+    return {
+        "ok": True,
+        "message": f"WireGuard interface {iface} deleted",
+        "interface": iface,
+        "next_interface": next_interface,
+        "removed_managed_clients": removed_clients,
+        "backup": str(backup),
+    }
+
+
+def _configured_interface_names() -> set[str]:
+    result: set[str] = set()
+    if WG_DIR.exists():
+        for path in WG_DIR.glob("*.conf"):
+            if path.is_file() and ALLOWED_IFACE_RE.fullmatch(path.stem) and not is_internal_interface(path.stem):
+                result.add(path.stem)
+    wg = shutil.which("wg")
+    if wg:
+        rc, out, _ = run([wg, "show", "interfaces"])
+        if rc == 0:
+            for token in out.split():
+                if ALLOWED_IFACE_RE.fullmatch(token) and not is_internal_interface(token):
+                    result.add(token)
+    return result
+
+
+def _suggest_next_interface_name(used: set[str]) -> str:
+    for idx in range(0, 1000):
+        candidate = f"wg{idx}"
+        if candidate not in used:
+            return candidate
+    return "wg-new"
+
+
+def _suggest_next_port(used_ports: set[int]) -> int:
+    for port in range(51820, 65536):
+        if port not in used_ports:
+            return port
+    for port in range(1024, 51820):
+        if port not in used_ports:
+            return port
+    raise RuntimeError("No free UDP listen port could be suggested")
+
+
+def _suggest_next_policy_table(used_tables: set[int]) -> int:
+    for table in range(200, 32766):
+        if table not in used_tables:
+            return table
+    raise RuntimeError("No free policy routing table number could be suggested")
+
+
+def _suggest_next_vpn_network(networks: list[ipaddress.IPv4Network]) -> ipaddress.IPv4Network:
+    # Prefer continuing the first configured private /24.  This keeps the
+    # common wg0=10.0.0.0/24, wg1=10.0.1.0/24 layout predictable.
+    seeds = [net for net in networks if net.version == 4 and net.is_private and net.prefixlen <= 30]
+    if seeds:
+        seed = seeds[0]
+        step = seed.num_addresses
+        value = int(seed.network_address) + step
+        limit = (1 << 32) - step
+        while value <= limit:
+            try:
+                candidate = ipaddress.ip_network((value, seed.prefixlen), strict=True)
+            except ValueError:
+                break
+            if candidate.is_private and not any(candidate.overlaps(existing) for existing in networks):
+                return candidate
+            value += step
+    for raw in ("10.0.0.0/24", "10.1.0.0/24", "10.2.0.0/24", "172.31.0.0/24", "192.168.177.0/24"):
+        candidate = ipaddress.ip_network(raw)
+        if not any(candidate.overlaps(existing) for existing in networks):
+            return candidate
+    raise RuntimeError("No non-overlapping private IPv4 network could be suggested")
+
+
+def interfaces_list(active_iface: str) -> dict[str, Any]:
+    require_valid_iface(active_iface)
+    names = _configured_interface_names()
+    # Keep the configured default visible during first-run provisioning even
+    # before its .conf exists.
+    if not names:
+        names.add(active_iface)
+    meta = _load_interface_meta()
+    items: list[dict[str, Any]] = []
+    used_ports: set[int] = set()
+    used_tables: set[int] = set()
+    networks: list[ipaddress.IPv4Network] = []
+    preferred_uplink = ""
+    preferred_gateway = ""
+    preferred_local = ""
+
+    def sort_key(name: str) -> tuple[int, int | str]:
+        match = re.fullmatch(r"wg(\d+)", name)
+        return (0, int(match.group(1))) if match else (1, name)
+
+    for name in sorted(names, key=sort_key):
+        config_path = WG_DIR / f"{name}.conf"
+        cfg = None
+        parse_error = ""
+        if config_path.exists():
+            try:
+                cfg = parse_config(read_config_text(name), name)
+            except Exception as exc:
+                parse_error = str(exc)
+        dump = wg_dump(name) if wg_installed() else {"running": False, "listen_port": None, "peers": {}}
+        interface_cfg = (cfg or {}).get("interface") or {}
+        detected = (cfg or {}).get("detected") or {}
+        address = interface_cfg.get("address")
+        port_raw = dump.get("listen_port") or interface_cfg.get("listen_port")
+        try:
+            port = int(port_raw) if port_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            port = None
+        if port:
+            used_ports.add(port)
+        table_raw = detected.get("policy_table")
+        try:
+            table_num = int(table_raw) if table_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            table_num = None
+        if table_num:
+            used_tables.add(table_num)
+        vpn_network = str(detected.get("vpn_network") or "")
+        if vpn_network:
+            try:
+                networks.append(ipaddress.ip_network(vpn_network, strict=False))
+            except ValueError:
+                pass
+        preferred_uplink = preferred_uplink or str(detected.get("uplink_interface") or "")
+        preferred_gateway = preferred_gateway or str(detected.get("gateway") or "")
+        preferred_local = preferred_local or str(detected.get("local_network") or "")
+        peer_count = len((cfg or {}).get("peers") or dump.get("peers") or {})
+        display_name = str((meta.get(name) or {}).get("display_name") or name)
+        items.append({
+            "name": name,
+            "display_name": display_name,
+            "configured": config_path.exists(),
+            "running": bool(dump.get("running")),
+            "address": address,
+            "listen_port": port,
+            "vpn_network": vpn_network or None,
+            "policy_table": table_num,
+            "uplink_interface": detected.get("uplink_interface"),
+            "peer_count": peer_count,
+            "config_error": parse_error or None,
+            "active": name == active_iface,
+        })
+
+    route = default_route_info()
+    suggestion_network = _suggest_next_vpn_network(networks)
+    first_host = next(suggestion_network.hosts())
+    suggested_name = _suggest_next_interface_name(names)
+    suggestion = {
+        "interface": suggested_name,
+        "display_name": "",
+        "vpn_network": str(suggestion_network),
+        "server_address": str(ipaddress.ip_interface(f"{first_host}/{suggestion_network.prefixlen}")),
+        "listen_port": _suggest_next_port(used_ports),
+        "uplink_interface": preferred_uplink or route.get("default_uplink") or "",
+        "gateway": preferred_gateway or route.get("default_gateway") or "",
+        "local_network": preferred_local or route.get("local_network") or "",
+        "policy_table": str(_suggest_next_policy_table(used_tables)) if used_tables else "",
+        "nat_enabled": True,
+        "ip_forwarding": True,
+    }
+    return {"ok": True, "active_interface": active_iface, "interfaces": items, "suggested": suggestion}
+
+
+def _validate_cross_interface_server_settings(iface: str, network: ipaddress.IPv4Network, listen_port: int, policy_table: int | None) -> None:
+    for path in WG_DIR.glob("*.conf") if WG_DIR.exists() else []:
+        other = path.stem
+        if other == iface or not ALLOWED_IFACE_RE.fullmatch(other):
+            continue
+        try:
+            cfg = parse_config(path.read_text(encoding="utf-8", errors="replace"), other)
+        except Exception:
+            continue
+        detected = cfg.get("detected") or {}
+        other_network_raw = str(detected.get("vpn_network") or "").strip()
+        if other_network_raw:
+            try:
+                other_network = ipaddress.ip_network(other_network_raw, strict=False)
+                if network.overlaps(other_network):
+                    raise ValueError(f"VPN network {network} overlaps with {other} ({other_network})")
+            except ValueError as exc:
+                if "overlaps with" in str(exc):
+                    raise
+        other_port = (cfg.get("interface") or {}).get("listen_port")
+        try:
+            if other_port not in (None, "") and int(other_port) == listen_port:
+                raise ValueError(f"UDP listen port {listen_port} is already used by {other}")
+        except (TypeError, ValueError) as exc:
+            if isinstance(exc, ValueError) and "already used" in str(exc):
+                raise
+        other_table = detected.get("policy_table")
+        try:
+            if policy_table is not None and other_table not in (None, "") and int(other_table) == policy_table:
+                raise ValueError(f"Policy routing table {policy_table} is already used by {other}; use a separate table for each WGTools interface")
+        except (TypeError, ValueError) as exc:
+            if isinstance(exc, ValueError) and "already used" in str(exc):
+                raise
 
 
 def backup_info(iface: str) -> dict[str, Any]:
@@ -404,6 +748,7 @@ def parse_config(text: str, iface_hint: str | None = None) -> dict[str, Any]:
                     "public_key": None,
                     "allowed_ips": [],
                     "persistent_keepalive": None,
+                    "preshared_key_set": False,
                 }
                 peers.append(current_peer)
                 pending_name = None
@@ -432,6 +777,8 @@ def parse_config(text: str, iface_hint: str | None = None) -> dict[str, Any]:
                 current_peer["allowed_ips"] = [v.strip() for v in value.split(",") if v.strip()]
             elif lk == "persistentkeepalive":
                 current_peer["persistent_keepalive"] = int(value) if value.isdigit() else value
+            elif lk == "presharedkey":
+                current_peer["preshared_key_set"] = bool(value)
 
     vpn_network = None
     if interface["address"]:
@@ -789,6 +1136,14 @@ def describe_server_items(cfg: dict[str, Any], iface: str) -> tuple[list[dict[st
     firewall_items: list[dict[str, Any]] = []
     old_cfg = cfg
     remote_set = _route_remote_networks(cfg)
+    # Resolve WGTools-managed policy tags once.  Looking up every firewall row
+    # by rescanning all client metadata becomes noticeably expensive on large
+    # group deployments.
+    policy_meta_by_tag = {
+        client_policy_tag(str(meta.get("public_key") or "")): meta
+        for meta in iter_client_metas()
+        if meta.get("public_key")
+    }
     seen_up: set[str] = set()
     for row in cfg.get("firewall", []):
         if row.get("hook") != "PostUp":
@@ -807,7 +1162,9 @@ def describe_server_items(cfg: dict[str, Any], iface: str) -> tuple[list[dict[st
             # Managed ACCEPT rows are client-local exceptions. They are edited
             # from the client form so their ordering relative to the broader
             # managed REJECT policy stays deterministic.
-            editable = not (access.get("managed_tag") and access.get("action") == "ACCEPT")
+            managed_meta = policy_meta_by_tag.get(str(access.get("managed_tag") or "")) if access.get("managed_tag") else None
+            managed_group = bool(managed_meta and managed_meta.get("group_id"))
+            editable = not managed_group and not (access.get("managed_tag") and access.get("action") == "ACCEPT")
         else:
             category = "advanced"
             editable = False
@@ -855,13 +1212,40 @@ def build_snapshot(iface: str) -> dict[str, Any]:
         merged.update(live)
         pub = peer.get("public_key") or ""
         meta = load_client_meta(pub) if pub else None
+        if meta and meta.get("interface") and meta.get("interface") != iface:
+            meta = None
         merged["managed"] = bool(meta and meta.get("private_key"))
         if meta:
             merged["client_endpoint"] = meta.get("endpoint")
             merged["client_allowed_ips"] = meta.get("client_allowed_ips", [])
+            merged["client_route_preset"] = meta.get("client_route_preset") or _infer_route_preset(cfg, list(meta.get("client_allowed_ips") or []), bool(meta.get("protect_local_networks")))
             merged["protect_local_networks"] = bool(meta.get("protect_local_networks"))
             merged["local_access_exceptions"] = meta.get("local_access_exceptions", [])
             merged["client_dns"] = meta.get("dns", [])
+            merged["group_id"] = str(meta.get("group_id") or "")
+            merged["policy_mode"] = str(meta.get("policy_mode") or "inherit") if meta.get("group_id") else ""
+            merged["internet_access"] = str(meta.get("internet_access") or "inherit") if meta.get("group_id") else ""
+            merged["local_access"] = str(meta.get("local_access") or "inherit") if meta.get("group_id") else ""
+            merged["policy_allow"] = meta.get("policy_allow", [])
+            merged["policy_deny"] = meta.get("policy_deny", [])
+            merged["config_mode"] = str(meta.get("config_mode") or "") if meta.get("group_id") else ""
+            merged["preshared_key_enabled"] = bool(meta.get("preshared_key"))
+            merged["expires_at"] = int(meta.get("expires_at") or 0)
+            merged["expiration_action"] = str(meta.get("expiration_action") or "delete")
+            merged["expired_disabled"] = bool(meta.get("expired_disabled"))
+            merged["expired_at"] = int(meta.get("expired_at") or 0)
+            merged["access_schedule_enabled"] = bool(meta.get("access_schedule_enabled"))
+            merged["access_schedule_days"] = list(meta.get("access_schedule_days") or [])
+            merged["access_schedule_start"] = str(meta.get("access_schedule_start") or "08:00")
+            merged["access_schedule_end"] = str(meta.get("access_schedule_end") or "19:00")
+            merged["schedule_disabled"] = bool(meta.get("schedule_disabled"))
+            merged["connection_mode"] = str(meta.get("connection_mode") or "direct")
+            merged["relay_vps_id"] = str(meta.get("relay_vps_id") or "")
+            try:
+                merged["schedule_allowed_now"] = client_schedule_allows(meta) if meta.get("access_schedule_enabled") else True
+            except Exception:
+                merged["schedule_allowed_now"] = False
+            merged.update(_client_group_snapshot(meta, cfg, iface))
         peers.append(merged)
 
     next_free = next_free_address(cfg) if config_exists else None
@@ -872,7 +1256,10 @@ def build_snapshot(iface: str) -> dict[str, Any]:
         "ip_forwarding": rc == 0 and out.strip() == "1",
         **route_info,
     }
-    metrics = system_metrics(cfg.get("detected", {}).get("uplink_interface") or route_info.get("default_uplink"))
+    # Host metrics stay global while WireGuard state/traffic follows the
+    # selected interface.  This also keeps the rolling Network graph coherent
+    # if different WireGuard interfaces use different uplinks.
+    metrics = system_metrics(route_info.get("default_uplink"))
     _record_metrics_history(metrics)
 
     if not installed:
@@ -893,6 +1280,21 @@ def build_snapshot(iface: str) -> dict[str, Any]:
             "detail": config_parse_error,
         })
 
+    groups = iter_groups(iface)
+    member_counts: dict[str, int] = {}
+    for meta in iter_client_metas():
+        if str(meta.get("interface") or "") != iface:
+            continue
+        group_id = str(meta.get("group_id") or "")
+        if group_id:
+            member_counts[group_id] = member_counts.get(group_id, 0) + 1
+    group_rows = []
+    for group in groups:
+        row = dict(group)
+        row["member_count"] = member_counts.get(str(group.get("id") or ""), 0)
+        row["resolved_defaults"] = _group_defaults_for_config(group, cfg) if config_exists and not config_parse_error else group.get("defaults", {})
+        group_rows.append(row)
+
     return {
         "ok": True,
         "timestamp": int(time.time()),
@@ -904,6 +1306,7 @@ def build_snapshot(iface: str) -> dict[str, Any]:
         "route_items": route_items,
         "firewall_items": firewall_items,
         "peers": peers,
+        "client_groups": group_rows,
         "next_free_address": next_free,
         "system": system,
         "metrics": metrics,
@@ -919,9 +1322,16 @@ def build_snapshot(iface: str) -> dict[str, Any]:
     }
 
 
+def is_internal_interface(iface: str) -> bool:
+    value = str(iface or "").strip().lower()
+    return any(value.startswith(prefix) for prefix in INTERNAL_INTERFACE_PREFIXES)
+
+
 def require_valid_iface(iface: str) -> None:
     if not ALLOWED_IFACE_RE.fullmatch(iface):
         raise ValueError("Invalid WireGuard interface name")
+    if is_internal_interface(iface):
+        raise ValueError("This WireGuard interface name is reserved for WGTools internal Relay transport")
 
 
 def install_wireguard() -> dict[str, Any]:
@@ -1021,6 +1431,8 @@ def validate_server_payload(iface: str, payload: dict[str, Any]) -> dict[str, An
             raise ValueError("Only IPv4 local networks are supported")
         local_network = str(local)
 
+    _validate_cross_interface_server_settings(iface, network, listen_port, policy_table)
+
     return {
         "network": str(network),
         "server_address": str(server_iface),
@@ -1050,6 +1462,16 @@ def private_to_public(private_key: str) -> str | None:
         return None
     rc, out, _ = run([wg, "pubkey"], input_text=private_key + "\n")
     return out.strip() if rc == 0 and out else None
+
+
+def generate_preshared_key() -> str:
+    wg = shutil.which("wg")
+    if not wg:
+        raise RuntimeError("WireGuard is not installed")
+    rc, out, err = run([wg, "genpsk"])
+    if rc != 0 or not out:
+        raise RuntimeError(err or "Failed to generate WireGuard preshared key")
+    return out.strip()
 
 
 def create_server(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1140,6 +1562,8 @@ def create_server(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not dump.get("running"):
         raise RuntimeError("wg-quick started without an error, but the WireGuard interface is not visible in wg show")
 
+    interface_meta_set(iface, {"display_name": str(payload.get("display_name") or iface)})
+
     return {
         "ok": True,
         "message": "WireGuard server created and started",
@@ -1200,6 +1624,403 @@ def iter_client_metas() -> list[dict[str, Any]]:
         except Exception:
             continue
     return result
+
+
+def _load_groups_document() -> dict[str, Any]:
+    if not GROUPS_PATH.exists():
+        return {"version": 1, "groups": []}
+    try:
+        data = json.loads(GROUPS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {"version": 1, "groups": []}
+    if not isinstance(data, dict):
+        return {"version": 1, "groups": []}
+    raw_groups = data.get("groups") if isinstance(data.get("groups"), list) else []
+    groups = [item for item in raw_groups if isinstance(item, dict) and item.get("id") and item.get("interface")]
+    return {"version": 1, "groups": groups}
+
+
+def _save_groups_document(data: dict[str, Any]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    GROUPS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = GROUPS_PATH.with_suffix(".tmp")
+    payload = {"version": 1, "groups": list(data.get("groups") or [])}
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, GROUPS_PATH)
+    os.chmod(GROUPS_PATH, 0o600)
+
+
+def iter_groups(interface: str | None = None) -> list[dict[str, Any]]:
+    groups = [dict(item) for item in _load_groups_document().get("groups", [])]
+    if interface is not None:
+        groups = [item for item in groups if str(item.get("interface") or "") == interface]
+    groups.sort(key=lambda item: (str(item.get("name") or "").casefold(), str(item.get("id") or "")))
+    return groups
+
+
+def load_group(group_id: str, interface: str | None = None) -> dict[str, Any] | None:
+    wanted = str(group_id or "").strip()
+    if not wanted:
+        return None
+    for item in iter_groups(interface):
+        if str(item.get("id") or "") == wanted:
+            return item
+    return None
+
+
+def _group_member_metas(group_id: str, interface: str) -> list[dict[str, Any]]:
+    return [
+        meta for meta in iter_client_metas()
+        if str(meta.get("interface") or "") == interface and str(meta.get("group_id") or "") == group_id
+    ]
+
+
+def _validate_policy_access(value: Any, label: str, *, allow_inherit: bool) -> str:
+    text = str(value or ("inherit" if allow_inherit else "allow")).strip().lower()
+    allowed = {"allow", "block"} | ({"inherit"} if allow_inherit else set())
+    if text not in allowed:
+        options = ", ".join(sorted(allowed))
+        raise ValueError(f"{label} must be one of: {options}")
+    return text
+
+
+def _validate_policy_lists(allow_values: Any, deny_values: Any) -> tuple[list[str], list[str]]:
+    allow = normalize_networks(allow_values, "Allowed policy addresses", allow_empty=True)
+    deny = normalize_networks(deny_values, "Blocked policy addresses", allow_empty=True)
+    for left in allow:
+        a = ipaddress.ip_network(left, strict=False)
+        for right in deny:
+            b = ipaddress.ip_network(right, strict=False)
+            if a.overlaps(b):
+                raise ValueError(f"Allowed policy network {a} overlaps blocked policy network {b}")
+    return allow, deny
+
+
+def _route_preset_values(cfg: dict[str, Any], preset: str, custom_routes: list[str] | None = None) -> list[str]:
+    preset = str(preset or "full").strip().lower()
+    if preset not in {"full", "full_except_local", "vpn_lan", "vpn", "custom"}:
+        raise ValueError("Client route preset is invalid")
+    vpn = str(cfg.get("detected", {}).get("vpn_network") or "").strip()
+    local = str(cfg.get("detected", {}).get("local_network") or "").strip()
+    sites = sorted(_route_remote_networks(cfg))
+    if preset in {"full", "full_except_local"}:
+        return ["0.0.0.0/0"]
+    if preset == "vpn":
+        return [vpn] if vpn else []
+    if preset == "vpn_lan":
+        out: list[str] = []
+        for raw in [vpn, local, *sites]:
+            if raw and raw not in out:
+                out.append(raw)
+        return out
+    return list(custom_routes or [])
+
+
+def _infer_route_preset(cfg: dict[str, Any], routes: list[str], protect_local: bool = False) -> str:
+    if protect_local and "0.0.0.0/0" in routes:
+        return "full_except_local"
+    if routes == ["0.0.0.0/0"]:
+        return "full"
+    vpn = str(cfg.get("detected", {}).get("vpn_network") or "").strip()
+    if vpn and routes == [vpn]:
+        return "vpn"
+    expected = _route_preset_values(cfg, "vpn_lan")
+    if sorted(routes) == sorted(expected) and routes:
+        return "vpn_lan"
+    return "custom"
+
+
+def validate_group_payload(iface: str, payload: dict[str, Any], existing_id: str | None = None) -> dict[str, Any]:
+    require_valid_iface(iface)
+    cfg = parse_config(read_config_text(iface), iface)
+    name = str(payload.get("name") or "").strip()
+    if not name or len(name) > 64 or any(ord(ch) < 32 for ch in name):
+        raise ValueError("Group name must be between 1 and 64 printable characters")
+    description = str(payload.get("description") or "").strip()
+    if len(description) > 240:
+        raise ValueError("Group description cannot exceed 240 characters")
+    for group in iter_groups(iface):
+        if existing_id and str(group.get("id") or "") == existing_id:
+            continue
+        if str(group.get("name") or "").casefold() == name.casefold():
+            raise ValueError(f"A group named {name!r} already exists on {iface}")
+
+    internet_access = _validate_policy_access(payload.get("internet_access", "allow"), "Internet access", allow_inherit=False)
+    local_access = _validate_policy_access(payload.get("local_access", "allow"), "Local network access", allow_inherit=False)
+    policy_allow, policy_deny = _validate_policy_lists(payload.get("policy_allow", []), payload.get("policy_deny", []))
+
+    route_preset = str(payload.get("route_preset") or "full").strip().lower()
+    custom_routes = normalize_networks(payload.get("client_allowed_ips", []), "Group client routes", allow_empty=route_preset != "custom")
+    routes = _route_preset_values(cfg, route_preset, custom_routes)
+    if not routes:
+        raise ValueError("Group client routes cannot be empty")
+    dns = normalize_dns(payload.get("dns", []))
+    try:
+        keepalive = int(payload.get("persistent_keepalive", 25))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Persistent keepalive must be a number") from exc
+    if not 0 <= keepalive <= 65535:
+        raise ValueError("Persistent keepalive must be between 0 and 65535")
+
+    return {
+        "name": name,
+        "description": description,
+        "policy": {
+            "internet_access": internet_access,
+            "local_access": local_access,
+            "allow": policy_allow,
+            "deny": policy_deny,
+        },
+        "defaults": {
+            "route_preset": route_preset,
+            "client_allowed_ips": routes,
+            "dns": dns,
+            "persistent_keepalive": keepalive,
+        },
+    }
+
+
+def _save_group_record(group: dict[str, Any]) -> None:
+    data = _load_groups_document()
+    groups = list(data.get("groups") or [])
+    replaced = False
+    for idx, current in enumerate(groups):
+        if str(current.get("id") or "") == str(group.get("id") or ""):
+            groups[idx] = group
+            replaced = True
+            break
+    if not replaced:
+        groups.append(group)
+    data["groups"] = groups
+    _save_groups_document(data)
+
+
+def _sync_group_policy_transaction(iface: str) -> Path:
+    old_text = read_config_text(iface)
+    cfg = parse_config(old_text, iface)
+    new_text = sync_managed_client_policies(old_text, iface)
+    return write_config_transaction(iface, new_text, [], [], cfg.get("detected", {}).get("policy_table"))
+
+
+def group_create(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    values = validate_group_payload(iface, payload)
+    now = int(time.time())
+    group = {
+        "id": "g_" + secrets.token_hex(8),
+        "interface": iface,
+        **values,
+        "created_at": now,
+        "updated_at": now,
+    }
+    _save_group_record(group)
+    return {"ok": True, "message": f"Group {group['name']} created", "group": group}
+
+
+def group_update(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    group_id = str(payload.get("group_id") or "").strip()
+    old_group = load_group(group_id, iface)
+    if not old_group:
+        raise ValueError("Client group was not found")
+    values = validate_group_payload(iface, payload, existing_id=group_id)
+    new_group = {**old_group, **values, "updated_at": int(time.time())}
+    old_doc = _load_groups_document()
+    _save_group_record(new_group)
+    backup = None
+    policy_changed = old_group.get("policy") != new_group.get("policy")
+    try:
+        # Name/description/default-template edits do not alter live firewall
+        # policy and therefore must not rewrite the WireGuard config.
+        if policy_changed and _group_member_metas(group_id, iface):
+            backup = _sync_group_policy_transaction(iface)
+    except Exception:
+        _save_groups_document(old_doc)
+        raise
+    return {"ok": True, "message": f"Group {new_group['name']} updated", "group": new_group, "backup": str(backup) if backup else ""}
+
+
+def group_delete(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    group_id = str(payload.get("group_id") or "").strip()
+    group = load_group(group_id, iface)
+    if not group:
+        raise ValueError("Client group was not found")
+    move_to = str(payload.get("move_to_group_id") or "").strip()
+    if move_to == group_id:
+        raise ValueError("Clients cannot be moved to the group being deleted")
+    target = load_group(move_to, iface) if move_to else None
+    if move_to and not target:
+        raise ValueError("Destination client group was not found")
+
+    old_doc = _load_groups_document()
+    members = _group_member_metas(group_id, iface)
+    old_metas = {str(meta.get("public_key") or ""): dict(meta) for meta in members}
+    try:
+        for meta in members:
+            meta["group_id"] = move_to
+            meta["policy_mode"] = "inherit" if move_to else ""
+            meta["config_mode"] = "inherit" if move_to else ""
+            meta["internet_access"] = "inherit"
+            meta["local_access"] = "inherit"
+            meta["policy_allow"] = []
+            meta["policy_deny"] = []
+            meta["updated_at"] = int(time.time())
+            save_client_meta(meta)
+        data = _load_groups_document()
+        data["groups"] = [item for item in data.get("groups", []) if str(item.get("id") or "") != group_id]
+        _save_groups_document(data)
+        backup = _sync_group_policy_transaction(iface) if members else None
+    except Exception:
+        _save_groups_document(old_doc)
+        for old_meta in old_metas.values():
+            save_client_meta(old_meta)
+        raise
+    return {
+        "ok": True,
+        "message": f"Group {group.get('name') or group_id} deleted",
+        "moved_clients": len(members),
+        "backup": str(backup) if backup else "",
+    }
+
+
+def _client_group_policy(meta: dict[str, Any], iface: str) -> dict[str, Any] | None:
+    group_id = str(meta.get("group_id") or "").strip()
+    if not group_id:
+        return None
+    group = load_group(group_id, iface)
+    if not group:
+        return None
+    mode = str(meta.get("policy_mode") or "inherit").strip().lower()
+    if mode not in {"inherit", "custom"}:
+        mode = "inherit"
+    group_policy = group.get("policy") if isinstance(group.get("policy"), dict) else {}
+    base_internet = str(group_policy.get("internet_access") or "allow")
+    base_local = str(group_policy.get("local_access") or "allow")
+    group_allow = normalize_networks(group_policy.get("allow", []), "Group allowed addresses", allow_empty=True)
+    group_deny = normalize_networks(group_policy.get("deny", []), "Group blocked addresses", allow_empty=True)
+    client_allow = normalize_networks(meta.get("policy_allow", []), "Client allowed addresses", allow_empty=True)
+    client_deny = normalize_networks(meta.get("policy_deny", []), "Client blocked addresses", allow_empty=True)
+
+    if mode == "custom":
+        internet = _validate_policy_access(meta.get("internet_access", "allow"), "Internet access", allow_inherit=False)
+        local = _validate_policy_access(meta.get("local_access", "allow"), "Local network access", allow_inherit=False)
+        group_allow = []
+        group_deny = []
+    else:
+        internet_override = _validate_policy_access(meta.get("internet_access", "inherit"), "Internet access", allow_inherit=True)
+        local_override = _validate_policy_access(meta.get("local_access", "inherit"), "Local network access", allow_inherit=True)
+        internet = base_internet if internet_override == "inherit" else internet_override
+        local = base_local if local_override == "inherit" else local_override
+
+    return {
+        "group": group,
+        "mode": mode,
+        "internet_access": internet,
+        "local_access": local,
+        "group_allow": group_allow,
+        "group_deny": group_deny,
+        "client_allow": client_allow,
+        "client_deny": client_deny,
+    }
+
+
+def _policy_logical_rules(meta: dict[str, Any], cfg: dict[str, Any], iface: str) -> list[tuple[str, str]]:
+    group_policy = _client_group_policy(meta, iface)
+    if not group_policy:
+        if not meta.get("protect_local_networks"):
+            return []
+        exclusions = _policy_exclusions(meta)
+        effective_networks = [network for network in protected_networks(cfg) if network not in exclusions]
+        effective_objs = [ipaddress.ip_network(network, strict=False) for network in effective_networks]
+        allow_exceptions = []
+        for raw in _local_access_exceptions(meta):
+            exc = ipaddress.ip_network(raw, strict=False)
+            if any(exc.subnet_of(parent) for parent in effective_objs):
+                allow_exceptions.append(str(exc))
+        return [(dest, "ACCEPT") for dest in allow_exceptions] + [(dest, "REJECT") for dest in effective_networks]
+
+    rules: list[tuple[str, str]] = []
+    # Client-specific exceptions intentionally outrank group exceptions.
+    rules.extend((dest, "REJECT") for dest in group_policy["client_deny"])
+    rules.extend((dest, "ACCEPT") for dest in group_policy["client_allow"])
+    rules.extend((dest, "REJECT") for dest in group_policy["group_deny"])
+    rules.extend((dest, "ACCEPT") for dest in group_policy["group_allow"])
+
+    local_networks = protected_networks(cfg)
+    vpn_network = str(cfg.get("detected", {}).get("vpn_network") or "").strip()
+    if group_policy["internet_access"] == "block":
+        # Internet policy must stay independent from future peer-isolation
+        # controls, so the VPN pool itself remains reachable.
+        if vpn_network:
+            rules.append((vpn_network, "ACCEPT"))
+        if group_policy["local_access"] == "allow":
+            rules.extend((dest, "ACCEPT") for dest in local_networks)
+        rules.append(("0.0.0.0/0", "REJECT"))
+    elif group_policy["local_access"] == "block":
+        rules.extend((dest, "REJECT") for dest in local_networks)
+
+    # Remove exact duplicate rules while preserving priority/order.
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for destination, action in rules:
+        item = (destination, action)
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _group_defaults_for_config(group: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    defaults = group.get("defaults") if isinstance(group.get("defaults"), dict) else {}
+    preset = str(defaults.get("route_preset") or "full").strip().lower()
+    stored_routes = normalize_networks(defaults.get("client_allowed_ips", []), "Group client routes", allow_empty=True)
+    routes = _route_preset_values(cfg, preset, stored_routes)
+    return {
+        "route_preset": preset,
+        "client_allowed_ips": routes,
+        "dns": normalize_dns(defaults.get("dns", [])),
+        "persistent_keepalive": int(defaults.get("persistent_keepalive", 25) or 0),
+    }
+
+
+def _client_group_snapshot(meta: dict[str, Any], cfg: dict[str, Any], iface: str) -> dict[str, Any]:
+    group_id = str(meta.get("group_id") or "").strip()
+    group = load_group(group_id, iface) if group_id else None
+    if not group:
+        return {
+            "group_id": "",
+            "group_name": "",
+            "group_policy_mode": "",
+            "group_config_differs": False,
+            "effective_policy": None,
+        }
+    policy = _client_group_policy(meta, iface)
+    defaults = _group_defaults_for_config(group, cfg)
+    current_routes = normalize_networks(meta.get("client_allowed_ips", []), "Client routes", allow_empty=True)
+    current_preset = str(meta.get("client_route_preset") or "").strip().lower()
+    if not current_preset:
+        current_preset = _infer_route_preset(cfg, current_routes, bool(meta.get("protect_local_networks")))
+    config_mode = str(meta.get("config_mode") or "inherit").strip().lower()
+    if config_mode not in {"inherit", "custom"}:
+        config_mode = "inherit"
+    differs = config_mode == "inherit" and (
+        current_preset != defaults["route_preset"]
+        or sorted(current_routes) != sorted(defaults["client_allowed_ips"])
+        or normalize_dns(meta.get("dns", [])) != defaults["dns"]
+        or int(meta.get("persistent_keepalive", 25) or 0) != defaults["persistent_keepalive"]
+    )
+    return {
+        "group_id": group_id,
+        "group_name": str(group.get("name") or ""),
+        "group_policy_mode": str(meta.get("policy_mode") or "inherit"),
+        "group_config_mode": config_mode,
+        "group_config_differs": differs,
+        "effective_policy": {
+            "internet_access": policy.get("internet_access") if policy else "allow",
+            "local_access": policy.get("local_access") if policy else "allow",
+            "allow": [*(policy.get("group_allow") or []), *(policy.get("client_allow") or [])] if policy else [],
+            "deny": [*(policy.get("group_deny") or []), *(policy.get("client_deny") or [])] if policy else [],
+        },
+    }
 
 
 def client_policy_tag(public_key: str) -> str:
@@ -1275,23 +2096,16 @@ def _set_policy_exclusion_by_tag(tag: str, destination: str) -> dict[str, Any] |
 def managed_policy_commands(
     public_key: str,
     vpn_address: str,
-    networks: list[str],
-    allow_exceptions: list[str] | None = None,
+    logical_rules: list[tuple[str, str]],
 ) -> tuple[list[str], list[str]]:
     tag = client_policy_tag(public_key)
-    # Client tunnel addresses are /32 in WGTools. Preserve the exact address so
-    # the policy follows only this peer.  REJECT rules are emitted first and
-    # ACCEPT exceptions afterwards because PostUp uses iptables -I; the later
-    # ACCEPT inserts therefore end up above the broader REJECT rules.
     source = vpn_address
     up: list[str] = []
     down: list[str] = []
-    for network in networks:
-        cmd = f"iptables -I FORWARD -s {source} -d {network} -m comment --comment {tag} -j REJECT"
-        up.append(cmd)
-        down.append(cmd.replace("iptables -I FORWARD", "iptables -D FORWARD", 1) + " 2>/dev/null || true")
-    for destination in allow_exceptions or []:
-        cmd = f"iptables -I FORWARD -s {source} -d {destination} -m comment --comment {tag} -j ACCEPT"
+    # logical_rules is highest priority first. PostUp uses iptables -I, so write
+    # the commands in reverse order to reproduce that priority after boot.
+    for destination, action in reversed(logical_rules):
+        cmd = f"iptables -I FORWARD -s {source} -d {destination} -m comment --comment {tag} -j {action}"
         up.append(cmd)
         down.append(cmd.replace("iptables -I FORWARD", "iptables -D FORWARD", 1) + " 2>/dev/null || true")
     return up, down
@@ -1318,12 +2132,11 @@ def sync_managed_client_policies(text: str, iface: str) -> str:
     if old_up or old_down:
         text = _edit_interface_hooks(text, old_up, old_down, [], [])
     cfg = parse_config(text, iface)
-    networks = protected_networks(cfg)
     peers = {str(p.get("public_key") or ""): p for p in cfg.get("peers", [])}
     add_up: list[str] = []
     add_down: list[str] = []
     for meta in iter_client_metas():
-        if not meta.get("protect_local_networks"):
+        if meta.get("interface") and str(meta.get("interface")) != iface:
             continue
         public_key = str(meta.get("public_key") or "")
         peer = peers.get(public_key)
@@ -1332,15 +2145,10 @@ def sync_managed_client_policies(text: str, iface: str) -> str:
         vpn_address = str(peer.get("vpn_address") or meta.get("vpn_address") or "").strip()
         if not vpn_address:
             continue
-        exclusions = _policy_exclusions(meta)
-        effective_networks = [network for network in networks if network not in exclusions]
-        effective_objs = [ipaddress.ip_network(network, strict=False) for network in effective_networks]
-        allow_exceptions: list[str] = []
-        for raw in _local_access_exceptions(meta):
-            exc = ipaddress.ip_network(raw, strict=False)
-            if any(exc.subnet_of(parent) for parent in effective_objs):
-                allow_exceptions.append(str(exc))
-        up, down = managed_policy_commands(public_key, vpn_address, effective_networks, allow_exceptions)
+        logical_rules = _policy_logical_rules(meta, cfg, iface)
+        if not logical_rules:
+            continue
+        up, down = managed_policy_commands(public_key, vpn_address, logical_rules)
         add_up.extend(up)
         add_down.extend(down)
     if add_up or add_down:
@@ -1471,6 +2279,69 @@ def normalize_dns(value: Any) -> list[str]:
     return result
 
 
+def _normalize_schedule_time(value: Any, label: str) -> str:
+    text = str(value or "").strip()
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", text):
+        raise ValueError(f"{label} must use HH:MM in 24-hour format")
+    return text
+
+
+def _normalize_schedule_days(value: Any) -> list[int]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("Access schedule days must be a list")
+    result: list[int] = []
+    for raw in value:
+        try:
+            day = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Access schedule days must be integers from 0 to 6") from exc
+        if day < 0 or day > 6:
+            raise ValueError("Access schedule days must be integers from 0 to 6")
+        if day not in result:
+            result.append(day)
+    return sorted(result)
+
+
+def _schedule_minutes(value: str) -> int:
+    hour, minute = value.split(":", 1)
+    return int(hour) * 60 + int(minute)
+
+
+def client_schedule_allows(meta: dict[str, Any], now: int | None = None) -> bool:
+    if not bool(meta.get("access_schedule_enabled")):
+        return True
+    days = _normalize_schedule_days(meta.get("access_schedule_days") or [])
+    if not days:
+        return False
+    start = _normalize_schedule_time(meta.get("access_schedule_start") or "08:00", "Access schedule start")
+    end = _normalize_schedule_time(meta.get("access_schedule_end") or "19:00", "Access schedule end")
+    current = datetime.fromtimestamp(int(now if now is not None else time.time())).astimezone()
+    current_minute = current.hour * 60 + current.minute
+    start_minute = _schedule_minutes(start)
+    end_minute = _schedule_minutes(end)
+    weekday = current.weekday()
+    if start_minute == end_minute:
+        return weekday in days
+    if start_minute < end_minute:
+        return weekday in days and start_minute <= current_minute < end_minute
+    previous_weekday = (weekday - 1) % 7
+    return (weekday in days and current_minute >= start_minute) or (previous_weekday in days and current_minute < end_minute)
+
+
+
+def schedule_settings_disabled(settings: dict[str, Any], now: int | None = None) -> bool:
+    if not bool(settings.get("access_schedule_enabled")):
+        return False
+    meta = {
+        "access_schedule_enabled": True,
+        "access_schedule_days": list(settings.get("access_schedule_days") or []),
+        "access_schedule_start": str(settings.get("access_schedule_start") or "08:00"),
+        "access_schedule_end": str(settings.get("access_schedule_end") or "19:00"),
+    }
+    return not client_schedule_allows(meta, now)
+
 def validate_client_payload(iface: str, payload: dict[str, Any], existing_public_key: str | None = None) -> dict[str, Any]:
     require_valid_iface(iface)
     config_path = WG_DIR / f"{iface}.conf"
@@ -1486,6 +2357,13 @@ def validate_client_payload(iface: str, payload: dict[str, Any], existing_public
     client_type = str(payload.get("type", "client")).strip().lower()
     if client_type not in {"client", "site_to_site"}:
         raise ValueError("Client type must be client or site_to_site")
+
+    group_id = str(payload.get("group_id") or "").strip()
+    group = load_group(group_id, iface) if group_id else None
+    if group_id and not group:
+        raise ValueError("Selected client group does not exist on this WireGuard interface")
+    if group_id and client_type != "client":
+        raise ValueError("Client groups are available only for normal clients, not Site-to-site peers")
 
     address_raw = str(payload.get("vpn_address", "")).strip()
     if not address_raw:
@@ -1513,6 +2391,8 @@ def validate_client_payload(iface: str, payload: dict[str, Any], existing_public
     remote_networks = normalize_networks(payload.get("remote_networks", []), "Remote networks", allow_empty=True)
     if client_type == "client" and remote_networks:
         client_type = "site_to_site"
+    if client_type == "site_to_site" and not remote_networks:
+        raise ValueError("At least one remote network is required for a Site-to-site peer")
 
     try:
         keepalive = int(payload.get("persistent_keepalive", 25))
@@ -1521,21 +2401,39 @@ def validate_client_payload(iface: str, payload: dict[str, Any], existing_public
     if not 0 <= keepalive <= 65535:
         raise ValueError("Persistent keepalive must be between 0 and 65535")
 
-    endpoint = str(payload.get("endpoint", "")).strip()
-    if endpoint and (len(endpoint) > 255 or any(ch.isspace() for ch in endpoint)):
-        raise ValueError("Endpoint must be a host or IP with optional port and no spaces")
-    if endpoint and ":" not in endpoint:
-        port = cfg.get("interface", {}).get("listen_port") or 51820
-        endpoint = f"{endpoint}:{port}"
+    connection_mode = str(payload.get("connection_mode") or "direct").strip().lower()
+    if connection_mode not in {"direct", "relay"}:
+        raise ValueError("Client connection mode must be direct or relay")
+    relay_vps_id = str(payload.get("relay_vps_id") or "").strip()
+    if connection_mode == "relay":
+        relay = installed_relay_for_interface(relay_vps_id, iface)
+        if not relay:
+            raise ValueError("Selected VPS Relay is not installed for this WireGuard interface")
+        endpoint = relay_client_endpoint(relay)
+    else:
+        relay_vps_id = ""
+        endpoint = str(payload.get("endpoint", "")).strip()
+        if endpoint and (len(endpoint) > 255 or any(ch.isspace() for ch in endpoint)):
+            raise ValueError("Endpoint must be a host or IP with optional port and no spaces")
+        if endpoint and ":" not in endpoint:
+            port = cfg.get("interface", {}).get("listen_port") or 51820
+            endpoint = f"{endpoint}:{port}"
 
     client_allowed_ips = normalize_networks(payload.get("client_allowed_ips", []), "Client routes", allow_empty=existing_public_key is not None)
-    protect_local_networks = bool(payload.get("protect_local_networks")) and client_type == "client"
+    if client_allowed_ips and not endpoint:
+        raise ValueError("Server address/domain is required for a generated client configuration")
+    route_preset = str(payload.get("route_preset") or "").strip().lower()
+    if route_preset and route_preset not in {"full", "full_except_local", "vpn_lan", "vpn", "custom"}:
+        raise ValueError("Client route preset is invalid")
+    if not route_preset:
+        route_preset = _infer_route_preset(cfg, client_allowed_ips, bool(payload.get("protect_local_networks")))
+
+    protect_local_networks = bool(payload.get("protect_local_networks")) and client_type == "client" and not group_id
     local_access_exceptions = normalize_networks(payload.get("local_access_exceptions", []), "Local access exceptions", allow_empty=True)
     if protect_local_networks:
-        # Keep full tunnel as the effective route, but also write the currently
-        # known server LAN and Site-to-site networks explicitly so the generated
-        # client configuration makes the protected topology visible.
-        client_allowed_ips = ["0.0.0.0/0", *protected_networks(cfg)]
+        # The client remains a plain full tunnel. Local/Site-to-site blocking is
+        # a server-side WGTools policy and must not clutter AllowedIPs.
+        client_allowed_ips = ["0.0.0.0/0"]
         protected_objs = [ipaddress.ip_network(raw, strict=False) for raw in protected_networks(cfg)]
         validated_exceptions: list[str] = []
         for raw in local_access_exceptions:
@@ -1552,6 +2450,63 @@ def validate_client_payload(iface: str, payload: dict[str, Any], existing_public
     else:
         local_access_exceptions = []
     dns = normalize_dns(payload.get("dns", []))
+
+    config_mode = ""
+    if group_id:
+        config_mode = str(payload.get("config_mode") or "inherit").strip().lower()
+        if config_mode not in {"inherit", "custom"}:
+            raise ValueError("Group client configuration mode must be inherit or custom")
+        if config_mode == "inherit" and existing_public_key is None:
+            defaults = _group_defaults_for_config(group, cfg)
+            route_preset = defaults["route_preset"]
+            client_allowed_ips = list(defaults["client_allowed_ips"])
+            dns = list(defaults["dns"])
+            keepalive = int(defaults["persistent_keepalive"] or 0)
+
+    use_preshared_key = bool(payload.get("use_preshared_key", True))
+    try:
+        expires_at = int(payload.get("expires_at") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Expiration time must be a Unix timestamp") from exc
+    if expires_at < 0 or expires_at > 4102444800:
+        raise ValueError("Expiration time is outside the supported range")
+    if expires_at and expires_at <= int(time.time()):
+        raise ValueError("Expiration time must be in the future")
+    expiration_action = str(payload.get("expiration_action") or "delete").strip().lower()
+    if expiration_action not in {"delete", "disable"}:
+        raise ValueError("Expiration action must be delete or disable")
+    if not expires_at:
+        expiration_action = "delete"
+    if client_type == "site_to_site":
+        expiration_action = "delete"
+
+    access_schedule_enabled = bool(payload.get("access_schedule_enabled")) and client_type != "site_to_site"
+    access_schedule_days = _normalize_schedule_days(payload.get("access_schedule_days") or []) if access_schedule_enabled else []
+    access_schedule_start = _normalize_schedule_time(payload.get("access_schedule_start") or "08:00", "Access schedule start")
+    access_schedule_end = _normalize_schedule_time(payload.get("access_schedule_end") or "19:00", "Access schedule end")
+    if access_schedule_enabled and not access_schedule_days:
+        raise ValueError("Choose at least one day for the access schedule")
+
+    policy_mode = ""
+    internet_access = ""
+    local_access = ""
+    policy_allow: list[str] = []
+    policy_deny: list[str] = []
+    if group_id:
+        policy_mode = str(payload.get("policy_mode") or "inherit").strip().lower()
+        if policy_mode not in {"inherit", "custom"}:
+            raise ValueError("Group policy mode must be inherit or custom")
+        internet_access = _validate_policy_access(
+            payload.get("internet_access", "inherit" if policy_mode == "inherit" else "allow"),
+            "Internet access",
+            allow_inherit=policy_mode == "inherit",
+        )
+        local_access = _validate_policy_access(
+            payload.get("local_access", "inherit" if policy_mode == "inherit" else "allow"),
+            "Local network access",
+            allow_inherit=policy_mode == "inherit",
+        )
+        policy_allow, policy_deny = _validate_policy_lists(payload.get("policy_allow", []), payload.get("policy_deny", []))
 
     candidate_server_allowed = [vpn_address] + remote_networks
     for peer in cfg.get("peers", []):
@@ -1579,21 +2534,40 @@ def validate_client_payload(iface: str, payload: dict[str, Any], existing_public
         "persistent_keepalive": keepalive,
         "endpoint": endpoint,
         "client_allowed_ips": client_allowed_ips,
+        "client_route_preset": route_preset,
         "protect_local_networks": protect_local_networks,
         "local_access_exceptions": local_access_exceptions,
         "dns": dns,
+        "group_id": group_id,
+        "policy_mode": policy_mode,
+        "internet_access": internet_access,
+        "local_access": local_access,
+        "policy_allow": policy_allow,
+        "policy_deny": policy_deny,
+        "config_mode": config_mode,
+        "use_preshared_key": use_preshared_key,
+        "expires_at": expires_at,
+        "expiration_action": expiration_action,
+        "access_schedule_enabled": access_schedule_enabled,
+        "access_schedule_days": access_schedule_days,
+        "access_schedule_start": access_schedule_start,
+        "access_schedule_end": access_schedule_end,
+        "connection_mode": connection_mode,
+        "relay_vps_id": relay_vps_id,
         "cfg": cfg,
     }
 
 
-def peer_block(name: str, public_key: str, allowed_ips: list[str], keepalive: int) -> str:
+def peer_block(name: str, public_key: str, allowed_ips: list[str], keepalive: int, preshared_key: str = "") -> str:
     lines = [
         f"# ---{name}---",
         "",
         "[Peer]",
         f"PublicKey = {public_key}",
-        f"AllowedIPs = {','.join(allowed_ips)}",
     ]
+    if preshared_key:
+        lines.append(f"PresharedKey = {preshared_key}")
+    lines.append(f"AllowedIPs = {','.join(allowed_ips)}")
     if keepalive:
         lines.append(f"PersistentKeepalive = {keepalive}")
     return "\n".join(lines)
@@ -1633,6 +2607,21 @@ def find_peer_span(text: str, public_key: str) -> tuple[int, int] | None:
         if span.get("public_key") == public_key:
             return int(span["start"]), int(span["end"])
     return None
+
+
+def peer_preshared_key(text: str, public_key: str) -> str:
+    span = find_peer_span(text, public_key)
+    if not span:
+        return ""
+    start, end = span
+    lines = text.splitlines()
+    for raw in lines[start:end]:
+        if "=" not in raw:
+            continue
+        key, value = [part.strip() for part in raw.split("=", 1)]
+        if key.lower() == "presharedkey":
+            return value
+    return ""
 
 
 def replace_peer_block(text: str, public_key: str, replacement: str | None) -> str:
@@ -1785,17 +2774,70 @@ def _managed_runtime_rule(command: str) -> tuple[str, str, str, str] | None:
     return match.group(1), match.group(2), match.group(3), match.group(4)
 
 
+def _parse_live_managed_policy_rule(raw: str) -> tuple[tuple[str, str, str, str], list[str]]:
+    """Parse one ``iptables -S FORWARD`` rule owned by WGTools.
+
+    iptables normalises rules when printing them.  In particular, an explicit
+    ``-d 0.0.0.0/0`` is omitted and ``-j REJECT`` is printed with its default
+    ``--reject-with icmp-port-unreachable`` option.  Treat those canonical
+    forms as equivalent to the commands stored in wg0.conf, while still
+    rejecting any unexpected WGTools-tagged rule shape.
+    """
+    tokens = shlex.split(raw)
+    if len(tokens) < 4 or tokens[0:2] != ["-A", "FORWARD"]:
+        raise ValueError("not a FORWARD rule")
+
+    source = ""
+    destination = "0.0.0.0/0"
+    tag = ""
+    action = ""
+    reject_with = ""
+    seen_comment_match = False
+    i = 2
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "-s" and i + 1 < len(tokens):
+            source = tokens[i + 1]
+            i += 2
+        elif token == "-d" and i + 1 < len(tokens):
+            destination = tokens[i + 1]
+            i += 2
+        elif token == "-m" and i + 1 < len(tokens) and tokens[i + 1] == "comment":
+            seen_comment_match = True
+            i += 2
+        elif token == "--comment" and i + 1 < len(tokens):
+            tag = tokens[i + 1]
+            i += 2
+        elif token == "-j" and i + 1 < len(tokens):
+            action = tokens[i + 1]
+            i += 2
+        elif token == "--reject-with" and i + 1 < len(tokens):
+            reject_with = tokens[i + 1]
+            i += 2
+        else:
+            raise ValueError(f"unexpected token {token}")
+
+    if not source or not seen_comment_match or not tag.startswith("wgtools-protect-"):
+        raise ValueError("unexpected WGTools rule shape")
+    if action not in {"REJECT", "DROP", "ACCEPT"}:
+        raise ValueError("unexpected WGTools rule action")
+    if reject_with and action != "REJECT":
+        raise ValueError("reject option on a non-REJECT rule")
+
+    return (source, destination, tag, action), tokens
+
+
 def _apply_managed_policy_runtime_diff(old_text: str, new_text: str) -> None:
-    # Reconcile the live FORWARD chain against the *new* config instead of
-    # trusting only the old/new file diff. This also heals tagged rules left in
-    # RAM by older WGTools versions or interrupted operations.
+    # Rebuild every WGTools-tagged rule in a deterministic order.  This heals
+    # stale/duplicate rules left by older releases and, importantly, preserves
+    # the precedence of client overrides over group rules and broad defaults.
     new_up, _ = _managed_policy_hook_commands(new_text)
-    desired: dict[tuple[str, str, str, str], str] = {}
+    desired_specs: list[tuple[str, str, str, str]] = []
     for command in new_up:
         parsed = _managed_runtime_rule(command)
         if not parsed:
             raise RuntimeError(f"Unsupported WGTools-managed firewall rule: {command}")
-        desired[parsed] = command
+        desired_specs.append(parsed)
 
     iptables = shutil.which("iptables") or "/usr/sbin/iptables"
 
@@ -1803,90 +2845,51 @@ def _apply_managed_policy_runtime_diff(old_text: str, new_text: str) -> None:
         source, destination, tag, action = spec
         return [iptables, operation, "FORWARD", "-s", source, "-d", destination, "-m", "comment", "--comment", tag, "-j", action]
 
-    def remove_all(spec: tuple[str, str, str, str]) -> int:
-        removed = 0
-        # Duplicates can exist after upgrades from older versions. Remove every
-        # exact copy, not just the first one. Cap the loop as a safety guard.
-        for _ in range(128):
-            rc, _, _ = run(args_for_spec(spec, "-C"), timeout=8)
-            if rc != 0:
-                break
-            rc, out, err = run(args_for_spec(spec, "-D"), timeout=8)
-            if rc != 0:
-                raise RuntimeError(f"Failed to remove stale WGTools client firewall policy: {err or out}")
-            removed += 1
-        return removed
-
-    # Read all WGTools-tagged rules currently active in FORWARD. iptables -S is
-    # preferred because it preserves the exact match modules and comments.
     rc, out, err = run([iptables, "-S", "FORWARD"], timeout=8)
     if rc != 0:
         raise RuntimeError(f"Failed to inspect live firewall rules: {err or out}")
-    current_specs: list[tuple[str, str, str, str]] = []
+
+    current_rules: list[tuple[tuple[str, str, str, str], list[str], str]] = []
     for raw in out.splitlines():
-        line = " ".join(raw.split())
-        if "wgtools-protect-" not in line:
+        if "wgtools-protect-" not in raw:
             continue
         try:
-            tokens = shlex.split(raw)
-            if len(tokens) < 4 or tokens[0:2] != ["-A", "FORWARD"]:
-                raise ValueError("not a FORWARD append rule")
-            source = tokens[tokens.index("-s") + 1]
-            destination = tokens[tokens.index("-d") + 1]
-            tag = tokens[tokens.index("--comment") + 1]
-            action = tokens[tokens.index("-j") + 1]
-            if not tag.startswith("wgtools-protect-") or action not in {"REJECT", "DROP", "ACCEPT"}:
-                raise ValueError("unexpected WGTools rule shape")
+            spec, tokens = _parse_live_managed_policy_rule(raw)
+            current_rules.append((spec, tokens, raw))
         except (ValueError, IndexError) as exc:
-            # A WGTools tag with an unexpected shape should never be silently
-            # ignored: it could otherwise keep blocking traffic forever.
-            raise RuntimeError(f"Unsupported live WGTools firewall rule: {line}") from exc
-        current_specs.append((source, destination, tag, action))
+            raise RuntimeError(f"Unsupported live WGTools firewall rule: {' '.join(raw.split())}") from exc
 
-    # Normalize /32 forms because iptables -S may print 10.77.0.10/32 while the
-    # config command may contain 10.77.0.10.
-    def normalize_spec(spec: tuple[str, str, str, str]) -> tuple[str, str, str, str]:
-        source, destination, tag, action = spec
-        try:
-            source = str(ipaddress.ip_network(source, strict=False)) if "/" in source else str(ipaddress.ip_address(source)) + "/32"
-        except ValueError:
-            pass
-        try:
-            destination = str(ipaddress.ip_network(destination, strict=False))
-        except ValueError:
-            pass
-        return source, destination, tag, action
+    # Only reconcile tags that belong to the interface/configuration being
+    # changed.  WGTools can manage multiple WireGuard interfaces at once;
+    # removing every wgtools-protect-* rule globally would otherwise erase
+    # policy rules belonging to the other interfaces.
+    managed_tags = {spec[2] for spec in desired_specs}
+    for command in [*_managed_policy_hook_commands(old_text)[0], *_managed_policy_hook_commands(new_text)[0]]:
+        parsed = _managed_runtime_rule(command)
+        if parsed:
+            managed_tags.add(parsed[2])
 
-    desired_norm = {normalize_spec(spec): spec for spec in desired}
-    current_norm: dict[tuple[str, str, str, str], list[tuple[str, str, str, str]]] = {}
-    for spec in current_specs:
-        current_norm.setdefault(normalize_spec(spec), []).append(spec)
-
-    # Remove every stale tagged rule and collapse duplicates of desired rules to
-    # exactly one live copy.
-    for norm, specs in list(current_norm.items()):
-        if norm not in desired_norm:
-            for spec in specs:
-                remove_all(spec)
+    # Delete the exact canonical rules returned by ``iptables -S``.  Using the
+    # printed token shape is important for REJECT rules because iptables adds
+    # ``--reject-with`` automatically and may omit ``-d 0.0.0.0/0``.
+    for spec, tokens, raw in current_rules:
+        if spec[2] not in managed_tags:
             continue
-        # Keep one desired rule. If duplicate copies exist, remove all and add
-        # back one below; this is simpler and deterministic.
-        if len(specs) > 1:
-            for spec in specs:
-                remove_all(spec)
-            current_norm.pop(norm, None)
+        delete_args = [iptables, "-D", "FORWARD", *tokens[2:]]
+        rc, out, err = run(delete_args, timeout=8)
+        if rc != 0:
+            raise RuntimeError(f"Failed to remove stale WGTools client firewall policy: {err or out or raw}")
 
     added: list[tuple[str, str, str, str]] = []
     try:
-        for norm, desired_spec in desired_norm.items():
-            # Re-check live state after cleanup.
-            rc, _, _ = run(args_for_spec(desired_spec, "-C"), timeout=8)
-            if rc == 0:
-                continue
-            rc, out, err = run(args_for_spec(desired_spec, "-I"), timeout=8)
+        # new_up is deliberately stored in reverse logical priority because
+        # wg-quick executes PostUp commands with iptables -I. Replaying in that
+        # same order yields the exact same final chain as a clean boot.
+        for spec in desired_specs:
+            rc, out, err = run(args_for_spec(spec, "-I"), timeout=8)
             if rc != 0:
                 raise RuntimeError(f"Failed to apply WGTools client firewall policy: {err or out}")
-            added.append(desired_spec)
+            added.append(spec)
     except Exception:
         for spec in reversed(added):
             run(args_for_spec(spec, "-D"), timeout=8)
@@ -1962,24 +2965,49 @@ def create_client(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
     public_key = private_to_public(private_key)
     if not public_key:
         raise RuntimeError("Failed to generate the client public key")
+    preshared_key = generate_preshared_key() if settings["use_preshared_key"] else ""
+    schedule_disabled = schedule_settings_disabled(settings)
+    server_preshared_key = generate_preshared_key() if schedule_disabled else preshared_key
     allowed = [settings["vpn_address"]] + settings["remote_networks"]
-    block = peer_block(settings["name"], public_key, allowed, settings["persistent_keepalive"])
+    block = peer_block(settings["name"], public_key, allowed, settings["persistent_keepalive"], server_preshared_key)
     text = read_config_text(iface)
     new_text = append_peer_block(text, block)
     policy_table = cfg.get("detected", {}).get("policy_table")
     new_text = update_route_hooks(new_text, iface, [], settings["remote_networks"], policy_table)
     meta = {
         "public_key": public_key,
+        "interface": iface,
         "private_key": private_key,
         "name": settings["name"],
         "vpn_address": settings["vpn_address"],
         "endpoint": settings["endpoint"],
         "client_allowed_ips": settings["client_allowed_ips"],
+        "client_route_preset": settings["client_route_preset"],
         "protect_local_networks": settings["protect_local_networks"],
         "protect_local_exclusions": [],
         "local_access_exceptions": settings["local_access_exceptions"],
         "dns": settings["dns"],
         "persistent_keepalive": settings["persistent_keepalive"],
+        "group_id": settings["group_id"],
+        "policy_mode": settings["policy_mode"],
+        "internet_access": settings["internet_access"],
+        "local_access": settings["local_access"],
+        "policy_allow": settings["policy_allow"],
+        "policy_deny": settings["policy_deny"],
+        "config_mode": settings["config_mode"],
+        "preshared_key": preshared_key,
+        "expires_at": settings["expires_at"],
+        "expiration_action": settings["expiration_action"],
+        "expired_disabled": False,
+        "expired_at": 0,
+        "access_schedule_enabled": settings["access_schedule_enabled"],
+        "access_schedule_days": settings["access_schedule_days"],
+        "access_schedule_start": settings["access_schedule_start"],
+        "access_schedule_end": settings["access_schedule_end"],
+        "schedule_disabled": schedule_disabled,
+        "schedule_changed_at": int(time.time()) if schedule_disabled else 0,
+        "connection_mode": settings["connection_mode"],
+        "relay_vps_id": settings["relay_vps_id"],
         "created_at": int(time.time()),
     }
     save_client_meta(meta)
@@ -2009,14 +3037,25 @@ def update_client(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not peer:
         raise ValueError("Peer was not found")
     old_remote = list(peer.get("remote_networks", []))
-    allowed = [settings["vpn_address"]] + settings["remote_networks"]
-    block = peer_block(settings["name"], public_key, allowed, settings["persistent_keepalive"])
+    meta = load_client_meta(public_key)
+    old_meta = dict(meta) if meta else None
     text = read_config_text(iface)
+    if meta:
+        preshared_key = str(meta.get("preshared_key") or "").strip() if settings["use_preshared_key"] else ""
+        if settings["use_preshared_key"] and not preshared_key:
+            preshared_key = generate_preshared_key()
+    else:
+        # Existing/unmanaged peers may already use a PSK.  The visual editor
+        # cannot regenerate their client configuration, so preserve that secret
+        # instead of silently removing it when other peer fields are edited.
+        preshared_key = peer_preshared_key(text, public_key)
+    schedule_disabled = schedule_settings_disabled(settings) if meta else False
+    server_preshared_key = generate_preshared_key() if schedule_disabled else preshared_key
+    allowed = [settings["vpn_address"]] + settings["remote_networks"]
+    block = peer_block(settings["name"], public_key, allowed, settings["persistent_keepalive"], server_preshared_key)
     new_text = replace_peer_block(text, public_key, block)
     policy_table = cfg.get("detected", {}).get("policy_table")
     new_text = update_route_hooks(new_text, iface, old_remote, settings["remote_networks"], policy_table)
-    meta = load_client_meta(public_key)
-    old_meta = dict(meta) if meta else None
     if meta:
         old_protect_local = bool(meta.get("protect_local_networks"))
         if not settings["protect_local_networks"] or not old_protect_local:
@@ -2026,14 +3065,36 @@ def update_client(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not settings["protect_local_networks"]:
             meta["local_access_exceptions"] = []
         meta.update({
+            "interface": iface,
             "name": settings["name"],
             "vpn_address": settings["vpn_address"],
             "endpoint": settings["endpoint"],
             "client_allowed_ips": settings["client_allowed_ips"],
+            "client_route_preset": settings["client_route_preset"],
             "protect_local_networks": settings["protect_local_networks"],
             "local_access_exceptions": settings["local_access_exceptions"],
             "dns": settings["dns"],
             "persistent_keepalive": settings["persistent_keepalive"],
+            "group_id": settings["group_id"],
+            "policy_mode": settings["policy_mode"],
+            "internet_access": settings["internet_access"],
+            "local_access": settings["local_access"],
+            "policy_allow": settings["policy_allow"],
+            "policy_deny": settings["policy_deny"],
+            "config_mode": settings["config_mode"],
+            "preshared_key": preshared_key,
+            "expires_at": settings["expires_at"],
+            "expiration_action": settings["expiration_action"],
+            "expired_disabled": False,
+            "expired_at": 0,
+            "access_schedule_enabled": settings["access_schedule_enabled"],
+            "access_schedule_days": settings["access_schedule_days"],
+            "access_schedule_start": settings["access_schedule_start"],
+            "access_schedule_end": settings["access_schedule_end"],
+            "schedule_disabled": schedule_disabled,
+            "schedule_changed_at": int(time.time()) if bool(old_meta and old_meta.get("schedule_disabled")) != schedule_disabled else int((old_meta or {}).get("schedule_changed_at") or 0),
+            "connection_mode": settings["connection_mode"],
+            "relay_vps_id": settings["relay_vps_id"],
             "updated_at": int(time.time()),
         })
         save_client_meta(meta)
@@ -2072,15 +3133,234 @@ def delete_client(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "message": f"Client {peer.get('name') or public_key} deleted", "backup": str(backup)}
 
 
+def rotate_client_psk(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
+    public_key = str(payload.get("public_key", "")).strip()
+    if not public_key:
+        raise ValueError("Public key is required")
+    meta = load_client_meta(public_key)
+    if not meta or str(meta.get("interface") or "") != iface or not meta.get("private_key"):
+        raise ValueError("PSK rotation is available only for WGTools-managed clients")
+    if bool(meta.get("expired_disabled")):
+        raise ValueError("Restore this client's access before rotating its PSK")
+    cfg = parse_config(read_config_text(iface), iface)
+    peer = next((p for p in cfg.get("peers", []) if p.get("public_key") == public_key), None)
+    if not peer:
+        raise ValueError("Peer was not found")
+    old_meta = dict(meta)
+    preshared_key = generate_preshared_key()
+    schedule_disabled = bool(meta.get("access_schedule_enabled")) and not client_schedule_allows(meta)
+    server_preshared_key = generate_preshared_key() if schedule_disabled else preshared_key
+    block = peer_block(
+        str(peer.get("name") or meta.get("name") or "Client"),
+        public_key,
+        list(peer.get("allowed_ips") or []),
+        int(peer.get("persistent_keepalive") or meta.get("persistent_keepalive") or 0),
+        server_preshared_key,
+    )
+    old_text = read_config_text(iface)
+    new_text = replace_peer_block(old_text, public_key, block)
+    meta["preshared_key"] = preshared_key
+    meta["schedule_disabled"] = schedule_disabled
+    meta["schedule_changed_at"] = int(time.time()) if bool(old_meta.get("schedule_disabled")) != schedule_disabled else int(old_meta.get("schedule_changed_at") or 0)
+    meta["psk_rotated_at"] = int(time.time())
+    meta["updated_at"] = int(time.time())
+    save_client_meta(meta)
+    try:
+        new_text = sync_managed_client_policies(new_text, iface)
+        backup = write_config_transaction(iface, new_text, [], [], cfg.get("detected", {}).get("policy_table"))
+    except Exception:
+        save_client_meta(old_meta)
+        raise
+    return {
+        "ok": True,
+        "message": "Preshared key rotated. Issue a new client config or QR before reconnecting.",
+        "backup": str(backup),
+        "requires_client_config_update": True,
+    }
+
+
+def _apply_schedule_state(meta: dict[str, Any], *, disable: bool, now: int) -> dict[str, Any] | None:
+    public_key = str(meta.get("public_key") or "").strip()
+    interface = str(meta.get("interface") or "").strip()
+    name = str(meta.get("name") or public_key)
+    if not public_key or not ALLOWED_IFACE_RE.fullmatch(interface):
+        raise ValueError("Invalid client metadata for access schedule")
+    if bool(meta.get("expired_disabled")):
+        return None
+    currently_disabled = bool(meta.get("schedule_disabled"))
+    if currently_disabled == disable:
+        return None
+    cfg = parse_config(read_config_text(interface), interface)
+    peer = next((p for p in cfg.get("peers", []) if p.get("public_key") == public_key), None)
+    if not peer:
+        raise ValueError("Peer was not found while applying access schedule")
+    old_meta = dict(meta)
+    old_text = read_config_text(interface)
+    target_psk = generate_preshared_key() if disable else str(meta.get("preshared_key") or "").strip()
+    block = peer_block(
+        str(peer.get("name") or name),
+        public_key,
+        list(peer.get("allowed_ips") or []),
+        int(peer.get("persistent_keepalive") or meta.get("persistent_keepalive") or 0),
+        target_psk,
+    )
+    new_text = replace_peer_block(old_text, public_key, block)
+    meta["schedule_disabled"] = disable
+    meta["schedule_changed_at"] = now
+    meta["updated_at"] = now
+    save_client_meta(meta)
+    try:
+        new_text = sync_managed_client_policies(new_text, interface)
+        backup = write_config_transaction(interface, new_text, [], [], cfg.get("detected", {}).get("policy_table"))
+    except Exception:
+        save_client_meta(old_meta)
+        raise
+    return {
+        "name": name,
+        "interface": interface,
+        "disabled": disable,
+        "backup": str(backup),
+    }
+
+
+def enforce_client_schedule(public_key: str, now: int | None = None) -> dict[str, Any] | None:
+    meta = load_client_meta(public_key)
+    if not meta:
+        return None
+    current = int(now if now is not None else time.time())
+    if bool(meta.get("expired_disabled")):
+        return None
+    try:
+        expires_at = int(meta.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
+    if expires_at and expires_at <= current:
+        return None
+    enabled = bool(meta.get("access_schedule_enabled"))
+    if not enabled:
+        if bool(meta.get("schedule_disabled")):
+            return _apply_schedule_state(meta, disable=False, now=current)
+        return None
+    allowed = client_schedule_allows(meta, current)
+    return _apply_schedule_state(meta, disable=not allowed, now=current)
+
+
+def expire_clients() -> dict[str, Any]:
+    now = int(time.time())
+    due = []
+    for meta in iter_client_metas():
+        try:
+            expires_at = int(meta.get("expires_at") or 0)
+        except (TypeError, ValueError):
+            expires_at = 0
+        if expires_at and expires_at <= now and not bool(meta.get("expired_disabled")):
+            due.append(meta)
+    due.sort(key=lambda item: (int(item.get("expires_at") or 0), str(item.get("interface") or ""), str(item.get("name") or "")))
+    deleted: list[dict[str, Any]] = []
+    disabled: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for meta in due:
+        public_key = str(meta.get("public_key") or "").strip()
+        interface = str(meta.get("interface") or "").strip()
+        name = str(meta.get("name") or public_key)
+        if not public_key or not ALLOWED_IFACE_RE.fullmatch(interface):
+            errors.append({"name": name, "error": "invalid client metadata"})
+            continue
+        config_path = WG_DIR / f"{interface}.conf"
+        if not config_path.exists():
+            errors.append({"name": name, "error": f"WireGuard interface config {interface}.conf is missing"})
+            continue
+        try:
+            cfg = parse_config(read_config_text(interface), interface)
+            peer = next((p for p in cfg.get("peers", []) if p.get("public_key") == public_key), None)
+            if not peer:
+                if str(meta.get("expiration_action") or "delete").lower() == "disable":
+                    errors.append({"name": name, "interface": interface, "error": "peer is already absent; cannot preserve it as disabled"})
+                else:
+                    delete_client_meta(public_key)
+                    deleted.append({"name": name, "interface": interface, "already_absent": True})
+                continue
+            action = str(meta.get("expiration_action") or "delete").strip().lower()
+            if action == "disable":
+                old_meta = dict(meta)
+                old_text = read_config_text(interface)
+                disabled_psk = generate_preshared_key()
+                block = peer_block(
+                    str(peer.get("name") or name),
+                    public_key,
+                    list(peer.get("allowed_ips") or []),
+                    int(peer.get("persistent_keepalive") or 0),
+                    disabled_psk,
+                )
+                new_text = replace_peer_block(old_text, public_key, block)
+                meta["expired_disabled"] = True
+                meta["expired_at"] = now
+                meta["schedule_disabled"] = False
+                meta["updated_at"] = now
+                save_client_meta(meta)
+                try:
+                    new_text = sync_managed_client_policies(new_text, interface)
+                    backup = write_config_transaction(interface, new_text, [], [], cfg.get("detected", {}).get("policy_table"))
+                except Exception:
+                    save_client_meta(old_meta)
+                    raise
+                disabled.append({"name": name, "interface": interface, "backup": str(backup)})
+            else:
+                result = delete_client(interface, {"public_key": public_key})
+                deleted.append({"name": name, "interface": interface, "backup": str(result.get("backup") or "")})
+        except Exception as exc:
+            errors.append({"name": name, "interface": interface, "error": str(exc)})
+
+    schedule_disabled: list[dict[str, Any]] = []
+    schedule_restored: list[dict[str, Any]] = []
+    for meta in list(iter_client_metas()):
+        public_key = str(meta.get("public_key") or "").strip()
+        if not public_key:
+            continue
+        try:
+            change = enforce_client_schedule(public_key, now)
+            if not change:
+                continue
+            if change.get("disabled"):
+                schedule_disabled.append(change)
+            else:
+                schedule_restored.append(change)
+        except Exception as exc:
+            errors.append({
+                "name": str(meta.get("name") or public_key),
+                "interface": str(meta.get("interface") or ""),
+                "error": f"schedule: {exc}",
+            })
+    return {
+        "ok": True,
+        "checked_at": now,
+        "expired": len(due),
+        "deleted": deleted,
+        "disabled": disabled,
+        "schedule_disabled": schedule_disabled,
+        "schedule_restored": schedule_restored,
+        "errors": errors,
+    }
+
+
 def build_client_config(iface: str, public_key: str) -> dict[str, Any]:
     meta = load_client_meta(public_key)
+    if meta and meta.get("interface") and meta.get("interface") != iface:
+        meta = None
     if not meta or not meta.get("private_key"):
         raise RuntimeError("Client configuration is unavailable for this existing peer because WGTools does not have its private key")
     cfg = parse_config(read_config_text(iface), iface)
     peer = next((p for p in cfg.get("peers", []) if p.get("public_key") == public_key), None)
     if not peer:
         raise RuntimeError("Peer no longer exists in the WireGuard configuration")
-    endpoint = str(meta.get("endpoint") or "").strip()
+    connection_mode = str(meta.get("connection_mode") or "direct")
+    if connection_mode == "relay":
+        relay = installed_relay_for_interface(str(meta.get("relay_vps_id") or ""), iface)
+        if not relay:
+            raise RuntimeError("The VPS Relay selected for this client is no longer available")
+        endpoint = relay_client_endpoint(relay)
+    else:
+        endpoint = str(meta.get("endpoint") or "").strip()
     if not endpoint:
         raise RuntimeError("Client endpoint is not configured. Edit the client and set the server IP/domain used by this client")
     server_public = server_public_key_from_config(iface)
@@ -2096,6 +3376,11 @@ def build_client_config(iface: str, public_key: str) -> dict[str, Any]:
         "",
         "[Peer]",
         f"PublicKey = {server_public}",
+    ])
+    preshared_key = str(meta.get("preshared_key") or "").strip()
+    if preshared_key:
+        lines.append(f"PresharedKey = {preshared_key}")
+    lines.extend([
         f"Endpoint = {endpoint}",
         f"AllowedIPs = {', '.join(meta.get('client_allowed_ips') or [])}",
     ])
@@ -2551,7 +3836,7 @@ def _find_route_item(cfg: dict[str, Any], iface: str, command: str) -> dict[str,
             if not item.get("editable"):
                 raise ValueError("This route is managed automatically by WGTools and cannot be edited here")
             return item
-    raise ValueError("The route no longer exists in wg0.conf; refresh the page and try again")
+    raise ValueError("The route no longer exists in the selected WireGuard configuration; refresh the page and try again")
 
 
 def _find_access_item(cfg: dict[str, Any], iface: str, command: str) -> dict[str, Any]:
@@ -2560,7 +3845,7 @@ def _find_access_item(cfg: dict[str, Any], iface: str, command: str) -> dict[str
             if not item.get("editable") or item.get("category") != "access":
                 raise ValueError("This firewall rule is not supported by the simple editor; use the raw configuration editor")
             return item
-    raise ValueError("The firewall rule no longer exists in wg0.conf; refresh the page and try again")
+    raise ValueError("The firewall rule no longer exists in the selected WireGuard configuration; refresh the page and try again")
 
 
 def _expected_route_down(command: str) -> str:
@@ -2838,18 +4123,24 @@ def _copy_sqlite_database(source: Path, destination: Path) -> None:
     os.chmod(destination, 0o600)
 
 
-def _migration_manifest(iface: str, *, has_config: bool, has_database: bool, managed_clients: int, has_sysctl: bool) -> dict[str, Any]:
+def _migration_manifest(iface: str, *, interfaces: list[dict[str, Any]], has_database: bool, managed_clients: int, vps_relays: int, has_sysctl: bool, has_interface_meta: bool, has_groups: bool) -> dict[str, Any]:
     return {
         "product": "WGTools",
         "format_version": MIGRATION_FORMAT_VERSION,
         "created_at": int(time.time()),
         "wgtools_version": _wgtools_version(),
+        # Kept for compatibility and as the preferred/default interface.
         "interface": iface,
+        "interfaces": interfaces,
         "source_hostname": os.uname().nodename,
         "components": {
-            "wireguard_config": has_config,
+            "wireguard_config": bool(interfaces),
+            "wireguard_configs": len(interfaces),
             "database": has_database,
             "managed_clients": managed_clients,
+            "vps_relay_records": vps_relays,
+            "client_groups": has_groups,
+            "interface_metadata": has_interface_meta,
             "sysctl_forwarding": has_sysctl,
             "automatic_config_history": False,
         },
@@ -2863,15 +4154,26 @@ def _build_migration_archive(iface: str, destination_dir: Path, *, prefix: str =
     os.chmod(destination_dir, 0o700)
     staging = Path(tempfile.mkdtemp(prefix="wgtools-export-", dir="/run"))
     try:
-        config_path = WG_DIR / f"{iface}.conf"
-        has_config = config_path.exists()
         has_database = DATABASE_PATH.exists()
         managed_clients = 0
+        vps_relays = 0
         has_sysctl = SYSCTL_FILE.exists()
+        has_interface_meta = INTERFACES_META_PATH.exists()
+        has_groups = GROUPS_PATH.exists()
+        interface_entries: list[dict[str, Any]] = []
 
         (staging / "data" / "clients").mkdir(parents=True, exist_ok=True)
         if has_database:
             _copy_sqlite_database(DATABASE_PATH, staging / "data" / "wgtools.db")
+            try:
+                conn = sqlite3.connect(DATABASE_PATH, timeout=10)
+                try:
+                    row = conn.execute("SELECT COUNT(*) FROM vps_relays WHERE status IN ('installed','detached')").fetchone()
+                    vps_relays = int(row[0] or 0) if row else 0
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                vps_relays = 0
 
         if CLIENT_DIR.exists():
             for source in sorted(CLIENT_DIR.glob("*.json")):
@@ -2882,11 +4184,24 @@ def _build_migration_archive(iface: str, destination_dir: Path, *, prefix: str =
                 os.chmod(target, 0o600)
                 managed_clients += 1
 
-        if has_config:
-            target = staging / "wireguard" / f"{iface}.conf"
+        if has_interface_meta:
+            target = staging / "data" / "interfaces.json"
+            shutil.copy2(INTERFACES_META_PATH, target)
+            os.chmod(target, 0o600)
+
+        if has_groups:
+            target = staging / "data" / "groups.json"
+            shutil.copy2(GROUPS_PATH, target)
+            os.chmod(target, 0o600)
+
+        names = sorted({p.stem for p in WG_DIR.glob("*.conf") if p.is_file() and ALLOWED_IFACE_RE.fullmatch(p.stem)}) if WG_DIR.exists() else []
+        for name in names:
+            config_path = WG_DIR / f"{name}.conf"
+            target = staging / "wireguard" / f"{name}.conf"
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(config_path, target)
             os.chmod(target, 0o600)
+            interface_entries.append({"name": name, "running": bool(wg_dump(name).get("running")) if wg_installed() else False})
 
         if has_sysctl:
             target = staging / "system" / SYSCTL_FILE.name
@@ -2895,10 +4210,13 @@ def _build_migration_archive(iface: str, destination_dir: Path, *, prefix: str =
 
         manifest = _migration_manifest(
             iface,
-            has_config=has_config,
+            interfaces=interface_entries,
             has_database=has_database,
             managed_clients=managed_clients,
+            vps_relays=vps_relays,
             has_sysctl=has_sysctl,
+            has_interface_meta=has_interface_meta,
+            has_groups=has_groups,
         )
         (staging / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -2972,7 +4290,8 @@ def _safe_extract_migration_archive(archive: Path, destination: Path) -> dict[st
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise RuntimeError("Backup manifest is invalid") from exc
-    if manifest.get("product") != "WGTools" or int(manifest.get("format_version", 0)) != MIGRATION_FORMAT_VERSION:
+    version = int(manifest.get("format_version", 0))
+    if manifest.get("product") != "WGTools" or version not in {1, 2, MIGRATION_FORMAT_VERSION}:
         raise RuntimeError("Unsupported WGTools backup format")
     return manifest
 
@@ -3027,26 +4346,46 @@ def _replace_clients(source_dir: Path | None) -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
+def _manifest_interfaces(iface: str, tree: Path, manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    version = int(manifest.get("format_version", 0))
+    if version == 1:
+        backup_iface = str(manifest.get("interface") or "")
+        if backup_iface != iface:
+            raise RuntimeError(f"Backup belongs to interface {backup_iface or 'unknown'}, but this WGTools instance manages {iface}")
+        config = tree / "wireguard" / f"{iface}.conf"
+        return [{"name": iface, "running": True}] if config.exists() else []
+    result: list[dict[str, Any]] = []
+    raw = manifest.get("interfaces") if isinstance(manifest.get("interfaces"), list) else []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if ALLOWED_IFACE_RE.fullmatch(name) and (tree / "wireguard" / f"{name}.conf").exists():
+            result.append({"name": name, "running": bool(item.get("running"))})
+    if not result:
+        for path in sorted((tree / "wireguard").glob("*.conf")) if (tree / "wireguard").exists() else []:
+            if ALLOWED_IFACE_RE.fullmatch(path.stem):
+                result.append({"name": path.stem, "running": True})
+    return result
+
+
 def _apply_migration_tree(iface: str, tree: Path, manifest: dict[str, Any], *, start_configured_wireguard: bool) -> None:
     components = manifest.get("components") if isinstance(manifest.get("components"), dict) else {}
-    backup_iface = str(manifest.get("interface") or "")
-    if backup_iface != iface:
-        raise RuntimeError(f"Backup belongs to interface {backup_iface or 'unknown'}, but this WGTools instance manages {iface}")
+    interface_entries = _manifest_interfaces(iface, tree, manifest)
 
     db_source = tree / "data" / "wgtools.db"
     _validate_restored_database(db_source)
 
-    config_source = tree / "wireguard" / f"{iface}.conf"
-    has_config = bool(components.get("wireguard_config")) and config_source.exists()
-    if has_config:
-        if not wg_installed():
-            install_wireguard()
-        validate_config_file(config_source)
+    if interface_entries and not wg_installed():
+        install_wireguard()
+    for entry in interface_entries:
+        validate_config_file(tree / "wireguard" / f"{entry['name']}.conf")
 
     systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
     run([systemctl, "stop", "wgtools-telegram.service"], timeout=20)
     if wg_installed():
-        run([systemctl, "stop", f"wg-quick@{iface}.service"], timeout=40)
+        for entry in interface_entries:
+            run([systemctl, "stop", f"wg-quick@{entry['name']}.service"], timeout=40)
 
     db_temp = DATA_DIR / f".wgtools.db.restore-{os.getpid()}"
     shutil.copy2(db_source, db_temp)
@@ -3060,18 +4399,32 @@ def _apply_migration_tree(iface: str, tree: Path, manifest: dict[str, Any], *, s
             pass
 
     _replace_clients(tree / "data" / "clients")
-    _replace_file(config_source if has_config else None, WG_DIR / f"{iface}.conf", 0o600)
+    meta_source = tree / "data" / "interfaces.json"
+    if int(manifest.get("format_version", 0)) >= 2:
+        _replace_file(meta_source if meta_source.exists() else None, INTERFACES_META_PATH, 0o600)
+    groups_source = tree / "data" / "groups.json"
+    if int(manifest.get("format_version", 0)) >= 3:
+        _replace_file(groups_source if groups_source.exists() else None, GROUPS_PATH, 0o600)
+    else:
+        _replace_file(None, GROUPS_PATH, 0o600)
+
+    for entry in interface_entries:
+        name = entry["name"]
+        _replace_file(tree / "wireguard" / f"{name}.conf", WG_DIR / f"{name}.conf", 0o600)
+
     sysctl_source = tree / "system" / SYSCTL_FILE.name
     _replace_file(sysctl_source if bool(components.get("sysctl_forwarding")) and sysctl_source.exists() else None, SYSCTL_FILE, 0o644)
 
-    if has_config:
-        run([systemctl, "enable", f"wg-quick@{iface}.service"], timeout=20)
-        if start_configured_wireguard:
-            rc, out, err = run([systemctl, "restart", f"wg-quick@{iface}.service"], timeout=45)
-            if rc != 0 or not wg_dump(iface).get("running"):
-                raise RuntimeError(f"Restored WireGuard configuration could not be started: {(err or out)[-1600:]}")
-    else:
-        run([systemctl, "disable", f"wg-quick@{iface}.service"], timeout=20)
+    for entry in interface_entries:
+        name = entry["name"]
+        run([systemctl, "enable", f"wg-quick@{name}.service"], timeout=20)
+        should_run = bool(entry.get("running")) if int(manifest.get("format_version", 0)) >= 2 else start_configured_wireguard
+        if start_configured_wireguard and should_run:
+            rc, out, err = run([systemctl, "restart", f"wg-quick@{name}.service"], timeout=45)
+            if rc != 0 or not wg_dump(name).get("running"):
+                raise RuntimeError(f"Restored WireGuard configuration {name} could not be started: {(err or out)[-1600:]}")
+        else:
+            run([systemctl, "stop", f"wg-quick@{name}.service"], timeout=30)
 
     run([systemctl, "restart", "wgtools-telegram.service"], timeout=20)
 
@@ -3100,15 +4453,15 @@ def migration_restore(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
 
     restore_tree = Path(tempfile.mkdtemp(prefix="wgtools-restore-", dir="/run"))
     rollback_tree = Path(tempfile.mkdtemp(prefix="wgtools-rollback-", dir="/run"))
-    was_running = bool(wg_dump(iface).get("running")) if wg_installed() else False
     safety_archive: Path | None = None
     try:
         manifest = _safe_extract_migration_archive(archive, restore_tree)
-        # Validate everything before touching the live installation.
         _validate_restored_database(restore_tree / "data" / "wgtools.db")
-        restore_config = restore_tree / "wireguard" / f"{iface}.conf"
-        if bool((manifest.get("components") or {}).get("wireguard_config")) and restore_config.exists() and wg_installed():
-            validate_config_file(restore_config)
+        restore_entries = _manifest_interfaces(iface, restore_tree, manifest)
+        if restore_entries and not wg_installed():
+            install_wireguard()
+        for entry in restore_entries:
+            validate_config_file(restore_tree / "wireguard" / f"{entry['name']}.conf")
 
         safety_archive = _build_migration_archive(iface, MIGRATION_SAFETY_DIR, prefix="WGTools-pre-restore")
         _prune_migration_safety_backups()
@@ -3118,7 +4471,7 @@ def migration_restore(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
             _apply_migration_tree(iface, restore_tree, manifest, start_configured_wireguard=True)
         except Exception as exc:
             try:
-                _apply_migration_tree(iface, rollback_tree, rollback_manifest, start_configured_wireguard=was_running)
+                _apply_migration_tree(iface, rollback_tree, rollback_manifest, start_configured_wireguard=True)
             except Exception as rollback_exc:
                 raise RuntimeError(f"Restore failed: {exc}. Automatic rollback also failed: {rollback_exc}") from exc
             raise RuntimeError(f"Restore failed and the previous WGTools state was restored automatically: {exc}") from exc
@@ -3128,6 +4481,7 @@ def migration_restore(iface: str, payload: dict[str, Any]) -> dict[str, Any]:
             "message": "Full WGTools backup restored successfully",
             "backup_version": str(manifest.get("wgtools_version") or "unknown"),
             "created_at": int(manifest.get("created_at") or 0),
+            "interfaces_restored": [entry["name"] for entry in restore_entries],
             "safety_backup": str(safety_archive) if safety_archive else None,
             "running": bool(wg_dump(iface).get("running")) if wg_installed() else False,
             "relogin_required": True,
@@ -3212,7 +4566,69 @@ def _release_payload(release: dict[str, Any]) -> dict[str, Any]:
 
 def update_check() -> dict[str, Any]:
     url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/releases/latest"
-    return _release_payload(_github_json(url))
+    return _write_update_notice_cache(_release_payload(_github_json(url)))
+
+
+def _read_update_notice_cache() -> dict[str, Any] | None:
+    if not UPDATE_NOTICE_PATH.exists():
+        return None
+    try:
+        data = json.loads(UPDATE_NOTICE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_update_notice_cache(data: dict[str, Any]) -> dict[str, Any]:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        DATA_DIR.chmod(0o700)
+    except OSError:
+        pass
+    payload = dict(data)
+    payload["checked_at"] = int(time.time())
+    payload["current_version"] = _current_wgtools_version()
+    temp = UPDATE_NOTICE_PATH.with_name(f".{UPDATE_NOTICE_PATH.name}.{os.getpid()}.tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.chmod(0o600)
+    os.replace(temp, UPDATE_NOTICE_PATH)
+    return payload
+
+
+def update_notice() -> dict[str, Any]:
+    now = int(time.time())
+    cached = _read_update_notice_cache()
+    if cached:
+        current_version = _current_wgtools_version()
+        cached["current_version"] = current_version
+        current_tuple = _version_tuple(current_version)
+        latest_tuple = _version_tuple(str(cached.get("latest_version") or ""))
+        cached["update_available"] = bool(current_tuple and latest_tuple and latest_tuple > current_tuple)
+        checked_at = int(cached.get("checked_at") or 0)
+        if checked_at > 0 and now - checked_at < UPDATE_NOTICE_MAX_AGE:
+            cached["ok"] = True
+            cached["cached"] = True
+            return cached
+    try:
+        fresh = update_check()
+        fresh["cached"] = False
+        return fresh
+    except Exception as exc:
+        if cached:
+            cached["ok"] = True
+            cached["cached"] = True
+            cached["stale"] = True
+            cached["check_error"] = str(exc)
+            cached["current_version"] = _current_wgtools_version()
+            return cached
+        return {
+            "ok": True,
+            "current_version": _current_wgtools_version(),
+            "latest_version": "",
+            "update_available": False,
+            "checked_at": 0,
+            "check_error": str(exc),
+        }
 
 
 def _write_update_status(data: dict[str, Any]) -> None:
@@ -3643,6 +5059,13 @@ def main() -> int:
     try:
         if action == "snapshot":
             result = build_snapshot(iface)
+        elif action == "interfaces_list":
+            result = interfaces_list(iface)
+        elif action == "interface_meta_set":
+            payload = read_json_stdin()
+            result = locked_call(lambda: interface_meta_set(iface, payload))
+        elif action == "interface_delete":
+            result = locked_call(lambda: interface_delete(iface))
         elif action == "metrics_sample":
             result = metrics_sample(iface)
         elif action == "metrics_history":
@@ -3670,9 +5093,23 @@ def main() -> int:
         elif action == "delete_client":
             payload = read_json_stdin()
             result = locked_call(lambda: delete_client(iface, payload))
+        elif action == "rotate_psk":
+            payload = read_json_stdin()
+            result = locked_call(lambda: rotate_client_psk(iface, payload))
+        elif action == "expire_clients":
+            result = locked_call(expire_clients)
         elif action == "client_config":
             payload = read_json_stdin()
             result = build_client_config(iface, str(payload.get("public_key", "")).strip())
+        elif action == "group_create":
+            payload = read_json_stdin()
+            result = locked_call(lambda: group_create(iface, payload))
+        elif action == "group_update":
+            payload = read_json_stdin()
+            result = locked_call(lambda: group_update(iface, payload))
+        elif action == "group_delete":
+            payload = read_json_stdin()
+            result = locked_call(lambda: group_delete(iface, payload))
         elif action == "server_settings_apply":
             payload = read_json_stdin()
             result = locked_call(lambda: server_settings_apply(iface, payload))
@@ -3706,6 +5143,8 @@ def main() -> int:
             result = locked_call(lambda: migration_restore(iface, payload))
         elif action == "update_check":
             result = update_check()
+        elif action == "update_notice":
+            result = update_notice()
         elif action == "update_status":
             result = update_status()
         elif action == "update_schedule":
