@@ -10,6 +10,7 @@ python3 -m compileall -q app scripts/wgtools-helper
 python3 -m json.tool app/locales/en.json >/dev/null
 python3 -m json.tool app/locales/ru.json >/dev/null
 bash -n install.sh scripts/install.sh scripts/uninstall.sh
+python3 -m unittest -q tests.test_telegram_audit
 ```
 
 5. Search the repository for secrets/personal infrastructure before publishing.
@@ -17,8 +18,8 @@ bash -n install.sh scripts/install.sh scripts/uninstall.sh
 7. Create an annotated tag, for example:
 
 ```bash
-git tag -a v0.20.0 -m "WGTools v0.20.0"
-git push origin v0.20.0
+git tag -a v0.20.2 -m "WGTools v0.20.2"
+git push origin v0.20.2
 ```
 
 8. Create a GitHub Release from that tag and paste the relevant changelog section.

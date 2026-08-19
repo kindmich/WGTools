@@ -19,6 +19,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 
 from app.core.auth import authenticate, create_user, delete_user, get_user, init_database, list_users, load_session_secret, set_password, user_count
+from app.core.audit import init_audit_database, list_audit, record_wireguard_connections, write_audit
 from app.core.helper import HelperError, run_helper
 from app.core.settings import APP_NAME, ONLINE_THRESHOLD_SECONDS, REFRESH_SECONDS, SESSION_MAX_AGE_SECONDS, VERSION, WG_INTERFACE
 from app.core.preferences import get_preferences, init_preferences, update_preferences
@@ -52,6 +53,7 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 app = FastAPI(title=APP_NAME, version=VERSION, docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 init_database()
+init_audit_database()
 init_preferences()
 init_telegram_settings()
 init_vps_database()
@@ -61,6 +63,7 @@ reconcile_local_relays()
 
 _metrics_sampler_started = False
 _update_notice_started = False
+_wg_connection_audit_started = False
 
 
 def _metrics_sampler_loop() -> None:
@@ -100,6 +103,34 @@ def _start_update_notice_checker() -> None:
         return
     _update_notice_started = True
     threading.Thread(target=_update_notice_loop, name="wgtools-update-notice", daemon=True).start()
+
+
+def _wg_connection_audit_loop() -> None:
+    while True:
+        try:
+            online_threshold = int(get_preferences().get("online_threshold_seconds") or ONLINE_THRESHOLD_SECONDS)
+            interfaces = run_helper("interfaces_list")
+            for item in interfaces.get("interfaces") or []:
+                iface = str(item.get("name") or "").strip()
+                if not iface or not item.get("configured") or is_internal_interface(iface):
+                    continue
+                try:
+                    snapshot = run_helper("snapshot", interface=iface)
+                    record_wireguard_connections(iface, list(snapshot.get("peers") or []), online_threshold)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+@app.on_event("startup")
+def _start_wg_connection_audit() -> None:
+    global _wg_connection_audit_started
+    if _wg_connection_audit_started:
+        return
+    _wg_connection_audit_started = True
+    threading.Thread(target=_wg_connection_audit_loop, name="wgtools-wg-audit", daemon=True).start()
 
 
 class CreateServerRequest(BaseModel):
@@ -364,6 +395,21 @@ def render_auth(request: Request, template: str, page: str, error: str = "") -> 
     )
 
 
+def audit_username(request: Request | None = None, fallback: str = "system") -> str:
+    if request is not None:
+        current = getattr(request.state, "current_user", None)
+        if current and current.get("username"):
+            return str(current["username"])
+    return fallback
+
+
+def audit_action(request: Request | None, action: str, *, object: str = "", result: str = "ok", details: dict | None = None) -> None:
+    try:
+        write_audit(audit_username(request), action, object=object, result=result, details=details)
+    except Exception:
+        pass
+
+
 PUBLIC_PREFIXES = ("/static/",)
 PUBLIC_PATHS = {"/healthz", "/login", "/setup", "/api/auth/login", "/api/auth/setup"}
 
@@ -434,6 +480,10 @@ def api_auth_setup(request: Request, payload: AuthRequest):
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
     request.session.clear()
     request.session["user_id"] = int(user["id"])
+    try:
+        write_audit(str(user["username"]), "auth.first_user_created", object=user["username"], result="created")
+    except Exception:
+        pass
     return {"ok": True, "user": user}
 
 
@@ -441,14 +491,23 @@ def api_auth_setup(request: Request, payload: AuthRequest):
 def api_auth_login(request: Request, payload: AuthRequest):
     user = authenticate(payload.username, payload.password)
     if not user:
+        try:
+            write_audit(str(payload.username or "unknown"), "auth.login_failed", object="login", result="invalid credentials")
+        except Exception:
+            pass
         return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid username or password"})
     request.session.clear()
     request.session["user_id"] = int(user["id"])
+    try:
+        write_audit(str(user["username"]), "auth.login", object=user["username"], result="ok")
+    except Exception:
+        pass
     return {"ok": True, "user": user}
 
 
 @app.post("/api/auth/logout")
 def api_auth_logout(request: Request):
+    audit_action(request, "auth.logout", object=audit_username(request), result="ok")
     request.session.clear()
     return {"ok": True}
 
@@ -459,18 +518,21 @@ def api_app_settings():
 
 
 @app.post("/api/app-settings")
-def api_app_settings_update(payload: AppSettingsRequest):
+def api_app_settings_update(payload: AppSettingsRequest, request: Request):
     try:
         settings = update_preferences(**payload.model_dump())
+        audit_action(request, "settings.updated", object="application settings", result="saved", details=payload.model_dump())
         return {"ok": True, "settings": settings}
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.get("/api/update/check")
-def api_update_check():
+def api_update_check(request: Request):
     try:
-        return run_helper("update_check")
+        data = run_helper("update_check")
+        audit_action(request, "update.checked", object="GitHub release", result="available" if data.get("update_available") else "current", details={"latest_version": data.get("latest_version")})
+        return data
     except HelperError as exc:
         return JSONResponse(status_code=502, content={"ok": False, "error": str(exc)})
 
@@ -493,9 +555,11 @@ def api_update_status():
 
 
 @app.post("/api/update/apply")
-def api_update_apply(payload: UpdateApplyRequest):
+def api_update_apply(payload: UpdateApplyRequest, request: Request):
     try:
-        return run_helper("update_schedule", {"tag": payload.tag})
+        result = run_helper("update_schedule", {"tag": payload.tag})
+        audit_action(request, "update.scheduled", object=payload.tag, result="queued" if result.get("scheduled") else "current")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -510,7 +574,7 @@ def _unlink_quiet(path: Path) -> None:
 
 
 @app.get("/api/migration/backup")
-def api_migration_backup():
+def api_migration_backup(request: Request):
     try:
         result = run_helper("migration_backup_create")
         path = Path(str(result.get("path") or ""))
@@ -522,6 +586,7 @@ def api_migration_backup():
         if not path.exists():
             raise HelperError("Backup file was not created")
         filename = str(result.get("filename") or path.name)
+        audit_action(request, "backup.full_created", object=filename, result="downloaded")
         return FileResponse(
             path=str(path),
             filename=filename,
@@ -554,6 +619,7 @@ async def api_migration_restore(request: Request):
         # The restored database contains the original Relay tenant identity and
         # transport keys. Rebuild the home side only; never provision a new VPS tenant.
         result["relay_reconcile"] = reconcile_local_relays()
+        audit_action(request, "backup.full_restored", object=path.name, result="restored")
         request.session.clear()
         return result
     except ValueError as exc:
@@ -569,7 +635,7 @@ def api_telegram_settings():
 
 
 @app.post("/api/telegram/settings")
-def api_telegram_settings_update(payload: TelegramSettingsRequest):
+def api_telegram_settings_update(payload: TelegramSettingsRequest, request: Request):
     try:
         settings = update_telegram_settings(
             enabled=payload.enabled,
@@ -580,15 +646,18 @@ def api_telegram_settings_update(payload: TelegramSettingsRequest):
             default_dns=payload.default_dns,
             language=payload.language,
         )
+        audit_action(request, "telegram.settings_updated", object="Telegram Bot", result="saved", details=payload.model_dump())
         return {"ok": True, "settings": settings}
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/telegram/test")
-def api_telegram_test():
+def api_telegram_test(request: Request):
     try:
-        return test_telegram_connection()
+        result = test_telegram_connection()
+        audit_action(request, "telegram.connection_test", object=f"@{result.get('username') or 'bot'}", result="ok")
+        return result
     except Exception as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -600,18 +669,21 @@ def api_users(request: Request):
 
 
 @app.post("/api/users")
-def api_users_create(payload: AuthRequest):
+def api_users_create(payload: AuthRequest, request: Request):
     try:
         user = create_user(payload.username, payload.password)
+        audit_action(request, "user.created", object=user["username"], result="created")
         return {"ok": True, "user": user}
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/users/{user_id}/password")
-def api_users_password(user_id: int, payload: PasswordRequest):
+def api_users_password(user_id: int, payload: PasswordRequest, request: Request):
     try:
         set_password(user_id, payload.password)
+        user = get_user(user_id)
+        audit_action(request, "user.password_changed", object=str((user or {}).get("username") or user_id), result="changed")
         return {"ok": True}
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
@@ -623,10 +695,17 @@ def api_users_delete(request: Request, user_id: int):
     if user_id == current_id:
         return JSONResponse(status_code=400, content={"ok": False, "error": "You cannot delete the user that is currently signed in"})
     try:
+        user = get_user(user_id)
         delete_user(user_id)
+        audit_action(request, "user.deleted", object=str((user or {}).get("username") or user_id), result="deleted")
         return {"ok": True}
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/audit")
+def api_audit_log(limit: int = 500):
+    return {"ok": True, "items": list_audit(limit)}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -663,31 +742,35 @@ def api_vps_preflight(payload: VpsPreflightRequest):
 
 
 @app.post("/api/vps/candidates")
-def api_vps_candidate_save(payload: VpsCandidateSaveRequest):
+def api_vps_candidate_save(payload: VpsCandidateSaveRequest, request: Request):
     try:
         data = payload.model_dump()
         preflight = dict(data.pop("preflight") or {})
         if not preflight.get("ok"):
             return JSONResponse(status_code=400, content={"ok": False, "error": "Run a successful VPS check before saving"})
         item = save_vps_candidate(data, preflight)
+        audit_action(request, "vps.candidate_saved", object=str(item.get("name") or payload.name), result="saved", details=data)
         return {"ok": True, "item": item}
     except (ValueError, TypeError) as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.delete("/api/vps/candidates/{vps_id}")
-def api_vps_candidate_delete(vps_id: str):
+def api_vps_candidate_delete(vps_id: str, request: Request):
     try:
         delete_vps_candidate(vps_id)
+        audit_action(request, "vps.candidate_deleted", object=vps_id, result="deleted")
         return {"ok": True}
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.delete("/api/vps/{vps_id}")
-def api_vps_detach(vps_id: str):
+def api_vps_detach(vps_id: str, request: Request):
     try:
-        return detach_vps(vps_id)
+        result = detach_vps(vps_id)
+        audit_action(request, "vps.detached", object=vps_id, result="detached")
+        return result
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -700,10 +783,12 @@ def api_vps_install(request: Request, vps_id: str, payload: VpsInstallRequest):
         listen_port = int(snap.get("listen_port") or 0)
         if not listen_port:
             return JSONResponse(status_code=400, content={"ok": False, "error": "Start and configure the selected WireGuard interface before installing Relay"})
-        return install_relay(
+        result = install_relay(
             vps_id, payload.model_dump(),
             published_interface=iface, home_wg_port=listen_port,
         )
+        audit_action(request, "vps.relay_installed", object=vps_id, result="installed")
+        return result
     except (ValueError, HelperError, TypeError) as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -725,27 +810,33 @@ def api_interfaces(request: Request):
 
 
 @app.post("/api/interfaces/create")
-def api_interface_create(payload: CreateInterfaceRequest):
+def api_interface_create(payload: CreateInterfaceRequest, request: Request):
     try:
         data = payload.model_dump()
         iface = data.pop("interface")
-        return run_helper("create_server", data, interface=iface)
+        result = run_helper("create_server", data, interface=iface)
+        audit_action(request, "interface.created", object=iface, result="created", details=data)
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/interfaces/name")
-def api_interface_name(payload: InterfaceNameRequest):
+def api_interface_name(payload: InterfaceNameRequest, request: Request):
     try:
-        return run_helper("interface_meta_set", {"display_name": payload.display_name}, interface=payload.interface)
+        result = run_helper("interface_meta_set", {"display_name": payload.display_name}, interface=payload.interface)
+        audit_action(request, "interface.renamed", object=payload.interface, result="saved", details={"display_name": payload.display_name})
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/interfaces/delete")
-def api_interface_delete(payload: InterfaceDeleteRequest):
+def api_interface_delete(payload: InterfaceDeleteRequest, request: Request):
     try:
-        return run_helper("interface_delete", {}, interface=payload.interface)
+        result = run_helper("interface_delete", {}, interface=payload.interface)
+        audit_action(request, "interface.deleted", object=payload.interface, result="deleted", details={"backup": result.get("backup")})
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -802,7 +893,10 @@ def api_diagnostics(request: Request):
 @app.post("/api/server/start")
 def api_server_start(request: Request):
     try:
-        return run_helper("wireguard_start", interface=request_interface(request))
+        iface = request_interface(request)
+        result = run_helper("wireguard_start", interface=iface)
+        audit_action(request, "wireguard.started", object=iface, result="started")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -810,7 +904,10 @@ def api_server_start(request: Request):
 @app.post("/api/server/stop")
 def api_server_stop(request: Request):
     try:
-        return run_helper("wireguard_stop", interface=request_interface(request))
+        iface = request_interface(request)
+        result = run_helper("wireguard_stop", interface=iface)
+        audit_action(request, "wireguard.stopped", object=iface, result="stopped")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -818,15 +915,20 @@ def api_server_stop(request: Request):
 @app.post("/api/server/restart")
 def api_server_restart(request: Request):
     try:
-        return run_helper("wireguard_restart", interface=request_interface(request))
+        iface = request_interface(request)
+        result = run_helper("wireguard_restart", interface=iface)
+        audit_action(request, "wireguard.restarted", object=iface, result="restarted")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/install")
-def api_install_wireguard():
+def api_install_wireguard(request: Request):
     try:
-        return run_helper("install_wireguard")
+        result = run_helper("install_wireguard")
+        audit_action(request, "wireguard.installed", object="WireGuard", result="installed")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
 
@@ -834,7 +936,10 @@ def api_install_wireguard():
 @app.post("/api/server/create")
 def api_create_server(payload: CreateServerRequest, request: Request):
     try:
-        return run_helper("create_server", payload.model_dump(), interface=request_interface(request))
+        iface = request_interface(request)
+        result = run_helper("create_server", payload.model_dump(), interface=iface)
+        audit_action(request, "server.created", object=iface, result="created", details=payload.model_dump())
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -842,7 +947,10 @@ def api_create_server(payload: CreateServerRequest, request: Request):
 @app.post("/api/server/settings/apply")
 def api_server_settings_apply(payload: ServerSettingsRequest, request: Request):
     try:
-        return run_helper("server_settings_apply", payload.model_dump(), interface=request_interface(request))
+        iface = request_interface(request)
+        result = run_helper("server_settings_apply", payload.model_dump(), interface=iface)
+        audit_action(request, "server.settings_applied", object=iface, result="applied", details=payload.model_dump())
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -850,7 +958,9 @@ def api_server_settings_apply(payload: ServerSettingsRequest, request: Request):
 @app.post("/api/server/routes/create")
 def api_route_create(payload: RouteRequest, request: Request):
     try:
-        return run_helper("route_create", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("route_create", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "route.created", object=payload.network, result="created", details=payload.model_dump())
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -858,7 +968,9 @@ def api_route_create(payload: RouteRequest, request: Request):
 @app.post("/api/server/routes/update")
 def api_route_update(payload: UpdateRouteRequest, request: Request):
     try:
-        return run_helper("route_update", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("route_update", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "route.updated", object=payload.network, result="updated", details=payload.model_dump())
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -866,7 +978,9 @@ def api_route_update(payload: UpdateRouteRequest, request: Request):
 @app.post("/api/server/routes/delete")
 def api_route_delete(payload: RouteKeyRequest, request: Request):
     try:
-        return run_helper("route_delete", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("route_delete", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "route.deleted", object="route", result="deleted")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -874,7 +988,9 @@ def api_route_delete(payload: RouteKeyRequest, request: Request):
 @app.post("/api/server/access-rules/create")
 def api_access_rule_create(payload: AccessRuleRequest, request: Request):
     try:
-        return run_helper("access_rule_create", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("access_rule_create", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "access_rule.created", object=payload.destination or payload.source, result="created", details=payload.model_dump())
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -882,7 +998,9 @@ def api_access_rule_create(payload: AccessRuleRequest, request: Request):
 @app.post("/api/server/access-rules/update")
 def api_access_rule_update(payload: UpdateAccessRuleRequest, request: Request):
     try:
-        return run_helper("access_rule_update", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("access_rule_update", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "access_rule.updated", object=payload.destination or payload.source, result="updated", details=payload.model_dump())
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -890,7 +1008,9 @@ def api_access_rule_update(payload: UpdateAccessRuleRequest, request: Request):
 @app.post("/api/server/access-rules/delete")
 def api_access_rule_delete(payload: AccessRuleKeyRequest, request: Request):
     try:
-        return run_helper("access_rule_delete", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("access_rule_delete", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "access_rule.deleted", object="access rule", result="deleted")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -906,7 +1026,10 @@ def api_raw_config_get(request: Request):
 @app.post("/api/server/config/apply")
 def api_raw_config_apply(payload: RawConfigRequest, request: Request):
     try:
-        return run_helper("raw_config_apply", payload.model_dump(), interface=request_interface(request))
+        iface = request_interface(request)
+        result = run_helper("raw_config_apply", payload.model_dump(), interface=iface)
+        audit_action(request, "server.raw_config_applied", object=iface, result="applied")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -914,7 +1037,9 @@ def api_raw_config_apply(payload: RawConfigRequest, request: Request):
 @app.post("/api/clients/create")
 def api_create_client(payload: ClientRequest, request: Request):
     try:
-        return run_helper("create_client", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("create_client", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "client.created", object=payload.name, result="created", details={"type": payload.type, "connection_mode": payload.connection_mode})
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -922,7 +1047,9 @@ def api_create_client(payload: ClientRequest, request: Request):
 @app.post("/api/clients/update")
 def api_update_client(payload: UpdateClientRequest, request: Request):
     try:
-        return run_helper("update_client", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("update_client", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "client.updated", object=payload.name, result="updated", details={"type": payload.type, "connection_mode": payload.connection_mode})
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -930,7 +1057,9 @@ def api_update_client(payload: UpdateClientRequest, request: Request):
 @app.post("/api/clients/delete")
 def api_delete_client(payload: ClientKeyRequest, request: Request):
     try:
-        return run_helper("delete_client", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("delete_client", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "client.deleted", object=str(result.get("name") or "client"), result="deleted")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -938,7 +1067,9 @@ def api_delete_client(payload: ClientKeyRequest, request: Request):
 @app.post("/api/clients/psk/rotate")
 def api_rotate_client_psk(payload: ClientKeyRequest, request: Request):
     try:
-        return run_helper("rotate_psk", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("rotate_psk", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "client.psk_rotated", object=str(result.get("name") or "client"), result="rotated")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -946,7 +1077,9 @@ def api_rotate_client_psk(payload: ClientKeyRequest, request: Request):
 @app.post("/api/client-groups/create")
 def api_create_client_group(payload: ClientGroupRequest, request: Request):
     try:
-        return run_helper("group_create", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("group_create", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "client_group.created", object=payload.name, result="created", details=payload.model_dump())
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -954,7 +1087,9 @@ def api_create_client_group(payload: ClientGroupRequest, request: Request):
 @app.post("/api/client-groups/update")
 def api_update_client_group(payload: UpdateClientGroupRequest, request: Request):
     try:
-        return run_helper("group_update", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("group_update", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "client_group.updated", object=payload.name, result="updated", details=payload.model_dump())
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -962,7 +1097,9 @@ def api_update_client_group(payload: UpdateClientGroupRequest, request: Request)
 @app.post("/api/client-groups/delete")
 def api_delete_client_group(payload: DeleteClientGroupRequest, request: Request):
     try:
-        return run_helper("group_delete", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("group_delete", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "client_group.deleted", object=payload.group_id, result="deleted")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -970,7 +1107,9 @@ def api_delete_client_group(payload: DeleteClientGroupRequest, request: Request)
 @app.post("/api/clients/config")
 def api_client_config(payload: ClientKeyRequest, request: Request):
     try:
-        return run_helper("client_config", payload.model_dump(), interface=request_interface(request))
+        result = run_helper("client_config", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "client.config_viewed", object=str(result.get("filename") or "client config"), result="shown")
+        return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -980,6 +1119,7 @@ def api_client_config_download(payload: ClientKeyRequest, request: Request):
     try:
         data = run_helper("client_config", payload.model_dump(), interface=request_interface(request))
         filename = data.get("filename") or "wireguard-client.conf"
+        audit_action(request, "client.config_downloaded", object=filename, result="downloaded")
         return Response(
             content=data["config"],
             media_type="text/plain; charset=utf-8",
@@ -993,6 +1133,7 @@ def api_client_config_download(payload: ClientKeyRequest, request: Request):
 def api_client_qr(payload: ClientKeyRequest, request: Request):
     try:
         data = run_helper("client_config", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "client.qr_viewed", object=str(data.get("filename") or "client config"), result="shown")
         image = qrcode.make(data["config"], image_factory=qrcode.image.svg.SvgPathImage, border=2)
         stream = io.BytesIO()
         image.save(stream)

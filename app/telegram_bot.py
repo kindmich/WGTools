@@ -14,6 +14,7 @@ from typing import Any
 
 import qrcode
 
+from app.core.audit import write_audit
 from app.core.helper import HelperError, run_helper
 from app.core.settings import WG_INTERFACE
 from app.core.preferences import get_preferences
@@ -397,6 +398,98 @@ def allowed(update: dict[str, Any], settings: dict[str, Any]) -> bool:
     return user_id > 0 and user_id in set(settings.get("allowed_user_ids") or [])
 
 
+def telegram_audit_actor(user: dict[str, Any] | None) -> str:
+    data = user or {}
+    user_id = int(data.get("id") or 0)
+    username = str(data.get("username") or "").strip().lstrip("@")
+    if username:
+        return f"Telegram · @{username} · ID {user_id}"
+    return f"Telegram · ID {user_id}"
+
+
+def telegram_audit(
+    user: dict[str, Any] | None,
+    action: str,
+    *,
+    object: str = "",
+    result: str = "ok",
+    details: dict[str, Any] | None = None,
+) -> None:
+    data = user or {}
+    user_id = int(data.get("id") or 0)
+    username = str(data.get("username") or "").strip().lstrip("@")
+    payload: dict[str, Any] = dict(details or {})
+    payload["source"] = "telegram"
+    payload["telegram_user_id"] = user_id
+    if username:
+        payload["telegram_username"] = username
+    try:
+        write_audit(
+            telegram_audit_actor(data),
+            action,
+            object=object,
+            result=result,
+            details=payload,
+        )
+    except Exception:
+        # Audit logging must never break an administrative Telegram action.
+        pass
+
+
+def telegram_audit_failure(
+    user: dict[str, Any] | None,
+    operation: str,
+    exc: Exception,
+    *,
+    interface: str = "",
+    object: str = "",
+) -> None:
+    target = object or operation
+    if interface:
+        target = f"{interface} · {target}"
+    telegram_audit(
+        user,
+        "telegram.action_failed",
+        object=target,
+        result=f"error: {exc}",
+        details={"operation": operation, "interface": interface},
+    )
+
+
+def telegram_state_change_attempt(update: dict[str, Any]) -> str:
+    callback = update.get("callback_query") or {}
+    data = str(callback.get("data") or "")
+    if data == "start":
+        return "WireGuard start"
+    if data == "stop_yes":
+        return "WireGuard stop"
+    if data == "restart_yes":
+        return "WireGuard restart"
+    if data.startswith("delyes:"):
+        return "Delete client"
+    user_id = int(actor(update).get("id") or 0)
+    pending = PENDING.get(user_id) or {}
+    if update.get("message") and str(pending.get("step") or "") in {"name", "endpoint"}:
+        return "Create client"
+    return ""
+
+
+def audit_denied_telegram_action(update: dict[str, Any]) -> None:
+    operation = telegram_state_change_attempt(update)
+    if not operation:
+        return
+    user = actor(update)
+    user_id = int(user.get("id") or 0)
+    iface = selected_interface(user_id) if user_id else WG_INTERFACE
+    telegram_audit(
+        user,
+        "telegram.action_denied",
+        object=f"{iface} · {operation}",
+        result="denied",
+        details={"operation": operation, "interface": iface},
+    )
+
+
 def server_status_text(lang: str, user_id: int) -> str:
     iface = selected_interface(user_id)
     d = run_helper("snapshot", interface=iface)
@@ -557,6 +650,7 @@ def handle_message(update: dict[str, Any], settings: dict[str, Any], token: str,
             str(pending.get("interface") or selected_interface(user_id)),
             str(pending.get("group_id") or ""),
             pending,
+            message.get("from") or {},
         )
         return
 
@@ -564,7 +658,15 @@ def handle_message(update: dict[str, Any], settings: dict[str, Any], token: str,
         endpoint = text.strip()
         try:
             set_default_endpoint(endpoint)
+            telegram_audit(
+                message.get("from") or {},
+                "telegram.settings_updated",
+                object="Default client endpoint",
+                result="saved",
+                details={"setting": "default_endpoint"},
+            )
         except Exception as exc:
+            telegram_audit_failure(message.get("from") or {}, "Update default client endpoint", exc)
             send_next_pending_prompt(
                 token,
                 pending,
@@ -586,6 +688,7 @@ def handle_message(update: dict[str, Any], settings: dict[str, Any], token: str,
             str(pending.get("interface") or selected_interface(user_id)),
             str(pending.get("group_id") or ""),
             pending,
+            message.get("from") or {},
         )
         return
 
@@ -604,6 +707,7 @@ def finish_create(
     iface: str,
     group_id: str = "",
     state: dict[str, Any] | None = None,
+    actor_user: dict[str, Any] | None = None,
 ) -> None:
     state = dict(state or {})
     PENDING.pop(user_id, None)
@@ -643,9 +747,22 @@ def finish_create(
             interface=iface,
         )
     except Exception as exc:
+        telegram_audit_failure(actor_user, "Create client", exc, interface=iface, object=name)
         update_pending_prompt(token, state, chat_id, tr(lang, "error", error=str(exc)), main_keyboard(lang, user_id))
         return
 
+    telegram_audit(
+        actor_user,
+        "client.created",
+        object=f"{iface} · {name}",
+        result="created",
+        details={
+            "interface": iface,
+            "client_name": name,
+            "vpn_address": result.get("vpn_address") or "",
+            "group_id": str((group or {}).get("id") or ""),
+        },
+    )
     public_key = str(result.get("public_key") or "")
     group_line = f"\nGroup: {group.get('name')}" if group and lang == "en" else (f"\nГруппа: {group.get('name')}" if group else "")
     created_text = tr(
@@ -676,7 +793,8 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
     message = callback.get("message") or {}
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    user_id = int((callback.get("from") or {}).get("id") or 0)
+    actor_user = callback.get("from") or {}
+    user_id = int(actor_user.get("id") or 0)
     iface = selected_interface(user_id)
     answer_callback(token, callback_id)
 
@@ -834,7 +952,18 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
         name = str(peer.get("name") or "Peer")
         clear_inline_keyboard(token, chat_id, message_id)
         edit_or_send(token, chat_id, message_id, tr(lang, "deleting"), {"inline_keyboard": []})
-        run_helper("delete_client", {"public_key": public_key}, interface=iface)
+        try:
+            run_helper("delete_client", {"public_key": public_key}, interface=iface)
+        except Exception as exc:
+            telegram_audit_failure(actor_user, "Delete client", exc, interface=iface, object=name)
+            raise
+        telegram_audit(
+            actor_user,
+            "client.deleted",
+            object=f"{iface} · {name}",
+            result="deleted",
+            details={"interface": iface, "client_name": name},
+        )
         edit_or_send(token, chat_id, message_id, tr(lang, "deleted", name=name), main_keyboard(lang, user_id))
         return
 
@@ -842,7 +971,12 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
         PENDING.pop(user_id, None)
         clear_inline_keyboard(token, chat_id, message_id)
         edit_or_send(token, chat_id, message_id, tr(lang, "working"), {"inline_keyboard": []})
-        run_helper("wireguard_start", interface=iface)
+        try:
+            run_helper("wireguard_start", interface=iface)
+        except Exception as exc:
+            telegram_audit_failure(actor_user, "Start WireGuard", exc, interface=iface)
+            raise
+        telegram_audit(actor_user, "wireguard.started", object=iface, result="started", details={"interface": iface})
         edit_or_send(token, chat_id, message_id, tr(lang, "started"), main_keyboard(lang, user_id))
         return
 
@@ -876,7 +1010,13 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
         PENDING.pop(user_id, None)
         clear_inline_keyboard(token, chat_id, message_id)
         edit_or_send(token, chat_id, message_id, tr(lang, "working"), {"inline_keyboard": []})
-        run_helper("wireguard_stop", interface=str(state.get("interface") or iface))
+        target_iface = str(state.get("interface") or iface)
+        try:
+            run_helper("wireguard_stop", interface=target_iface)
+        except Exception as exc:
+            telegram_audit_failure(actor_user, "Stop WireGuard", exc, interface=target_iface)
+            raise
+        telegram_audit(actor_user, "wireguard.stopped", object=target_iface, result="stopped", details={"interface": target_iface})
         edit_or_send(token, chat_id, message_id, tr(lang, "stopped_ok"), main_keyboard(lang, user_id))
         return
 
@@ -888,7 +1028,13 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
         PENDING.pop(user_id, None)
         clear_inline_keyboard(token, chat_id, message_id)
         edit_or_send(token, chat_id, message_id, tr(lang, "working"), {"inline_keyboard": []})
-        run_helper("wireguard_restart", interface=str(state.get("interface") or iface))
+        target_iface = str(state.get("interface") or iface)
+        try:
+            run_helper("wireguard_restart", interface=target_iface)
+        except Exception as exc:
+            telegram_audit_failure(actor_user, "Restart WireGuard", exc, interface=target_iface)
+            raise
+        telegram_audit(actor_user, "wireguard.restarted", object=target_iface, result="restarted", details={"interface": target_iface})
         edit_or_send(token, chat_id, message_id, tr(lang, "restarted"), main_keyboard(lang, user_id))
         return
 
@@ -902,12 +1048,14 @@ def handle_update(update: dict[str, Any], settings: dict[str, Any], token: str) 
     if chat_id <= 0:
         return
     if not is_private(update):
+        audit_denied_telegram_action(update)
         try:
             send_message(token, chat_id, tr(lang, "private_only"))
         except Exception:
             pass
         return
     if not allowed(update, settings):
+        audit_denied_telegram_action(update)
         try:
             send_message(token, chat_id, tr(lang, "denied", user_id=int(user.get("id") or 0)))
         except Exception:

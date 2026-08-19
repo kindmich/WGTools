@@ -1221,6 +1221,70 @@
     if(page==='settings')loadUsers();
   }
 
+  function auditActionLabel(action){
+    const key=`audit.action.${String(action||'').replace(/[^a-z0-9_.-]/gi,'_')}`;
+    return t(key,String(action||'—').replace(/[._-]+/g,' '));
+  }
+
+  function auditResultLabel(result){
+    const value=String(result||'—');
+    const lower=value.toLocaleLowerCase();
+    if(lower.startsWith('endpoint '))return `${t('audit.result.endpoint','Endpoint')} ${value.slice(9)}`;
+    if(lower.startsWith('error:'))return `${t('audit.result.error','Error')}: ${value.slice(value.indexOf(':')+1).trim()}`;
+    const key=`audit.result.${value.replace(/[^a-z0-9_.-]/gi,'_')}`;
+    return t(key,value);
+  }
+
+  let auditItems=[];
+
+  function auditTone(item){
+    const action=String(item?.action||'').toLocaleLowerCase(), result=String(item?.result||'').toLocaleLowerCase();
+    if(action==='wireguard.client_connected')return 'connection';
+    if(/failed|deleted|stopped|detached/.test(action)||/failed|error|invalid|denied/.test(result))return 'danger';
+    if(/created|started|installed|restored|auth\.login$/.test(action))return 'success';
+    if(/updated|applied|changed|rotated|scheduled|restarted/.test(action))return 'warning';
+    return 'info';
+  }
+
+  function syncAuditSearchClear(){
+    const clear=$('audit-quick-search-clear');
+    if(clear)clear.hidden=!String($('audit-quick-search')?.value||'').length;
+  }
+
+  function renderAudit(){
+    const body=$('audit-table-body'); if(!body)return;
+    const query=String($('audit-quick-search')?.value||'').trim().toLocaleLowerCase();
+    const items=query?auditItems.filter(item=>{
+      const haystack=[formatDate(item.created_at),item.username,auditActionLabel(item.action),item.action,item.object,auditResultLabel(item.result),item.result].map(value=>String(value||'').toLocaleLowerCase()).join(' ');
+      return haystack.includes(query);
+    }):auditItems;
+    syncAuditSearchClear();
+    if(!auditItems.length){body.innerHTML=`<tr><td colspan="5" class="empty">${esc(t('settings.audit_empty','No audit events yet'))}</td></tr>`;return;}
+    if(!items.length){body.innerHTML=`<tr><td colspan="5" class="empty">${esc(t('settings.audit_search_empty','No audit events match the search'))}</td></tr>`;return;}
+    body.innerHTML=items.map(item=>{
+      const tone=auditTone(item), username=item.username||'system', userClass=username==='system'?'system':'user';
+      return `<tr class="audit-row audit-tone-${tone}"><td>${esc(formatDate(item.created_at))}</td><td><span class="audit-user-badge audit-user-${userClass}">${esc(username)}</span></td><td><span class="audit-action-badge">${esc(auditActionLabel(item.action))}</span></td><td>${esc(item.object||'—')}</td><td><span class="audit-result-badge">${esc(auditResultLabel(item.result))}</span></td></tr>`;
+    }).join('');
+  }
+
+  async function loadAudit(){
+    const body=$('audit-table-body'); if(page!=='settings'||!body)return;
+    body.innerHTML=`<tr><td colspan="5" class="empty">${esc(t('common.loading','Loading…'))}</td></tr>`;
+    try{
+      const r=await fetch('/api/audit?limit=1000',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');
+      auditItems=d.items||[]; renderAudit();
+    }catch(e){body.innerHTML=`<tr><td colspan="5" class="empty">${esc(e.message)}</td></tr>`;}
+  }
+
+  function bindAudit(){
+    const search=$('audit-quick-search'), clear=$('audit-quick-search-clear');
+    $('audit-log-button')?.addEventListener('click',()=>{modalShow('audit-modal');loadAudit();});
+    $('audit-refresh-button')?.addEventListener('click',loadAudit);
+    search?.addEventListener('input',renderAudit);
+    clear?.addEventListener('click',()=>{if(!search)return;search.value='';syncAuditSearchClear();search.focus();renderAudit();});
+    syncAuditSearchClear();
+  }
+
   let telegramState = null;
 
   function parseNumericLines(value){
@@ -1290,7 +1354,10 @@
     const button=$('telegram-test-button');if(button)button.disabled=true;operationStatus('telegram-settings-status',t('common.checking','Checking…'),'working');
     try{
       const r=await fetch('/api/telegram/test',{method:'POST'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');
-      const text=t('settings.telegram_test_ok','Telegram connection is working: @{username}').replace('{username}',d.username||'bot');operationStatus('telegram-settings-status',text,'success');toast(text);await loadTelegramSettings();
+      const text=d.verified_by_last_poll
+        ? t('settings.telegram_test_recent_ok','Telegram bot is working. The direct check timed out, but the bot contacted Telegram recently.')
+        : t('settings.telegram_test_ok','Telegram connection is working: @{username}').replace('{username}',d.username||'bot');
+      operationStatus('telegram-settings-status',text,'success');toast(text);await loadTelegramSettings();
     }catch(e){operationStatus('telegram-settings-status',e.message,'error');}finally{if(button)button.disabled=false;}
   }
 
@@ -1406,6 +1473,21 @@
   let updateRelease=null;
   let updatePollTimer=null;
   let updateNoticeTimer=null;
+  const updateNoticeStorageKey='wgtools.updateNotice';
+
+  function rememberUpdateNotice(data){
+    try{
+      if(data?.update_available&&data?.latest_version)localStorage.setItem(updateNoticeStorageKey,JSON.stringify({update_available:true,latest_version:data.latest_version,current_version:data.current_version||'',tag_name:data.tag_name||'',checked_at:data.checked_at||Math.floor(Date.now()/1000)}));
+      else if(data&&data.update_available===false)localStorage.removeItem(updateNoticeStorageKey);
+    }catch(_){}
+  }
+
+  function restoreUpdateNotice(){
+    try{
+      const raw=localStorage.getItem(updateNoticeStorageKey); if(!raw)return;
+      const data=JSON.parse(raw); if(data?.update_available&&data?.latest_version)renderSidebarUpdateNotice(data);
+    }catch(_){}
+  }
 
   function renderSidebarUpdateNotice(data){
     const notice=$('sidebar-update-notice'); if(!notice)return;
@@ -1420,6 +1502,7 @@
   async function refreshUpdateNotice(){
     try{
       const r=await fetch('/api/update/notice',{cache:'no-store'});const d=await r.json();if(!r.ok)return;
+      rememberUpdateNotice(d);
       renderSidebarUpdateNotice(d);
       if(page==='settings'&&$('check-updates-button')&&d?.latest_version)renderUpdateRelease(d);
     }catch(_){}
@@ -1432,6 +1515,7 @@
 
   function renderUpdateRelease(data){
     updateRelease=data||null;
+    rememberUpdateNotice(data);
     renderSidebarUpdateNotice(data);
     const latest=$('update-latest-version'); if(latest)latest.textContent=data?.latest_version?`v${data.latest_version}`:'—';
     const current=$('update-current-version'); if(current&&data?.current_version)current.textContent=data.current_version;
@@ -1472,6 +1556,7 @@
     if(data?.state==='queued')return t('settings.update_queued','Update queued. Waiting for the updater service…');
     if(data?.state==='rolling_back')return t('settings.update_rolling_back','Update failed. Restoring the previous WGTools application…');
     if(data?.state==='running'){
+      if(data.phase==='backup')return t('settings.update_backup_running','Creating the automatic full backup before update…');
       if(data.phase==='download')return t('settings.update_downloading','Downloading and validating the GitHub release…');
       if(data.phase==='install')return t('settings.update_installing','Installing the update. The web interface may be unavailable briefly…');
       return t('settings.update_running','Creating safety backups…');
@@ -1486,6 +1571,7 @@
       const r=await fetch('/api/update/status',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Status unavailable');
       if(d.state==='success'){
         const version=d.target_version||d.current_version||'';
+        rememberUpdateNotice({update_available:false});
         setUpdateBadge(t('settings.update_current','Up to date'),'managed');
         operationStatus('update-operation-status',t('settings.update_success','WGTools was updated successfully to v{version}. Reloading…').replace('{version}',version),'success');
         setTimeout(()=>location.reload(),1400);return;
@@ -1519,7 +1605,7 @@
       const r=await fetch('/api/update/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tag:updateRelease.tag_name})});
       const d=await r.json();if(!r.ok)throw new Error(d.error||t('settings.update_failed','WGTools update failed.'));
       if(!d.scheduled){operationStatus('update-operation-status',d.message||t('settings.update_no_update','WGTools is already up to date.'),'success');if(check)check.disabled=false;return;}
-      operationStatus('update-operation-status',t('settings.update_queued','Update queued. Waiting for the updater service…'),'working');
+      operationStatus('update-operation-status',t('settings.update_backup_queued','Update queued. WGTools will create an automatic full backup before installing it…'),'working');
       setTimeout(()=>pollUpdateStatus(),1200);
     }catch(e){operationStatus('update-operation-status',e.message,'error');setUpdateBadge(t('settings.update_failed','Update failed'),'');if(check)check.disabled=false;if(apply)apply.disabled=false;}
   }
@@ -1615,7 +1701,8 @@
   }
 
   async function boot(){
-    setTheme(localStorage.getItem('wgtools.theme')||'dark'); initSettings(); bindDelayedTooltips(); bindHelp(); bindInterfaceSwitcher(); bindInterfaceManager(); bindServerTabs(); bindVps(); bindAppSettings(); bindUpdates(); bindMigrationBackup(); bindTelegramSettings(); bindWireGuardControls(); bindProvisioning(); bindServerEditor(); bindServerRules(); bindClientManagement(); bindRawConfigEditor(); bindUserManagement();
+    setTheme(localStorage.getItem('wgtools.theme')||'dark'); initSettings(); bindDelayedTooltips(); bindHelp(); bindInterfaceSwitcher(); bindInterfaceManager(); bindServerTabs(); bindVps(); bindAppSettings(); bindUpdates(); bindMigrationBackup(); bindTelegramSettings(); bindWireGuardControls(); bindProvisioning(); bindServerEditor(); bindServerRules(); bindClientManagement(); bindRawConfigEditor(); bindUserManagement(); bindAudit();
+    restoreUpdateNotice();
     $('refresh-button')?.addEventListener('click',()=>fetchSnapshot(true));
     const dashboardSearch=$('dashboard-peer-search'), dashboardSearchClear=$('dashboard-peer-search-clear');
     const syncDashboardSearchClear=()=>{if(dashboardSearchClear) dashboardSearchClear.hidden=!String(dashboardSearch?.value||'').length;};

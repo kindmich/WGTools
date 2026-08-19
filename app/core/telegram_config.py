@@ -278,7 +278,23 @@ def telegram_api_call(token: str, method: str, payload: dict[str, Any] | None = 
 def test_telegram_connection() -> dict[str, Any]:
     settings = get_telegram_settings(include_token=True)
     token = str(settings.get("bot_token") or "")
-    result = telegram_api_call(token, "getMe", {}, timeout=12)
+    try:
+        result = telegram_api_call(token, "getMe", {}, timeout=20)
+    except RuntimeError as exc:
+        last_poll_at = int(settings.get("last_poll_at") or 0)
+        if last_poll_at and time.time() - last_poll_at < 300:
+            text = str(exc).lower()
+            if "timed out" in text or "handshake" in text or "tls" in text:
+                return {
+                    "ok": True,
+                    "username": str(settings.get("bot_username") or ""),
+                    "name": "",
+                    "id": 0,
+                    "verified_by_last_poll": True,
+                    "last_poll_at": last_poll_at,
+                    "warning": "The direct check timed out, but the bot is actively polling Telegram.",
+                }
+        raise
     username = str((result or {}).get("username") or "")
     update_telegram_runtime(bot_username=username, last_error="")
     return {

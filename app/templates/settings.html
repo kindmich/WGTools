@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
-<section class="page-head"><h1 data-i18n="settings.title">{{ tr('settings.title') }}</h1><p data-i18n="settings.subtitle">{{ tr('settings.subtitle') }}</p></section>
+<section class="page-head page-head-actions">
+  <div><h1 data-i18n="settings.title">{{ tr('settings.title') }}</h1><p data-i18n="settings.subtitle">{{ tr('settings.subtitle') }}</p></div>
+  <button type="button" class="btn" id="audit-log-button">{{ tr('settings.audit_log') }}</button>
+</section>
 <div class="two-col">
 <section class="card">
   <div class="card-head"><h2 data-i18n="settings.appearance">{{ tr('settings.appearance') }}</h2></div>
@@ -102,7 +105,6 @@
 </section>
 
 
-
 <section class="card about-card" id="about">
   <div class="card-head">
     <div><h2 data-i18n="settings.about">{{ tr('settings.about') }}</h2><p>{{ tr('settings.update_subtitle') }}</p></div>
@@ -128,6 +130,35 @@
     <p class="hint update-safety-hint">{{ tr('settings.update_safety_hint') }}</p>
   </div>
 </section>
+
+
+<div class="modal-backdrop" id="audit-modal" hidden>
+  <div class="modal-card modal-wide audit-modal" role="dialog" aria-modal="true" aria-labelledby="audit-modal-title">
+    <div class="modal-head">
+      <div><h2 id="audit-modal-title">{{ tr('settings.audit_log') }}</h2><p>{{ tr('settings.audit_log_subtitle') }}</p></div>
+      <button class="icon-btn" type="button" data-modal-close="audit-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
+    </div>
+    <div class="modal-body audit-modal-body">
+      <div class="audit-toolbar">
+        <div class="quick-search-wrap audit-search-wrap">
+          <input id="audit-quick-search" class="quick-search-input" type="search" autocomplete="off" placeholder="{{ tr('settings.audit_search') }}" aria-label="{{ tr('settings.audit_search') }}">
+          <button class="quick-search-clear" id="audit-quick-search-clear" type="button" aria-label="{{ tr('settings.audit_search_clear') }}" data-tooltip="{{ tr('settings.audit_search_clear') }}" hidden>×</button>
+        </div>
+        <span class="audit-retention-note">{{ tr('settings.audit_retention_note') }}</span>
+      </div>
+      <div class="table-wrap audit-table-wrap">
+        <table>
+          <thead><tr><th>{{ tr('settings.audit_time') }}</th><th>{{ tr('settings.audit_user') }}</th><th>{{ tr('settings.audit_action') }}</th><th>{{ tr('settings.audit_object') }}</th><th>{{ tr('settings.audit_result') }}</th></tr></thead>
+          <tbody id="audit-table-body"><tr><td colspan="5" class="empty">{{ tr('common.loading') }}</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn" data-modal-close="audit-modal">{{ tr('common.close') }}</button>
+      <button type="button" class="btn primary" id="audit-refresh-button">{{ tr('common.refresh') }}</button>
+    </div>
+  </div>
+</div>
 
 
 <div class="modal-backdrop" id="user-modal" hidden>

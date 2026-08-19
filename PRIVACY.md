@@ -44,6 +44,6 @@ The browser may store UI preferences and previously entered endpoint/domain valu
 
 ## Local server data
 
-Persistent application state is stored under `/var/lib/wgtools` and `/etc/wgtools`. This includes WGTools-managed client metadata, client-group policy/default definitions, and a rolling 24-hour CPU, memory and network-rate history used only for the local Dashboard graphs. WireGuard configuration remains under `/etc/wireguard`.
+Persistent application state is stored under `/var/lib/wgtools` and `/etc/wgtools`. This includes WGTools-managed client metadata, client-group policy/default definitions, a rolling 24-hour CPU, memory and network-rate history used only for the local Dashboard graphs, and the local Audit journal. Audit records can contain the WGTools username, Telegram `@username` and numeric Telegram user ID for state-changing bot actions, and WireGuard client endpoint IP addresses for connection-history events. Audit events are retained for 30 days with a 10,000-row safety cap. Secret-bearing fields and key/token-like values are redacted or intentionally excluded. WireGuard configuration remains under `/etc/wireguard`.
 
 See [README.md](README.md) for the file layout.

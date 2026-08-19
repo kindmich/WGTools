@@ -44,6 +44,7 @@ ALLOWED_ACTIONS = {
     "migration_backup_create",
     "migration_restore",
     "update_check",
+    "update_notice",
     "update_status",
     "update_schedule",
 }
@@ -73,6 +74,8 @@ def run_helper(action: str, payload: dict[str, Any] | None = None, *, interface:
     elif action == "migration_restore":
         timeout = 480
     elif action == "update_check":
+        timeout = 20
+    elif action == "update_notice":
         timeout = 20
     elif action == "update_status":
         timeout = 10

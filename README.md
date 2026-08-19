@@ -128,6 +128,15 @@ Relay features:
 - Optional Telegram Bot with an allow-list of numeric Telegram user IDs.
 - Telegram status, interface selection, client creation/removal, config/QR re-issue and WireGuard service controls.
 
+### Audit
+
+- **Settings → Audit** opens a searchable audit journal with timestamp, actor, action, object and result.
+- Web changes record the local WGTools username. Telegram state-changing actions record `@username` when available and always include the numeric Telegram user ID.
+- Telegram client create/delete and WireGuard Start/Stop/Restart actions are audited; meaningful failures and denied mutating attempts are recorded without logging menu navigation or read-only status views.
+- WireGuard client connection history records client name, time and endpoint IP when a client connects after a meaningful offline gap or its endpoint IP changes.
+- Audit retention is 30 days with a 10,000-row safety cap.
+- Passwords, WireGuard private keys, PSKs, Telegram Bot tokens, Relay `control_token`, SSH credentials, full client configs and QR contents are redacted or never written.
+
 ### Backups and disaster recovery
 
 WGTools has two backup layers:
@@ -189,7 +198,7 @@ sudo ./scripts/install.sh
 To install a specific public release:
 
 ```bash
-git checkout v0.20.0
+git checkout v0.20.2
 sudo ./scripts/install.sh
 ```
 
@@ -222,17 +231,18 @@ See [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md).
 
 ## Uninstall and complete cleanup
 
-### Safe WGTools-only uninstall
+### 1. Safe WGTools-only uninstall
 
-This removes the web application but intentionally preserves WireGuard and `/var/lib/wgtools`:
+This command stays intentionally simple and visible. It removes the web application/services but preserves WireGuard and `/var/lib/wgtools` so the server configuration and WGTools state can be reused:
 
 ```bash
 sudo /opt/wgtools/scripts/uninstall.sh
 ```
 
-### Full purge of a dedicated WGTools host
+<details>
+<summary><strong>2. Full purge of a dedicated WGTools + WireGuard host</strong></summary>
 
-> **Destructive.** This removes WGTools state, all WireGuard interfaces/configs on the host and WireGuard packages. Use only on a host dedicated to this WGTools installation. Review the commands first.
+> **Destructive.** Use only on a host dedicated to WGTools. This removes WGTools, its services/state/backups, all WireGuard interfaces/configs on the host, WGTools Relay-home transports, WireGuard packages and related WGTools files.
 
 ```bash
 sudo bash <<'EOF'
@@ -247,6 +257,13 @@ for service in /etc/systemd/system/wgtools-relay-home-*.service; do
   [ -e "$service" ] || continue
   systemctl disable --now "$(basename "$service")" 2>/dev/null || true
   rm -f "$service"
+done
+
+for conf in /etc/wireguard/*.conf; do
+  [ -e "$conf" ] || continue
+  iface="$(basename "$conf" .conf)"
+  systemctl disable --now "wg-quick@${iface}.service" 2>/dev/null || true
+  wg-quick down "$iface" 2>/dev/null || true
 done
 
 for unit in $(systemctl list-unit-files --no-legend 'wg-quick@*.service' 2>/dev/null | awk '{print $1}'); do
@@ -277,9 +294,12 @@ sysctl --system >/dev/null 2>&1 || true
 EOF
 ```
 
-### Full purge of a VPS Relay host
+</details>
 
-> **Destructive for every WGTools controller using this VPS.** It deletes the Relay Agent and **all saved Relay tenants** from that VPS.
+<details>
+<summary><strong>3. Full purge of a dedicated VPS Relay host</strong></summary>
+
+> **Destructive for every WGTools controller using this VPS.** This removes the Relay Agent, all saved tenants/transports, Relay state, all WireGuard interfaces/configs on the dedicated VPS and WireGuard packages.
 
 ```bash
 sudo bash <<'EOF'
@@ -294,23 +314,22 @@ done
 systemctl disable --now wgtools-relay-agent.service 2>/dev/null || true
 rm -f /etc/systemd/system/wgtools-relay-agent.service
 
-for iface in $(ls /sys/class/net 2>/dev/null | grep '^wgrly' || true); do
-  ip link delete "$iface" 2>/dev/null || true
-done
+if command -v wg >/dev/null 2>&1; then
+  for iface in $(wg show interfaces 2>/dev/null || true); do
+    ip link delete "$iface" 2>/dev/null || true
+  done
+fi
 
 rm -rf /opt/wgtools-relay /var/lib/wgtools-relay
+rm -rf /etc/wireguard
+apt-get purge -y wireguard wireguard-tools || true
+apt-get autoremove -y --purge || true
 systemctl daemon-reload
 systemctl reset-failed
 EOF
 ```
 
-If the VPS is dedicated exclusively to WGTools Relay and you also want to remove WireGuard packages from it:
-
-```bash
-sudo apt-get purge -y wireguard wireguard-tools
-sudo apt-get autoremove -y --purge
-sudo rm -rf /etc/wireguard
-```
+</details>
 
 ## Security
 
