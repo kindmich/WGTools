@@ -10,6 +10,7 @@
   </div>
   <form id="setup-user-form" class="auth-form">
     <label><span>{{ tr('auth.username') }}</span><input id="auth-username" name="username" autocomplete="username" maxlength="64" required autofocus></label>
+    <label><span>{{ tr('auth.email') }}</span><input id="auth-email" name="email" type="email" autocomplete="email" maxlength="254"><small>{{ tr('auth.email_optional_help') }}</small></label>
     <label><span>{{ tr('auth.password') }}</span><input id="auth-password" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required></label>
     <label><span>{{ tr('auth.password_repeat') }}</span><input id="auth-password-repeat" type="password" autocomplete="new-password" minlength="8" maxlength="256" required></label>
     <p class="auth-hint">{{ tr('auth.setup_help') }}</p>

@@ -1,10 +1,10 @@
-# WGTools
+# WGTools — WireGuard Web UI & Server Management Panel
 
-WGTools is an open-source browser management panel for WireGuard servers on **Debian and Ubuntu**.
+**WGTools** is an open-source, self-hosted **WireGuard web UI and server management panel** for **Debian and Ubuntu**. It provides a browser-based WireGuard GUI for day-to-day administration without manually editing `wg-quick` configuration files for routine tasks.
 
-It combines WireGuard provisioning, multi-interface management, clients and site-to-site peers, routing/firewall policy, VPS Relay, monitoring, backups, scheduled access, Telegram administration and safe application updates in one self-hosted UI.
+WGTools combines WireGuard installation and multi-interface management, clients and Site-to-Site peers, routing/NAT/firewall policy, VPS Relay, multi-server Nodes, monitoring, backups, scheduled access, HTTPS, Telegram administration and safe application updates in one UI.
 
-> **Security note:** WGTools performs privileged network administration and its services run as `root`. The bundled web service uses HTTP on port `8341` by default. Keep it on a trusted LAN/VPN or place it behind an HTTPS reverse proxy. Do not expose `8341` directly to the public Internet.
+> **Security note:** WGTools performs privileged network administration and its services run as `root`. The bundled web service starts on HTTP port `8341` by default. For Internet-facing installations, enable **Settings → HTTPS** to obtain a Let’s Encrypt certificate and move WGTools directly to a selected HTTPS port and a private access path, or place `8341` behind your own reverse proxy. Do not expose plain HTTP `8341` directly to the public Internet.
 
 [Русская версия README](README.ru.md)
 
@@ -21,33 +21,51 @@ The installer and VPS Relay preflight expect the normal Debian/Ubuntu networking
 
 <br>
 
-### First user
+### Getting started
 
-![WGTools first-user setup](docs/screenshots/first-user.png)
+#### First-user setup
 
-### Dashboard and interface selector
+![WGTools WireGuard web UI first-user setup](docs/screenshots/first-user-setup.png)
 
-![WGTools dashboard](docs/screenshots/dashboard.png)
+### Dashboard and monitoring
 
-### Server and multiple WireGuard interfaces
+#### Dashboard with multiple WireGuard interfaces
 
-![WGTools server management](docs/screenshots/server.png)
+![WGTools WireGuard dashboard and interface selector](docs/screenshots/dashboard-interface-selector.png)
 
-### Clients
+### Server management
 
-![WGTools clients](docs/screenshots/clients.png)
+#### Multiple WireGuard interfaces
 
-### Create client
+![WGTools server manager with multiple WireGuard interfaces](docs/screenshots/server-multi-interface.png)
 
-![WGTools create client](docs/screenshots/create-client.png)
+### Clients and Site-to-Site
 
-### Settings, backups and restore
+#### Client list
 
-![WGTools settings and backups](docs/screenshots/settings-backup.png)
+![WGTools WireGuard clients and peer status](docs/screenshots/clients-list.png)
+
+#### Create a WireGuard client
+
+![WGTools create WireGuard client dialog](docs/screenshots/create-client.png)
+
+#### Create a Site-to-Site peer
+
+![WGTools create WireGuard Site-to-Site peer dialog](docs/screenshots/create-site-to-site.png)
+
+### Settings and CLI
+
+#### General settings
+
+![WGTools settings for theme language and status refresh](docs/screenshots/settings-general.png)
+
+#### Root management console
+
+![WGTools root CLI management console](docs/screenshots/wgtools-cli.png)
 
 </details>
 
-> Screenshots contain only test/example data. Never publish screenshots containing private keys, real client configuration QR codes or `.wgtbackup` contents.
+> Screenshots contain lab/example values. Never publish private keys, real client configuration QR codes, passwords, tokens or `.wgtbackup` contents.
 
 ## Highlights
 
@@ -73,9 +91,11 @@ The installer and VPS Relay preflight expect the normal Debian/Ubuntu networking
 ### Clients and site-to-site peers
 
 - Normal WireGuard clients and site-to-site peers.
+- Per-client VPN isolation from other WireGuard pool addresses without blocking access to the server itself, LAN, Site-to-site destinations or Internet allowed by the other policies.
 - Automatic free VPN-address suggestion.
 - Generated `.conf` files and QR codes for WGTools-managed clients.
-- Optional PresharedKey (PSK), including safe PSK rotation.
+- Optional PresharedKey (PSK).
+- One safe **Rotate keys** action regenerates PrivateKey/PublicKey and also regenerates PSK when PSK is enabled; address, routes, group/policies, expiration/schedule, isolation, last seen and accumulated traffic are preserved, and a new config/QR must be issued afterward.
 - PersistentKeepalive and DNS settings.
 - Route presets: full tunnel, full tunnel except protected local networks, VPN + local networks, VPN only and custom routes.
 - Per-client local-network exceptions and server-side access policy.
@@ -114,28 +134,59 @@ Relay features:
 - Adding the same VPS again can reconnect the existing tenant instead of creating another one.
 - Migration restore can rebuild the home side of a preserved Relay from the restored WGTools state.
 
+### WGTools Nodes
+
+WGTools installations can be linked through a hidden `wgnode0` Hub-and-Spoke WireGuard network. The HUB uses one Nodes port number for **UDP WireGuard** and **protected TCP pairing**; when the HUB is behind NAT, forward that port for both protocols.
+
+- Spoke setup needs only a node name, HUB `host:port`, one-time code and optional additional routed networks.
+- The one-time code pins the HUB Node-control certificate fingerprint before its secret is sent.
+- After pairing, topology, status, version and read-only remote-client data synchronize only through `wgnode0`, not through the WGTools web URL.
+- Local interface VPN pools and configured Site-to-Site peer remote networks are published automatically; Site-to-Site publication is based on configuration and does not disappear when that peer is offline.
+- Ordinary WireGuard clients of a remote Node can access locally published networks without return routes on each LAN router; WGTools applies narrow return-path NAT only to remote VPN client pools.
+- The optional panel URL is informational metadata for **Open panel** and may change independently without breaking Nodes.
+- Full `.wgtbackup` migration/restore preserves the HUB Node-control identity used by already-paired Spokes.
+
 ### Dashboard and monitoring
 
-- WireGuard state, selected-interface address/port, peer counts, handshakes and RX/TX.
+- WireGuard state, selected-interface address/port, peer counts and durable lifetime handshake/RX/TX statistics. Traffic counters survive WireGuard/host restarts and can be reset manually from the Dashboard.
 - CPU, memory and network-rate metrics.
 - Rolling 24-hour graphs with minimum/average/maximum summaries.
 - Search/filtering for peer lists.
 
-### Authentication and Telegram
+### Terminal console
 
-- First-run admin creation and local WGTools user management.
+Run `wgtools` as root to open the local boxed management menu. It shows the current panel URL/private HTTPS path plus WGTools, WireGuard, Nodes, Telegram, timers and local Relay Agent status, and provides panel controls, WireGuard status/start/stop/restart actions, logs, HTTP rescue and two clearly separated removal paths: a soft uninstall that preserves WireGuard/reusable data and a destructive FULL CLEANUP.
+
+### HTTPS
+
+- Optional built-in HTTPS without Nginx/Caddy/Traefik: WGTools can serve TLS directly with Uvicorn on a user-selected TCP port (`443` by default).
+- Let’s Encrypt certificates can be requested for a domain or a public IP address. IP certificates use Let’s Encrypt’s short-lived profile and therefore depend on automatic renewal.
+- Certificate issuance/renewal uses Certbot standalone validation, so TCP `80` must be reachable from the Internet while ACME validation runs.
+- WGTools checks local TCP `80` plus the selected HTTPS port before issuance/enabling and never stops or replaces an unrelated web server.
+- Automatic renewal is enabled with a dedicated systemd timer while built-in HTTPS is active; successful renewal reloads WGTools.
+- Built-in HTTPS requires an administrator-defined panel path such as `/MyPrivateWGToolsPath/`. Requests outside that prefix receive `404`; authentication is still required normally inside the path.
+- Settings shows the `fullchain.pem` and `privkey.pem` paths with copy buttons so the same certificate files can be referenced by other software on the host.
+- Built-in HTTPS can be disabled to return WGTools to its normal HTTP port when a user prefers NPM, Caddy, Traefik or another reverse proxy.
+
+### Authentication, mail and Telegram
+
+- First-run admin creation and local WGTools user management with optional per-user e-mail addresses.
+- Optional SMTP password recovery with STARTTLS/TLS/plain SMTP support, a one-time 6-digit code valid for 15 minutes, request/attempt limits, and identical public responses that do not reveal whether an account exists. Password changes invalidate older sessions for that user.
+- Administrators can send a reset code directly from Settings → Users; SMTP configuration and test delivery live under Settings → Mail.
 - Passwords stored as salted PBKDF2-HMAC-SHA256 hashes.
 - Optional Telegram Bot with an allow-list of numeric Telegram user IDs.
-- Telegram status, interface selection, client creation/removal, config/QR re-issue and WireGuard service controls.
+- Telegram status, interface selection, client creation/removal and config/QR re-issue. WireGuard Start/Restart/Stop controls are grouped under a dedicated **Server** item beside **Interface**. Navigation is step-oriented: after sending a config/QR, the refreshed client picker is placed below the files, and nested confirmations return to their parent list. Cyrillic client names receive readable transliterated `.conf` filenames instead of the generic fallback.
 
 ### Audit
 
 - **Settings → Audit** opens a searchable audit journal with timestamp, actor, action, object and result.
 - Web changes record the local WGTools username. Telegram state-changing actions record `@username` when available and always include the numeric Telegram user ID.
-- Telegram client create/delete and WireGuard Start/Stop/Restart actions are audited; meaningful failures and denied mutating attempts are recorded without logging menu navigation or read-only status views.
+- Telegram client create/delete, explicit config/QR re-issue and WireGuard Start/Stop/Restart actions are audited; meaningful failures and denied mutating attempts are recorded without logging ordinary menu navigation or read-only status views.
 - WireGuard client connection history records client name, time and endpoint IP when a client connects after a meaningful offline gap or its endpoint IP changes.
+- The last successful client handshake is kept as durable last-seen state, so restarting the host or WireGuard interface does not turn a previously connected client into `Never`.
+- Application updates audit the safety `.wgtbackup`, successful completion, useful failures and automatic rollback results.
 - Audit retention is 30 days with a 10,000-row safety cap.
-- Passwords, WireGuard private keys, PSKs, Telegram Bot tokens, Relay `control_token`, SSH credentials, full client configs and QR contents are redacted or never written.
+- Passwords, reset codes, WireGuard private keys, PSKs, Telegram Bot tokens, SMTP passwords, Relay `control_token`, SSH credentials, full client configs and QR contents are redacted or never written.
 
 ### Backups and disaster recovery
 
@@ -147,16 +198,18 @@ WGTools has two backup layers:
 A full `.wgtbackup` can include:
 
 - all detected WireGuard interface configs and their running/stopped state;
-- WGTools SQLite database with users, preferences and VPS Relay records;
+- WGTools SQLite database with users/e-mail addresses, preferences, SMTP settings and VPS Relay records;
 - managed client metadata, client private keys and PSKs;
 - client groups, schedules/expiration state and interface display-name metadata;
-- Telegram configuration/token when configured;
+- Telegram configuration/token and SMTP credentials when configured;
 - forwarding sysctl state;
 - Relay controller/tenant identity, management token and home transport key needed to reconnect a preserved remote Relay tenant.
 
 The remote VPS filesystem itself is not copied into `.wgtbackup`; for transparent Relay disaster recovery, the Relay Agent/tenant must still exist on that VPS.
 
-> `.wgtbackup` files contain secrets. Protect them like passwords or private SSH keys and never attach one to a public issue.
+> Let’s Encrypt certificate lineages under `/etc/letsencrypt` are host-level files and are not copied into `.wgtbackup`. After migrating WGTools to another host, request the built-in HTTPS certificate again. A normal WGTools uninstall intentionally leaves `/etc/letsencrypt` untouched so an existing certificate can still be used by other software.
+
+> `.wgtbackup` files contain secrets, including saved SMTP credentials when configured. Protect them like passwords or private SSH keys and never attach one to a public issue.
 
 ### Updates
 
@@ -198,7 +251,7 @@ sudo ./scripts/install.sh
 To install a specific public release:
 
 ```bash
-git checkout v0.20.2
+git checkout v0.30.0
 sudo ./scripts/install.sh
 ```
 
@@ -231,105 +284,14 @@ See [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md).
 
 ## Uninstall and complete cleanup
 
-### 1. Safe WGTools-only uninstall
+Removal is built into the root `wgtools` console, so routine uninstall/cleanup does not require copying shell commands from the documentation.
 
-This command stays intentionally simple and visible. It removes the web application/services but preserves WireGuard and `/var/lib/wgtools` so the server configuration and WGTools state can be reused:
+The CLI provides two deliberately separate actions:
 
-```bash
-sudo /opt/wgtools/scripts/uninstall.sh
-```
+- **Uninstall WGTools** — removes the panel, services, CLI and internal Nodes/local Relay-home transports while preserving normal WireGuard and reusable WGTools state for reinstall/recovery.
+- **FULL CLEANUP** — destructive cleanup for a dedicated host. It removes WGTools state/backups, Nodes, local Relay state, WireGuard interfaces/configuration and WireGuard packages. It requires typing `DELETE ALL` before execution. Remote Relay VPS hosts are never contacted automatically.
 
-<details>
-<summary><strong>2. Full purge of a dedicated WGTools + WireGuard host</strong></summary>
-
-> **Destructive.** Use only on a host dedicated to WGTools. This removes WGTools, its services/state/backups, all WireGuard interfaces/configs on the host, WGTools Relay-home transports, WireGuard packages and related WGTools files.
-
-```bash
-sudo bash <<'EOF'
-set -e
-
-systemctl disable --now wgtools-expiry.timer 2>/dev/null || true
-systemctl disable --now wgtools-expiry.service 2>/dev/null || true
-systemctl disable --now wgtools-telegram.service 2>/dev/null || true
-systemctl disable --now wgtools.service 2>/dev/null || true
-
-for service in /etc/systemd/system/wgtools-relay-home-*.service; do
-  [ -e "$service" ] || continue
-  systemctl disable --now "$(basename "$service")" 2>/dev/null || true
-  rm -f "$service"
-done
-
-for conf in /etc/wireguard/*.conf; do
-  [ -e "$conf" ] || continue
-  iface="$(basename "$conf" .conf)"
-  systemctl disable --now "wg-quick@${iface}.service" 2>/dev/null || true
-  wg-quick down "$iface" 2>/dev/null || true
-done
-
-for unit in $(systemctl list-unit-files --no-legend 'wg-quick@*.service' 2>/dev/null | awk '{print $1}'); do
-  systemctl disable --now "$unit" 2>/dev/null || true
-done
-
-if command -v wg >/dev/null 2>&1; then
-  for iface in $(wg show interfaces 2>/dev/null || true); do
-    ip link delete "$iface" 2>/dev/null || true
-  done
-fi
-
-rm -f /etc/systemd/system/wgtools.service \
-      /etc/systemd/system/wgtools-telegram.service \
-      /etc/systemd/system/wgtools-expiry.service \
-      /etc/systemd/system/wgtools-expiry.timer \
-      /etc/sudoers.d/wgtools \
-      /usr/local/libexec/wgtools-helper
-rm -rf /opt/wgtools /etc/wgtools /var/lib/wgtools
-rm -rf /etc/wireguard
-rm -f /etc/sysctl.d/99-wgtools-wireguard.conf
-
-apt-get purge -y wireguard wireguard-tools || true
-apt-get autoremove -y --purge || true
-systemctl daemon-reload
-systemctl reset-failed
-sysctl --system >/dev/null 2>&1 || true
-EOF
-```
-
-</details>
-
-<details>
-<summary><strong>3. Full purge of a dedicated VPS Relay host</strong></summary>
-
-> **Destructive for every WGTools controller using this VPS.** This removes the Relay Agent, all saved tenants/transports, Relay state, all WireGuard interfaces/configs on the dedicated VPS and WireGuard packages.
-
-```bash
-sudo bash <<'EOF'
-set -e
-
-for service in /etc/systemd/system/wgtools-relay-transport-*.service; do
-  [ -e "$service" ] || continue
-  systemctl disable --now "$(basename "$service")" 2>/dev/null || true
-  rm -f "$service"
-done
-
-systemctl disable --now wgtools-relay-agent.service 2>/dev/null || true
-rm -f /etc/systemd/system/wgtools-relay-agent.service
-
-if command -v wg >/dev/null 2>&1; then
-  for iface in $(wg show interfaces 2>/dev/null || true); do
-    ip link delete "$iface" 2>/dev/null || true
-  done
-fi
-
-rm -rf /opt/wgtools-relay /var/lib/wgtools-relay
-rm -rf /etc/wireguard
-apt-get purge -y wireguard wireguard-tools || true
-apt-get autoremove -y --purge || true
-systemctl daemon-reload
-systemctl reset-failed
-EOF
-```
-
-</details>
+Run the local management console as `root` with `wgtools` and choose the required removal action from the **Removal** section.
 
 ## Security
 

@@ -1,4 +1,15 @@
 (() => {
+  const basePath = String(document.body.dataset.basePath || '').replace(/\/$/, '');
+  const appUrl = path => {
+    const value = String(path || '/');
+    if (!value.startsWith('/') || value.startsWith('//')) return value;
+    return `${basePath}${value}` || '/';
+  };
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    if (typeof input === 'string' && input.startsWith('/') && !input.startsWith('//')) input = appUrl(input);
+    return nativeFetch(input, init);
+  };
   const page = document.body.dataset.page;
   const refreshSeconds = Number(document.body.dataset.refresh || '5');
   const threshold = Number(document.body.dataset.onlineThreshold || '180');
@@ -6,6 +17,8 @@
   let interfacesData = {interfaces:[], suggested:null};
   let timer = null;
   let historyTimer = null;
+  let dashboardDiagnosticsTimer = null;
+  let serverDiagnosticsTimer = null;
   let tooltipTimer = null;
   let tooltipOwner = null;
 
@@ -161,10 +174,11 @@
     return t('common.stopped','Stopped');
   }
 
+  function snapshotView(){ return page==='dashboard'?'dashboard':page==='clients'?'clients':page==='server'?'server':'full'; }
   async function fetchSnapshot(showToast=false){
     try{
-      const r=await fetch('/api/snapshot',{cache:'no-store'}); const data=await r.json(); if(!r.ok) throw new Error(data.error||'Server error');
-      snapshot=data; renderHeader(data); renderCurrent(); if(showToast) toast(t('common.updated','Updated'));
+      const r=await fetch(`/api/snapshot?view=${encodeURIComponent(snapshotView())}`,{cache:'no-store'}); const data=await r.json(); if(!r.ok) throw new Error(data.error||'Server error');
+      snapshot=data; renderHeader(data); renderCurrent(); if(page==='server'&&activeServerTab==='nodes')loadNodes(false); if(showToast) toast(t('common.updated','Updated'));
     }catch(e){ renderHeader({running:false,error:e.message}); if(showToast) toast(e.message); }
   }
   function renderHeader(data){
@@ -185,7 +199,8 @@
     $('wg-address').textContent=`${t('server.address','Address')}: ${d.config?.interface?.address||'—'}`;
     $('wg-port').textContent=`${t('server.listen_port','Listen port')}: ${d.listen_port||d.config?.interface?.listen_port||'—'}`;
     $('peer-online').textContent=on.length; $('peer-total').textContent=peers.length; $('peer-s2s').textContent=s2s.length;
-    $('rx-total').textContent=fmtBytes(peers.reduce((a,p)=>a+Number(p.rx_bytes||0),0)); $('tx-total').textContent=fmtBytes(peers.reduce((a,p)=>a+Number(p.tx_bytes||0),0));
+    const traffic=d.traffic_totals||{};
+    $('rx-total').textContent=fmtBytes(traffic.rx_bytes ?? peers.reduce((a,p)=>a+Number(p.rx_bytes||0),0)); $('tx-total').textContent=fmtBytes(traffic.tx_bytes ?? peers.reduce((a,p)=>a+Number(p.tx_bytes||0),0));
     $('forwarding-icon').textContent=d.system?.ip_forwarding?'✓':'✕'; $('forwarding-icon').className=healthClass(d.system?.ip_forwarding);
     $('nat-icon').textContent=d.config?.detected?.nat_enabled?'✓':'✕'; $('nat-icon').className=healthClass(d.config?.detected?.nat_enabled);
     $('table-icon').textContent=d.config?.detected?.policy_table?'✓':'○'; $('table-icon').className=d.config?.detected?.policy_table?'health-ok':'health-warn'; $('policy-table').textContent=d.config?.detected?.policy_table||'—';
@@ -210,7 +225,33 @@
     }):peers;
     if(!peers.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('clients.no_peers','No peers found'))}</td></tr>`;} else if(!visiblePeers.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('dashboard.quick_search_empty','No peers match the search'))}</td></tr>`;} else body.innerHTML=visiblePeers.map(p=>`<tr><td><div class="peer-name">${esc(p.name||'Unnamed')}</div>${online(p)&&p.endpoint?`<div class="subtle mono">Endpoint: ${esc(p.endpoint)}</div>`:''}</td><td class="mono">${esc(p.vpn_address||'—')}</td><td>${esc(typeOf(p))}</td><td>${statusHtml(p)}</td><td>${esc(ago(p.latest_handshake))}</td><td>${fmtBytes(p.rx_bytes)}</td><td>${fmtBytes(p.tx_bytes)}</td></tr>`).join('');
     $('last-update').textContent=new Date().toLocaleTimeString();
-    const checks=d.diagnostics||[]; $('diagnostic-strip').innerHTML=checks.slice(0,6).map(c=>`<div class="diag-chip"><span class="${c.ok?'health-ok':'health-bad'}">${c.ok?'✓':'✕'}</span><span>${esc(c.label)}</span></div>`).join('');
+    if(Array.isArray(d.diagnostics)) renderDashboardDiagnostics(d.diagnostics);
+  }
+  function renderDashboardDiagnostics(checks){
+    const strip=$('diagnostic-strip');if(!strip)return;
+    strip.innerHTML=(checks||[]).slice(0,6).map(c=>`<div class="diag-chip"><span class="${c.ok?'health-ok':'health-bad'}">${c.ok?'✓':'✕'}</span><span>${esc(c.label)}</span></div>`).join('');
+  }
+  async function loadDashboardDiagnostics(){
+    if(page!=='dashboard')return;
+    try{const r=await fetch('/api/diagnostics',{cache:'no-store'});const d=await r.json();if(r.ok)renderDashboardDiagnostics(d.diagnostics||[]);}catch(_){}
+  }
+  async function loadServerDiagnostics(){
+    if(page!=='server'||!$('diagnostics-list'))return;
+    try{const r=await fetch('/api/diagnostics',{cache:'no-store'});const d=await r.json();if(r.ok)renderDiagnostics(d.diagnostics||[]);}catch(_){}
+  }
+
+  async function resetTraffic(){
+    const button=$('traffic-reset-button');
+    if(!confirm(t('dashboard.traffic_reset_confirm','Reset accumulated WireGuard traffic counters for this interface? Client counters will also restart from zero.')))return;
+    if(button)button.disabled=true;
+    try{
+      const r=await fetch('/api/traffic/reset',{method:'POST',headers:{'Content-Type':'application/json'}});
+      const d=await r.json();
+      if(!r.ok)throw new Error(d.error||t('dashboard.traffic_reset_failed','Could not reset traffic counters'));
+      await fetchSnapshot(false);
+      toast(t('dashboard.traffic_reset_done','Traffic counters reset'));
+    }catch(e){toast(e.message,5000);}
+    finally{if(button)button.disabled=false;}
   }
 
   function metricHistoryPath(history,key,{min=0,max=null}={}){
@@ -294,7 +335,7 @@
 
   function activateServerTab(name){
     if(page!=='server')return;
-    const allowed=['interface','routing','vps','config'];
+    const allowed=['interface','routing','nodes','vps','config'];
     activeServerTab=allowed.includes(name)?name:'interface';
     document.querySelectorAll('[data-server-tab]').forEach(button=>{
       const active=button.dataset.serverTab===activeServerTab;
@@ -306,6 +347,7 @@
     try{sessionStorage.setItem('wgtools.server.tab',activeServerTab);}catch(_){}
     updateServerTabActions();
     if(activeServerTab==='vps')loadVpsList();
+    if(activeServerTab==='nodes')loadNodes();
   }
 
   function bindServerTabs(){
@@ -322,6 +364,275 @@
     });
     let remembered='interface';try{remembered=sessionStorage.getItem('wgtools.server.tab')||'interface';}catch(_){}
     activateServerTab(remembered);
+  }
+
+  let nodesData = null;
+
+  function currentPanelUrl(){
+    const path=basePath?`${basePath}/`:'/';
+    return `${location.origin}${path}`;
+  }
+
+  function nodeNetworks(node){
+    return (node?.exports||[]).map(x=>typeof x==='string'?x:x?.network).filter(Boolean);
+  }
+
+  function availableNodeNetworks(){
+    return (nodesData?.available_networks||[]).map(x=>typeof x==='string'?x:x?.network).filter(Boolean);
+  }
+
+  function detectedNodeNetworks(){
+    return (nodesData?.detected_networks||[]).map(x=>typeof x==='string'?x:x?.network).filter(Boolean);
+  }
+
+  function nodeNetworkChangeMessage(changes){
+    if(!changes?.changed)return '';
+    const added=(changes.added||[]).join(', ')||'—';
+    const removed=(changes.removed||[]).join(', ')||'—';
+    return t('nodes.networks_changed','Detected local networks changed after the published list was last saved. New: {added}. No longer detected: {removed}. Review the published networks.')
+      .replace('{added}',added).replace('{removed}',removed);
+  }
+
+  function nodeVpnPoolMismatchMessage(mismatch){
+    if(!mismatch?.changed)return '';
+    const oldPools=(mismatch.published_old||[]).join(', ')||'—';
+    const currentPools=(mismatch.current_vpn||[]).join(', ')||'—';
+    return t('nodes.vpn_pool_mismatch','VPN pool changed: Nodes still publishes {old}, while the current WireGuard VPN pool is {current}. Open Node settings and update the published networks.')
+      .replace('{old}',oldPools).replace('{current}',currentPools);
+  }
+
+  function nodeReviewMessage(data){
+    const vpn=nodeVpnPoolMismatchMessage(data?.vpn_pool_mismatch);
+    if(vpn)return vpn;
+    return nodeNetworkChangeMessage(data?.network_changes);
+  }
+
+  function nodeApiErrorMessage(data,fallback){
+    if(data?.error_code==='network_conflict'){
+      const conflicts=(data.conflicts||[]).map(item=>{
+        const left=item?.network||'—', right=item?.owner_network||'—';
+        const owner=item?.owner_type==='transport'?t('nodes.transport_network','Node transport network'):(item?.owner_name||'WGTools');
+        return `${left} ↔ ${right} (${owner})`;
+      }).filter(Boolean).join('; ');
+      return t('nodes.network_conflict_error','Published networks conflict with another Node or the Nodes transport network: {conflicts}. Remove or change the conflicting network.')
+        .replace('{conflicts}',conflicts||data.error||'—');
+    }
+    return data?.error||fallback;
+  }
+
+  function nodeModeText(mode){
+    if(mode==='hub')return t('nodes.mode_hub','HUB');
+    if(mode==='spoke')return t('nodes.mode_spoke','Connected to HUB');
+    return t('nodes.mode_none','Not configured');
+  }
+
+  function renderNodes(data){
+    nodesData=data||{mode:'none',nodes:[]};
+    const mode=nodesData.mode||'none';
+    const configured=mode==='hub'||mode==='spoke';
+    setHidden('nodes-enable-hub-button',configured);
+    setHidden('nodes-connect-button',configured);
+    setHidden('nodes-settings-button',!configured);
+    setHidden('nodes-disable-button',!configured);
+    setHidden('nodes-sync-button',mode!=='spoke');
+    setHidden('nodes-join-card',mode!=='hub');
+    setHidden('nodes-list-card',!configured);
+
+    const status=$('nodes-status');
+    if(status){
+      if(!configured){
+        status.innerHTML=`<div class="nodes-empty"><b>${esc(t('nodes.not_configured','WGTools Nodes is not configured'))}</b><p>${esc(t('nodes.not_configured_help','Enable HUB on this panel or connect it to an existing WGTools HUB.'))}</p></div>`;
+      }else{
+        const local=nodesData.local||{}, hub=nodesData.hub||{};
+        const exports=nodeNetworks(local);
+        const service=nodesData.service_active;
+        const role=mode==='hub'?t('nodes.mode_hub','HUB'):t('nodes.mode_spoke','Spoke');
+        const endpoint=mode==='hub'?`TCP/UDP :${hub.endpoint_port||'—'}`:(hub.endpoint_host?`${hub.endpoint_host}:${hub.endpoint_port||'—'}`:'—');
+        const sync=mode==='spoke'?(nodesData.last_sync?ago(nodesData.last_sync):t('common.never','Never')):'—';
+        const nodeError=nodesData.last_error||nodesData.control_error||'';
+        const error=nodeError?`<div class="inline-note danger">${esc(nodeError)}</div>`:'';
+        const networkChange=nodeReviewMessage(nodesData);
+        const networkReview=networkChange?` <span class="badge warn nodes-review-badge">${esc(t('nodes.review_networks','Review networks'))}</span>`:'';
+        const networkWarning=networkChange?`<div class="inline-note warn-note nodes-network-warning">${esc(networkChange)}</div>`:'';
+        status.classList.toggle('nodes-network-drift',Boolean(networkChange));
+        status.innerHTML=`<dl class="kv-list compact nodes-summary"><div><dt>${esc(t('nodes.role','Role'))}</dt><dd><span class="badge ${service?'ok':'warn'}">${esc(role)}</span></dd></div><div><dt>${esc(t('nodes.tunnel','Node tunnel'))}</dt><dd>${service?esc(t('common.running','Running')):esc(t('common.stopped','Stopped'))} · <span class="mono">${esc(nodesData.interface||'wgnode0')}</span></dd></div><div><dt>${esc(t('nodes.node_name','Node name'))}</dt><dd>${esc(local.name||'—')}</dd></div><div><dt>${esc(t('nodes.node_ip','Node IP'))}</dt><dd class="mono">${esc(local.transport_ip||nodesData.hub?.transport_ip||'—')}</dd></div><div><dt>${esc(t('nodes.endpoint','HUB endpoint'))}</dt><dd class="mono">${esc(endpoint)}</dd></div><div><dt>${esc(t('nodes.published_networks','Published networks'))}${networkReview}</dt><dd class="mono wrap">${esc(exports.join(', ')||'—')}</dd></div>${mode==='spoke'?`<div><dt>${esc(t('nodes.last_sync','Last sync'))}</dt><dd>${esc(sync)}</dd></div>`:''}</dl>${networkWarning}${error}`;
+      }
+    }
+
+    const list=$('nodes-list');
+    if(list&&configured){
+      const nodes=nodesData.nodes||[];
+      if(!nodes.length){list.innerHTML=`<div class="empty">${esc(mode==='hub'?t('nodes.no_nodes_hub','No nodes are connected yet. Create a connection code and use it on another WGTools panel.'):t('nodes.no_nodes_spoke','No remote node information has been received yet.'))}</div>`;return;}
+      list.innerHTML=nodes.map(node=>{
+        const networks=nodeNetworks(node);
+        const conflicts=node.conflicts||[];
+        const status=node.online?t('common.online','Online'):t('common.offline','Offline');
+        const panel=node.panel_url?`<button class="btn small" type="button" data-node-open="${esc(node.node_id)}">${esc(t('nodes.open_panel','Open panel'))}</button>`:'';
+        const remove=mode==='hub'?`<button class="btn small danger" type="button" data-node-remove="${esc(node.node_id)}">${esc(t('common.delete','Delete'))}</button>`:'';
+        const conflictBadge=conflicts.length?`<span class="badge warn">${esc(t('nodes.route_conflict','Route conflict'))}</span>`:'';
+        return `<div class="vps-row node-row"><span class="status-dot ${node.online?'online':'offline'}"></span><div class="vps-row-main"><div class="vps-row-title"><b>${esc(node.name||'WGTools')}</b><span class="badge ${node.online?'ok':''}">${esc(status)}</span>${conflictBadge}</div><div class="vps-row-meta"><span class="mono">${esc(node.transport_ip||'—')}</span><span>WGTools v${esc(node.version||'—')}</span><span>${esc(t('nodes.clients_short','Clients'))}: ${esc(node.online_clients||0)}/${esc(node.client_count||0)}</span><span class="mono">${esc(networks.join(', ')||t('nodes.no_published_networks','No published networks'))}</span></div></div><div class="vps-row-side"><button class="btn small" type="button" data-node-details="${esc(node.node_id)}">${esc(t('nodes.details','Details'))}</button>${panel}${remove}</div></div>`;
+      }).join('');
+    }
+  }
+
+  async function loadNodes(showToast=false){
+    if(page!=='server'||!$('nodes-status'))return;
+    try{
+      const r=await fetch('/api/nodes',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||t('nodes.load_failed','Could not load WGTools Nodes'));
+      renderNodes(d);if(showToast)toast(t('common.updated','Updated'));
+    }catch(e){operationStatus('nodes-operation-status',e.message,'error');}
+  }
+
+  function openNodeHubModal(){
+    $('node-hub-name').value=nodesData?.local?.name||location.hostname||'WGTools HUB';
+    $('node-hub-port').value='51950';$('node-hub-network').value='10.254.240.0/24';
+    $('node-hub-extra').value=availableNodeNetworks().join('\n');operationStatus('node-hub-status','');modalShow('node-hub-modal',true);
+  }
+
+  async function enableNodeHub(event){
+    event.preventDefault();const button=$('node-hub-save');if(!button)return;
+    const payload={node_name:$('node-hub-name').value.trim(),listen_port:Number($('node-hub-port').value||51950),transport_network:$('node-hub-network').value.trim(),published_networks:splitList($('node-hub-extra').value)};
+    if(!confirm(t('nodes.enable_hub_confirm','Enable WGTools HUB and create the internal Node WireGuard tunnel?')))return;
+    button.disabled=true;operationStatus('node-hub-status',t('nodes.applying','Configuring the WGTools Node tunnel…'),'working');
+    try{const r=await fetch('/api/nodes/hub/enable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(nodeApiErrorMessage(d,t('nodes.enable_failed','Could not enable HUB')));renderNodes(d);modalShow('node-hub-modal',false);toast(t('nodes.hub_enabled','WGTools HUB enabled'));}catch(e){operationStatus('node-hub-status',e.message,'error');}finally{button.disabled=false;}
+  }
+
+  function openNodeConnectModal(){
+    $('node-connect-name').value=location.hostname||'WGTools Node';$('node-connect-hub-endpoint').value='';$('node-connect-code').value='';$('node-connect-extra').value=availableNodeNetworks().join('\n');operationStatus('node-connect-status','');modalShow('node-connect-modal',true);
+  }
+
+  async function connectNode(event){
+    event.preventDefault();const button=$('node-connect-save');if(!button)return;
+    const payload={node_name:$('node-connect-name').value.trim(),hub_endpoint:$('node-connect-hub-endpoint').value.trim(),join_code:$('node-connect-code').value.trim(),published_networks:splitList($('node-connect-extra').value)};
+    button.disabled=true;operationStatus('node-connect-status',t('nodes.connecting','Pairing panels and creating the protected Node tunnel…'),'working');
+    try{const r=await fetch('/api/nodes/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(nodeApiErrorMessage(d,t('nodes.connect_failed','Could not connect to HUB')));renderNodes(d);modalShow('node-connect-modal',false);toast(t('nodes.connected','Connected to WGTools HUB'));}catch(e){operationStatus('node-connect-status',e.message,'error');}finally{button.disabled=false;}
+  }
+
+  function openNodeSettings(){
+    const local=nodesData?.local||{};
+    const selected=(nodesData?.published_networks||nodeNetworks(local));
+    $('node-settings-name').value=local.name||'';$('node-settings-panel-url').value=local.panel_url||currentPanelUrl();$('node-settings-extra').value=selected.join('\n');
+    const detected=$('node-settings-available');if(detected){const available=detectedNodeNetworks();detected.textContent=available.length?t('nodes.available_networks_help','Currently detected: {networks}').replace('{networks}',available.join(', ')):t('nodes.available_networks_none','No additional local networks detected.');}
+    const changed=$('node-settings-network-change'),changeText=nodeReviewMessage(nodesData);if(changed){changed.textContent=changeText;setHidden('node-settings-network-change',!changeText);}
+    $('node-settings-extra')?.classList.toggle('network-drift-field',Boolean(changeText));
+    operationStatus('node-settings-status','');modalShow('node-settings-modal',true);
+  }
+
+  async function saveNodeSettings(event){
+    event.preventDefault();const button=$('node-settings-save');if(!button)return;
+    const payload={node_name:$('node-settings-name').value.trim(),panel_url:$('node-settings-panel-url').value.trim(),published_networks:splitList($('node-settings-extra').value)};
+    button.disabled=true;operationStatus('node-settings-status',t('nodes.applying','Applying Node settings…'),'working');
+    try{const r=await fetch('/api/nodes/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(nodeApiErrorMessage(d,t('nodes.settings_failed','Could not save Node settings')));renderNodes(d);modalShow('node-settings-modal',false);toast(t('nodes.settings_saved','Node settings saved'));}catch(e){operationStatus('node-settings-status',e.message,'error');}finally{button.disabled=false;}
+  }
+
+  async function createNodeCode(){
+    const button=$('nodes-create-code-button');if(button)button.disabled=true;
+    try{const r=await fetch('/api/nodes/hub/code',{method:'POST'});const d=await r.json();if(!r.ok)throw new Error(d.error||t('nodes.code_failed','Could not create connection code'));$('nodes-join-code').value=d.code||'';setHidden('nodes-code-row',false);$('nodes-code-expiry').textContent=d.expires_at?t('nodes.code_expires','One-time code. Valid until {time}.').replace('{time}',new Date(Number(d.expires_at)*1000).toLocaleTimeString()):'';}catch(e){toast(e.message,5000);}finally{if(button)button.disabled=false;}
+  }
+
+  async function copyNodeCode(){
+    const field=$('nodes-join-code'),value=field?.value||'';if(!value)return;
+    try{
+      if(navigator.clipboard?.writeText&&window.isSecureContext){await navigator.clipboard.writeText(value);}
+      else{
+        field.focus();field.select();field.setSelectionRange(0,value.length);
+        if(!document.execCommand('copy'))throw new Error('copy failed');
+        window.getSelection()?.removeAllRanges();
+      }
+      toast(t('nodes.code_copied','Connection code copied'));
+    }catch{
+      try{
+        field.focus();field.select();field.setSelectionRange(0,value.length);
+        if(!document.execCommand('copy'))throw new Error('copy failed');
+        window.getSelection()?.removeAllRanges();toast(t('nodes.code_copied','Connection code copied'));
+      }catch{toast(t('common.copy_failed','Could not copy'));}
+    }
+  }
+
+  function renderNodeDetails(node){
+    const title=$('node-details-title'),sub=$('node-details-subtitle'),body=$('node-details-body');if(!body)return;
+    if(title)title.textContent=node.name||t('nodes.details','Node details');if(sub)sub.textContent=`${node.online?t('common.online','Online'):t('common.offline','Offline')} · ${node.transport_ip||'—'} · WGTools v${node.version||'—'}`;
+    const exports=node.exports||[], clients=node.clients||[], conflicts=new Set(node.conflicts||[]);
+    const networkRows=exports.length?exports.map(item=>{const net=typeof item==='string'?item:item.network;const kind=typeof item==='string'?'':item.kind;return `<tr><td class="mono">${esc(net||'—')}</td><td>${esc(kind==='vpn'?t('nodes.network_vpn','VPN clients'):kind==='site_to_site'?t('nodes.network_site_to_site','Site-to-site network'):kind==='custom'?t('nodes.network_custom','Additional network'):kind||'—')}</td><td>${conflicts.has(net)?`<span class="badge warn">${esc(t('nodes.conflict','Conflict'))}</span>`:`<span class="badge ok">${esc(t('common.enabled','Enabled'))}</span>`}</td></tr>`;}).join(''):`<tr><td colspan="3" class="empty">${esc(t('nodes.no_published_networks','No published networks'))}</td></tr>`;
+    const clientRows=clients.length?clients.map(c=>`<tr data-node-client-row><td><span class="status-dot ${c.online?'online':'offline'}"></span> ${esc(c.name||'—')}</td><td class="mono">${esc(c.interface||'—')}</td><td class="mono">${esc(c.vpn_address||'—')}</td><td>${esc(c.type==='site_to_site'?t('clients.site_to_site','Site-to-site'):t('clients.client','Client'))}</td><td>${esc(c.last_seen?ago(c.last_seen):t('common.never','Never'))}</td></tr>`).join(''):`<tr><td colspan="5" class="empty">${esc(t('nodes.no_clients','No clients reported'))}</td></tr>`;
+    const searchEmpty=clients.length?`<tr id="node-details-client-search-empty" hidden><td colspan="5" class="empty">${esc(t('clients.quick_search_empty','No clients match the search'))}</td></tr>`:'';
+    const error=node.last_error?`<div class="inline-note danger">${esc(node.last_error)}</div>`:'';
+    body.innerHTML=`${error}<div class="setup-section-title">${esc(t('nodes.published_networks','Published networks'))}</div><div class="table-wrap"><table><thead><tr><th>${esc(t('server.network','Network'))}</th><th>${esc(t('common.type','Type'))}</th><th>${esc(t('common.status','Status'))}</th></tr></thead><tbody>${networkRows}</tbody></table></div><div class="node-clients-head"><div class="setup-section-title">${esc(t('nodes.remote_clients','Clients (read-only)'))}</div><div class="quick-search-wrap node-clients-search"><input id="node-details-client-search" class="quick-search-input" type="search" autocomplete="off" placeholder="${esc(t('clients.quick_search','Quick search'))}" aria-label="${esc(t('clients.quick_search','Quick search'))}"><button class="quick-search-clear" id="node-details-client-search-clear" type="button" aria-label="${esc(t('clients.quick_search_clear','Clear search'))}" data-tooltip="${esc(t('clients.quick_search_clear','Clear search'))}" hidden>×</button></div></div><div class="table-wrap"><table><thead><tr><th>${esc(t('clients.name','Name'))}</th><th>${esc(t('server.interface','Interface'))}</th><th>${esc(t('clients.vpn_address','VPN address'))}</th><th>${esc(t('common.type','Type'))}</th><th>${esc(t('clients.handshake','Handshake'))}</th></tr></thead><tbody>${clientRows}${searchEmpty}</tbody></table></div>`;
+    const search=$('node-details-client-search'),clear=$('node-details-client-search-clear'),empty=$('node-details-client-search-empty');
+    const applySearch=()=>{const query=String(search?.value||'').trim().toLocaleLowerCase();let visible=0;body.querySelectorAll('[data-node-client-row]').forEach(row=>{const show=!query||String(row.textContent||'').toLocaleLowerCase().includes(query);row.hidden=!show;if(show)visible+=1;});if(clear)clear.hidden=!query;if(empty)empty.hidden=!(query&&clients.length&&visible===0);};
+    search?.addEventListener('input',applySearch);search?.addEventListener('search',applySearch);clear?.addEventListener('click',()=>{if(!search)return;search.value='';applySearch();search.focus();});
+    modalShow('node-details-modal',true);
+  }
+
+  async function openNodeDetails(id){
+    try{const r=await fetch(`/api/nodes/${encodeURIComponent(id)}/details`,{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||t('nodes.details_failed','Could not load Node details'));renderNodeDetails(d.node||{});}catch(e){toast(e.message,5000);}
+  }
+
+  function openRemoteNodePanel(id){const node=(nodesData?.nodes||[]).find(x=>String(x.node_id)===String(id));if(node?.panel_url)window.open(node.panel_url,'_blank','noopener');}
+
+  async function removeNode(id){
+    const node=(nodesData?.nodes||[]).find(x=>String(x.node_id)===String(id));if(!confirm(t('nodes.remove_confirm','Remove node “{name}” from this HUB? Its Node tunnel access will be revoked.').replace('{name}',node?.name||id)))return;
+    try{const r=await fetch(`/api/nodes/${encodeURIComponent(id)}`,{method:'DELETE'});const d=await r.json();if(!r.ok)throw new Error(d.error||t('nodes.remove_failed','Could not remove Node'));renderNodes(d);toast(t('nodes.removed','Node removed'));}catch(e){toast(e.message,5000);}
+  }
+
+  async function disableNodes(){
+    const message=nodesData?.mode==='hub'?t('nodes.disable_hub_confirm','Disable HUB and disconnect all WGTools Nodes? The internal Node tunnel will be removed.'):t('nodes.disconnect_confirm','Disconnect this WGTools panel from its HUB and remove the internal Node tunnel?');if(!confirm(message))return;
+    try{const r=await fetch('/api/nodes/disable',{method:'POST'});const d=await r.json();if(!r.ok)throw new Error(d.error||t('nodes.disable_failed','Could not disable WGTools Nodes'));renderNodes(d);toast(t('nodes.disabled','WGTools Nodes disabled'));}catch(e){toast(e.message,5000);}
+  }
+
+  async function syncNodes(){const button=$('nodes-sync-button');if(button)button.disabled=true;try{const r=await fetch('/api/nodes/sync-now',{method:'POST'});const d=await r.json();if(!r.ok)throw new Error(nodeApiErrorMessage(d,t('nodes.sync_failed','Node synchronization failed')));await loadNodes();toast(t('nodes.synced','Node information synchronized'));}catch(e){toast(e.message,5000);}finally{if(button)button.disabled=false;}}
+
+  function bindNodes(){
+    if(page!=='server')return;
+    $('nodes-enable-hub-button')?.addEventListener('click',openNodeHubModal);$('node-hub-form')?.addEventListener('submit',enableNodeHub);
+    $('nodes-connect-button')?.addEventListener('click',openNodeConnectModal);$('node-connect-form')?.addEventListener('submit',connectNode);
+    $('nodes-settings-button')?.addEventListener('click',openNodeSettings);$('node-settings-form')?.addEventListener('submit',saveNodeSettings);
+    $('nodes-create-code-button')?.addEventListener('click',createNodeCode);$('nodes-copy-code-button')?.addEventListener('click',copyNodeCode);
+    $('nodes-refresh-button')?.addEventListener('click',()=>loadNodes(true));$('nodes-sync-button')?.addEventListener('click',syncNodes);$('nodes-disable-button')?.addEventListener('click',disableNodes);
+    $('nodes-list')?.addEventListener('click',e=>{const details=e.target.closest('[data-node-details]');if(details){openNodeDetails(details.dataset.nodeDetails);return;}const open=e.target.closest('[data-node-open]');if(open){openRemoteNodePanel(open.dataset.nodeOpen);return;}const remove=e.target.closest('[data-node-remove]');if(remove)removeNode(remove.dataset.nodeRemove);});
+  }
+
+  let activeSettingsTab = 'general';
+
+  function activateSettingsTab(name,{updateHash=true}={}){
+    if(page!=='settings')return;
+    const allowed=['general','backups','telegram','mail','https','users','about'];
+    activeSettingsTab=allowed.includes(name)?name:'general';
+    document.querySelectorAll('[data-settings-tab]').forEach(button=>{
+      const active=button.dataset.settingsTab===activeSettingsTab;
+      button.classList.toggle('active',active);
+      button.setAttribute('aria-selected',active?'true':'false');
+      button.tabIndex=active?0:-1;
+    });
+    document.querySelectorAll('[data-settings-tab-panel]').forEach(panel=>{panel.hidden=panel.dataset.settingsTabPanel!==activeSettingsTab;});
+    try{sessionStorage.setItem('wgtools.settings.tab',activeSettingsTab);}catch(_){}
+    if(updateHash){
+      try{history.replaceState(null,'',`${location.pathname}${location.search}#${activeSettingsTab}`);}catch(_){}
+    }
+  }
+
+  function bindSettingsTabs(){
+    if(page!=='settings')return;
+    const allowed=['general','backups','telegram','mail','https','users','about'];
+    document.querySelectorAll('[data-settings-tab]').forEach(button=>{
+      button.addEventListener('click',()=>activateSettingsTab(button.dataset.settingsTab));
+      button.addEventListener('keydown',event=>{
+        if(!['ArrowLeft','ArrowRight'].includes(event.key))return;
+        const buttons=[...document.querySelectorAll('[data-settings-tab]')].filter(x=>!x.hidden&&!x.disabled);
+        const index=buttons.indexOf(button);if(index<0||!buttons.length)return;
+        event.preventDefault();const next=buttons[(index+(event.key==='ArrowRight'?1:-1)+buttons.length)%buttons.length];
+        activateSettingsTab(next.dataset.settingsTab);next.focus();
+      });
+    });
+    let initial=String(location.hash||'').replace(/^#/,'');
+    if(!allowed.includes(initial)){
+      try{initial=sessionStorage.getItem('wgtools.settings.tab')||'general';}catch(_){initial='general';}
+    }
+    activateSettingsTab(initial,{updateHash:false});
+    window.addEventListener('hashchange',()=>{
+      const hash=String(location.hash||'').replace(/^#/,'');
+      if(allowed.includes(hash))activateSettingsTab(hash,{updateHash:false});
+    });
   }
 
   let vpsItems = [];
@@ -493,12 +804,12 @@
 
     if(configured){
       const i=d.config?.interface||{}, x=d.config?.detected||{};
-      $('interface-kv').innerHTML=[['Interface',d.interface], [t('server.address','Address'),i.address], [t('server.listen_port','Listen port'),i.listen_port||d.listen_port], [t('server.private_key','Private key'),i.private_key_set?t('server.private_hidden','Configured (hidden)'):t('server.not_set','Not set')], [t('server.save_config','SaveConfig'),i.save_config||'false']].map(([a,b])=>`<div><dt>${esc(a)}</dt><dd>${esc(b||'—')}</dd></div>`).join('');
+      $('interface-kv').innerHTML=[['Interface',d.interface], [t('server.address','Address'),i.address], [t('server.listen_port','Listen port'),i.listen_port||d.listen_port], [t('server.mtu','MTU'),i.mtu||t('server.mtu_auto','Auto')], [t('server.private_key','Private key'),i.private_key_set?t('server.private_hidden','Configured (hidden)'):t('server.not_set','Not set')], [t('server.save_config','SaveConfig'),i.save_config||'false']].map(([a,b])=>`<div><dt>${esc(a)}</dt><dd>${esc(b||'—')}</dd></div>`).join('');
       $('routing-kv').innerHTML=[[t('server.vpn_network','VPN network'),x.vpn_network],[t('server.policy_table','Policy table'),x.policy_table],[t('server.uplink','Uplink interface'),x.uplink_interface||d.system?.default_uplink],[t('server.gateway','Gateway'),x.gateway||d.system?.default_gateway],[t('server.local_network','Local network'),x.local_network||d.system?.local_network],[t('server.ip_forwarding','IPv4 forwarding'),d.system?.ip_forwarding?t('common.enabled','Enabled'):t('common.disabled','Disabled')]].map(([a,b])=>`<div><dt>${esc(a)}</dt><dd>${esc(b||'—')}</dd></div>`).join('');
       renderRoutes(d);
       renderFirewall(d);
     }
-    renderDiagnostics(d.diagnostics||[]);
+    if(Array.isArray(d.diagnostics)) renderDiagnostics(d.diagnostics);
     updateServerTabActions();
   }
 
@@ -634,7 +945,9 @@
     $('server-edit-display-name').value=(activeItem?.display_name&&activeItem.display_name!==snapshot.interface)?activeItem.display_name:'';
     $('server-edit-vpn-network').value=x.vpn_network||'';
     $('server-edit-address').value=i.address||'';
+    const serverAddress=$('server-edit-address');if(serverAddress)delete serverAddress.dataset.touched;
     $('server-edit-port').value=i.listen_port||snapshot.listen_port||51820;
+    $('server-edit-mtu').value=i.mtu||'';
     $('server-edit-uplink').value=x.uplink_interface||snapshot.system?.default_uplink||'';
     $('server-edit-local-network').value=x.local_network||snapshot.system?.local_network||'';
     const policy=Boolean(x.policy_table);
@@ -650,6 +963,31 @@
     modalShow('server-edit-modal',true);
   }
 
+  function syncServerEditAddress(){
+    const net=$('server-edit-vpn-network'),addr=$('server-edit-address');
+    if(!net||!addr||addr.dataset.touched)return;
+    const first=firstHostFromCidr(net.value);
+    if(first)addr.value=first;
+  }
+
+  function localizedServerError(message){
+    const raw=String(message||'');
+    const map=[
+      ['VPN network must be a valid IPv4 network such as 10.77.0.0/24','server.error_vpn_network_invalid','VPN-сеть должна быть корректной IPv4-сетью, например 10.0.0.0/24.'],
+      ['Only IPv4 VPN networks are supported in this version','server.error_vpn_ipv4_only','Поддерживаются только IPv4 VPN-сети.'],
+      ['VPN network must contain at least two usable addresses','server.error_vpn_network_too_small','VPN-сеть должна содержать как минимум два доступных адреса.'],
+      ['VPN network has no usable host addresses','server.error_vpn_network_no_hosts','В выбранной VPN-сети нет доступных адресов для сервера.'],
+      ['Server address must include a prefix, for example 10.77.0.1/24','server.error_server_address_prefix','VPN-адрес сервера должен содержать префикс, например 10.0.0.1/24.'],
+      ['Server address must belong to the selected VPN network and use the same prefix','server.error_server_address_network','VPN-адрес сервера должен принадлежать выбранному пулу VPN-адресов и использовать тот же префикс.'],
+      ['Server address cannot be the network or broadcast address','server.error_server_address_reserved','VPN-адрес сервера не может быть адресом сети или широковещательным адресом.'],
+      ['Listen port must be a number','server.error_listen_port_number','Порт WireGuard должен быть числом.'],
+      ['Listen port must be between 1 and 65535','server.error_listen_port_range','Порт WireGuard должен быть в диапазоне от 1 до 65535.'],
+      ['MTU must be a number','server.error_mtu_number','MTU должен быть числом.']
+    ];
+    for(const [needle,key,fallback] of map){if(raw.includes(needle))return t(key,fallback);}
+    return raw;
+  }
+
   async function applyServerSettings(event){
     event.preventDefault();
     const button=$('server-edit-save'); if(!button)return;
@@ -658,6 +996,7 @@
       vpn_network:$('server-edit-vpn-network').value.trim(),
       server_address:$('server-edit-address').value.trim(),
       listen_port:Number($('server-edit-port').value),
+      mtu:Number($('server-edit-mtu').value||0),
       uplink_interface:$('server-edit-uplink').value.trim(),
       gateway:policy?$('server-edit-gateway').value.trim():'',
       local_network:$('server-edit-local-network').value.trim(),
@@ -682,13 +1021,15 @@
       await fetchInterfaces(true);
       await fetchSnapshot(false);
       setTimeout(()=>modalShow('server-edit-modal',false),450);
-    }catch(e){operationStatus('server-edit-status',e.message,'error');toast(e.message);}finally{button.disabled=false;}
+    }catch(e){const message=localizedServerError(e.message);operationStatus('server-edit-status',message,'error');toast(message);}finally{button.disabled=false;}
   }
 
   function bindServerEditor(){
     $('edit-server-button')?.addEventListener('click',openServerEditor);
     $('server-edit-form')?.addEventListener('submit',applyServerSettings);
     $('server-edit-policy-enabled')?.addEventListener('change',e=>setPolicyFieldsEnabled(e.currentTarget.checked));
+    $('server-edit-vpn-network')?.addEventListener('input',syncServerEditAddress);
+    $('server-edit-address')?.addEventListener('input',e=>e.currentTarget.dataset.touched='1');
   }
 
   function renderDiagnostics(checks){ const el=$('diagnostics-list'); if(!el)return; el.innerHTML=checks.map(c=>`<div class="diag-row"><span class="${c.ok?'health-ok':'health-bad'}">${c.ok?'✓':'✕'}</span><b>${esc(c.label)}</b><span class="diag-detail">${esc(c.detail||'')}</span></div>`).join(''); }
@@ -745,7 +1086,7 @@
 
   function splitList(value){ return String(value||'').split(/[\n,]+/).map(x=>x.trim()).filter(Boolean); }
   function sameList(a,b){ const x=[...(a||[])].sort(), y=[...(b||[])].sort(); return x.length===y.length && x.every((v,i)=>v===y[i]); }
-  function modalShow(id,show=true){ const el=$(id); if(el)el.hidden=!show; document.body.style.overflow=show?'hidden':''; }
+  function modalShow(id,show=true){ const el=$(id); if(el)el.hidden=!show; if(id==='audit-modal'&&!show)stopAuditAutoRefresh(); document.body.style.overflow=show?'hidden':''; }
   const CLIENT_EDITOR_TABS=['basic','policy','config','security'];
   function activateClientTab(name,focusId=''){
     let target=CLIENT_EDITOR_TABS.includes(name)?name:'basic';
@@ -942,8 +1283,8 @@
   function setScheduleDays(days){const chosen=new Set((days||[]).map(Number));document.querySelectorAll('[data-schedule-day]').forEach(el=>{el.checked=chosen.has(Number(el.dataset.scheduleDay));});}
   function syncClientScheduleFields(){
     const siteToSite=$('client-type')?.value==='site_to_site'; const enabled=Boolean($('client-schedule-enabled')?.checked)&&!siteToSite;
-    setHidden('client-schedule-title',siteToSite); setHidden('client-schedule-section',siteToSite); setHidden('client-schedule-editor',!enabled);
-    if(siteToSite&&$('client-schedule-enabled'))$('client-schedule-enabled').checked=false;
+    setHidden('client-schedule-title',siteToSite); setHidden('client-schedule-section',siteToSite); setHidden('client-schedule-editor',!enabled); setHidden('client-peer-isolation-field',siteToSite);
+    if(siteToSite&&$('client-schedule-enabled'))$('client-schedule-enabled').checked=false; if(siteToSite&&$('client-peer-isolation'))$('client-peer-isolation').checked=false;
   }
   function expiryShort(timestamp){
     const seconds=Math.max(0,Number(timestamp||0)-Math.floor(Date.now()/1000)); if(seconds<=0)return t('clients.expired','Expired');
@@ -952,15 +1293,48 @@
     return t('clients.expires_days','Expires in {n}d').replace('{n}',String(Math.max(1,Math.ceil(seconds/86400))));
   }
   function syncClientPskFields(){
-    const form=$('client-editor-form'); const editing=form?.dataset.mode==='edit'; const managed=form?.dataset.managed==='true'; const enabled=Boolean($('client-use-psk')?.checked); const had=form?.dataset.hadPsk==='true';
-    setHidden('client-rotate-psk-wrap',!(editing&&managed&&enabled&&had));
+    const form=$('client-editor-form'); const editing=form?.dataset.mode==='edit'; const managed=form?.dataset.managed==='true';
+    setHidden('client-rotate-credentials-wrap',!(editing&&managed));
   }
-  async function rotateClientPsk(){
-    const form=$('client-editor-form'),button=$('rotate-psk-button'); const publicKey=form?.dataset.publicKey||''; if(!publicKey||!button)return;
-    if(!confirm(t('clients.psk_rotate_confirm','Rotate this client PSK now? The currently installed client configuration will stop connecting until you send the new config or QR.')))return;
-    button.disabled=true; operationStatus('client-editor-status',t('clients.psk_rotating','Rotating PSK…'),'working');
-    try{const r=await fetch('/api/clients/psk/rotate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({public_key:publicKey})});const d=await r.json();if(!r.ok)throw new Error(d.error||'PSK rotation failed');form.dataset.hadPsk='true';$('client-use-psk').checked=true;await fetchSnapshot();syncClientPskFields();operationStatus('client-editor-status',t('clients.psk_rotated','PSK rotated. Send the new config or QR to the client before reconnecting.'),'success');toast(t('clients.psk_rotated_short','PSK rotated — new client config required'));}catch(e){operationStatus('client-editor-status',e.message,'error');}finally{button.disabled=false;}
+  async function rotateClientCredentials(){
+    const form=$('client-editor-form'),button=$('rotate-credentials-button'); const publicKey=form?.dataset.publicKey||''; if(!publicKey||!button)return;
+    const pskEnabled=form?.dataset.hadPsk==='true';
+    const fallback=pskEnabled?'Generate a new client key pair and a new PSK now? An active session for this client will be disconnected immediately. Send a new config or QR afterward.':'Generate a new client key pair now? An active session for this client will be disconnected immediately. Send a new config or QR afterward.';
+    if(!confirm(t(pskEnabled?'clients.credentials_rotate_confirm_psk':'clients.credentials_rotate_confirm',fallback)))return;
+    button.disabled=true; operationStatus('client-editor-status',t('clients.credentials_rotating','Generating new client keys and disconnecting the old client session…'),'working');
+    try{
+      const r=await fetch('/api/clients/credentials/rotate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({public_key:publicKey}),keepalive:true});
+      const d=await r.json(); if(!r.ok)throw new Error(d.error||'Client key rotation failed');
+      if(d.public_key)form.dataset.publicKey=d.public_key; form.dataset.hadPsk=String(Boolean(d.psk_enabled));
+      syncClientPskFields();
+      operationStatus('client-editor-status',t('clients.credentials_rotated','Client keys changed. If the client was connected, its old session was disconnected. The old config no longer works; send a new config or QR before reconnecting.'),'success');
+      toast(t('clients.credentials_rotated_short','Client keys changed — new config required'));
+      // Key rotation intentionally removes the old runtime peer. If this panel
+      // is being reached through that very client, the next status refresh can
+      // lose its network path even though the rotation itself succeeded. A
+      // refresh failure must therefore never overwrite the successful result.
+      fetchSnapshot().then(()=>syncClientPskFields()).catch(()=>{});
+    }catch(e){
+      const message=String(e?.message||e||'');
+      const networkLost=/networkerror|failed to fetch|network request failed|load failed/i.test(message);
+      operationStatus(
+        'client-editor-status',
+        networkLost
+          ? t('clients.credentials_connection_lost','The connection to WGTools was interrupted. If this panel was opened through the client whose keys were just rotated, this is expected: its old WireGuard session is disconnected immediately. Reconnect to WGTools by another path and issue the new config/QR.')
+          : message,
+        networkLost?'working':'error'
+      );
+    }finally{button.disabled=false;}
   }
+  function usePanelHostForClient(){
+    const field=$('client-server-host');if(!field)return;
+    let host=String(location.hostname||'').trim();
+    if(host.startsWith('[')&&host.endsWith(']'))host=host.slice(1,-1);
+    if(!host){toast(t('clients.use_panel_host_failed','Could not determine the panel address from the browser URL.'));return;}
+    field.value=host;field.dispatchEvent(new Event('input',{bubbles:true}));field.focus();
+    toast(t('clients.use_panel_host_done','Panel address inserted: {host}').replace('{host}',host));
+  }
+
   function openClientEditor(peer=null,options={}){
     const duplicate=Boolean(options.duplicate&&peer); const editing=Boolean(peer)&&!duplicate; const source=peer; const form=$('client-editor-form'); if(!form)return;
     form.dataset.mode=editing?'edit':'create'; form.dataset.duplicate=String(duplicate); form.dataset.publicKey=editing?(source?.public_key||''):''; form.dataset.managed=editing?String(Boolean(source?.managed)):'true'; form.dataset.hadPsk=String(Boolean(editing&&source?.preshared_key_enabled));
@@ -975,8 +1349,8 @@
       const wantedRelay=(editing||duplicate)?(source?.relay_vps_id||''):''; renderClientRelaySelect(wantedRelay); const sourceRelayAvailable=Boolean(wantedRelay&&relayItems().some(item=>item.id===wantedRelay)); $('client-connection-mode').value=(editing||duplicate)&&source?.connection_mode==='relay'&&sourceRelayAvailable?'relay':'direct'; form.dataset.directHost=$('client-connection-mode').value==='relay'?'':endpoint.host; form.dataset.directPort=String(serverListenPort()); form.dataset.connectionPrevious='';
       $('client-route-preset').value=source?.client_route_preset||routePresetFor(routes,Boolean(source?.managed&&source?.protect_local_networks));
       $('client-use-psk').checked=(editing||duplicate)?Boolean(source?.preshared_key_enabled):true; $('client-expiry-preset').value=(editing&&Number(source?.expires_at||0)>0)?'custom':'never'; $('client-expiry-custom').value=(editing&&Number(source?.expires_at||0)>0)?toLocalDateTimeValue(source.expires_at):''; $('client-expiry-delete').checked=(source?.expiration_action||'delete')!=='disable'; setHidden('client-expired-disabled-note',!Boolean(editing&&source?.expired_disabled));
-      $('client-schedule-enabled').checked=Boolean((editing||duplicate)&&source?.access_schedule_enabled); setScheduleDays((editing||duplicate)&&source?.access_schedule_days?.length?source.access_schedule_days:[0,1,2,3,4]); $('client-schedule-start').value=(editing||duplicate)?(source?.access_schedule_start||'08:00'):'08:00'; $('client-schedule-end').value=(editing||duplicate)?(source?.access_schedule_end||'19:00'):'19:00'; setHidden('client-schedule-disabled-note',!Boolean(editing&&source?.schedule_disabled));
-    }else{$('client-server-host').value='';$('client-server-port').value=serverListenPort();$('client-dns').value='';$('client-allowed-ips').value='';$('client-local-access-exceptions').value='';$('client-route-preset').value='custom';$('client-use-psk').checked=true;$('client-expiry-preset').value='never';$('client-expiry-custom').value='';$('client-expiry-delete').checked=true;setHidden('client-expired-disabled-note',true);$('client-schedule-enabled').checked=false;setScheduleDays([0,1,2,3,4]);$('client-schedule-start').value='08:00';$('client-schedule-end').value='19:00';setHidden('client-schedule-disabled-note',true);if($('client-connection-mode'))$('client-connection-mode').value='direct';renderClientRelaySelect();}
+      $('client-peer-isolation').checked=Boolean((editing||duplicate)&&source?.peer_isolation); $('client-schedule-enabled').checked=Boolean((editing||duplicate)&&source?.access_schedule_enabled); setScheduleDays((editing||duplicate)&&source?.access_schedule_days?.length?source.access_schedule_days:[0,1,2,3,4]); $('client-schedule-start').value=(editing||duplicate)?(source?.access_schedule_start||'08:00'):'08:00'; $('client-schedule-end').value=(editing||duplicate)?(source?.access_schedule_end||'19:00'):'19:00'; setHidden('client-schedule-disabled-note',!Boolean(editing&&source?.schedule_disabled));
+    }else{$('client-server-host').value='';$('client-server-port').value=serverListenPort();$('client-dns').value='';$('client-allowed-ips').value='';$('client-local-access-exceptions').value='';$('client-route-preset').value='custom';$('client-use-psk').checked=true;$('client-expiry-preset').value='never';$('client-expiry-custom').value='';$('client-expiry-delete').checked=true;setHidden('client-expired-disabled-note',true);$('client-peer-isolation').checked=false;$('client-schedule-enabled').checked=false;setScheduleDays([0,1,2,3,4]);$('client-schedule-start').value='08:00';$('client-schedule-end').value='19:00';setHidden('client-schedule-disabled-note',true);if($('client-connection-mode'))$('client-connection-mode').value='direct';renderClientRelaySelect();}
     syncClientTypeFields();
     const group=groupById($('client-group').value); policySelectOptions($('client-internet-access'),$('client-policy-mode').value,source?.internet_access||'inherit',group?.policy?.internet_access||'allow'); policySelectOptions($('client-local-access'),$('client-policy-mode').value,source?.local_access||'inherit',group?.policy?.local_access||'allow');
     if(group){const legacyCustom=editing&&!source?.config_mode&&Boolean(source?.group_config_differs);$('client-config-override').checked=duplicate?Boolean(source?.config_mode==='custom'):(editing?Boolean(source?.config_mode==='custom'||legacyCustom):false);if(!editing&&!duplicate)applySelectedGroupDefaults(false);}else $('client-config-override').checked=false;
@@ -986,7 +1360,7 @@
   function clientPayloadFromForm(){
     const managed=$('client-editor-form')?.dataset.managed==='true'; const siteToSite=$('client-type').value==='site_to_site'; const host=managed?$('client-server-host').value.trim():''; const port=managed?Number($('client-server-port').value||serverListenPort()):serverListenPort(); const groupId=managed&&!siteToSite?$('client-group')?.value||'':''; const protectLocal=managed&&!groupId&&$('client-route-preset')?.value==='full_except_local';
     const connectionMode=managed&&relayItems().length?($('client-connection-mode')?.value||'direct'):'direct';
-    return {name:$('client-name').value.trim(),type:$('client-type').value,vpn_address:$('client-vpn-address').value.trim(),remote_networks:siteToSite?splitList($('client-remote-networks').value):[],persistent_keepalive:Number($('client-keepalive').value||0),endpoint:managed&&connectionMode==='direct'?joinEndpoint(host,port):'',client_allowed_ips:managed?splitList($('client-allowed-ips').value):[],route_preset:managed?$('client-route-preset').value:'',protect_local_networks:protectLocal,local_access_exceptions:protectLocal?splitList($('client-local-access-exceptions').value):[],dns:managed?splitList($('client-dns').value):[],group_id:groupId,policy_mode:groupId?$('client-policy-mode').value:'',internet_access:groupId?$('client-internet-access').value:'',local_access:groupId?$('client-local-access').value:'',policy_allow:groupId?splitList($('client-policy-allow').value):[],policy_deny:groupId?splitList($('client-policy-deny').value):[],config_mode:groupId?($('client-config-override')?.checked?'custom':'inherit'):'',use_preshared_key:managed?Boolean($('client-use-psk')?.checked):false,expires_at:managed?expiryFromForm():0,expiration_action:managed&&!siteToSite&&$('client-expiry-preset')?.value!=='never'&&!$('client-expiry-delete')?.checked?'disable':'delete',access_schedule_enabled:managed&&!siteToSite?Boolean($('client-schedule-enabled')?.checked):false,access_schedule_days:managed&&!siteToSite&&$('client-schedule-enabled')?.checked?selectedScheduleDays():[],access_schedule_start:managed?($('client-schedule-start')?.value||'08:00'):'08:00',access_schedule_end:managed?($('client-schedule-end')?.value||'19:00'):'19:00',connection_mode:connectionMode,relay_vps_id:connectionMode==='relay'?($('client-relay-vps')?.value||''):''};
+    return {name:$('client-name').value.trim(),type:$('client-type').value,vpn_address:$('client-vpn-address').value.trim(),remote_networks:siteToSite?splitList($('client-remote-networks').value):[],persistent_keepalive:Number($('client-keepalive').value||0),endpoint:managed&&connectionMode==='direct'?joinEndpoint(host,port):'',client_allowed_ips:managed?splitList($('client-allowed-ips').value):[],route_preset:managed?$('client-route-preset').value:'',protect_local_networks:protectLocal,local_access_exceptions:protectLocal?splitList($('client-local-access-exceptions').value):[],dns:managed?splitList($('client-dns').value):[],group_id:groupId,policy_mode:groupId?$('client-policy-mode').value:'',internet_access:groupId?$('client-internet-access').value:'',local_access:groupId?$('client-local-access').value:'',policy_allow:groupId?splitList($('client-policy-allow').value):[],policy_deny:groupId?splitList($('client-policy-deny').value):[],config_mode:groupId?($('client-config-override')?.checked?'custom':'inherit'):'',use_preshared_key:managed?Boolean($('client-use-psk')?.checked):false,peer_isolation:managed&&!siteToSite?Boolean($('client-peer-isolation')?.checked):false,expires_at:managed?expiryFromForm():0,expiration_action:managed&&!siteToSite&&$('client-expiry-preset')?.value!=='never'&&!$('client-expiry-delete')?.checked?'disable':'delete',access_schedule_enabled:managed&&!siteToSite?Boolean($('client-schedule-enabled')?.checked):false,access_schedule_days:managed&&!siteToSite&&$('client-schedule-enabled')?.checked?selectedScheduleDays():[],access_schedule_start:managed?($('client-schedule-start')?.value||'08:00'):'08:00',access_schedule_end:managed?($('client-schedule-end')?.value||'19:00'):'19:00',connection_mode:connectionMode,relay_vps_id:connectionMode==='relay'?($('client-relay-vps')?.value||''):''};
   }
   async function saveClient(event){
     event.preventDefault(); const form=$('client-editor-form'),button=$('save-client-button');if(!form||!button)return;const editing=form.dataset.mode==='edit',managed=form.dataset.managed==='true',payload=clientPayloadFromForm();if(editing)payload.public_key=form.dataset.publicKey;
@@ -1033,7 +1407,7 @@
     syncClientQuickSearchClear();
     $('client-expiry-custom')?.addEventListener('pointerdown',ensureExpiryDateTimeValue);$('client-expiry-custom')?.addEventListener('focus',ensureExpiryDateTimeValue);
     $('client-schedule-enabled')?.addEventListener('change',syncClientScheduleFields);
-    $('add-client-button')?.addEventListener('click',()=>openClientEditor());$('manage-groups-button')?.addEventListener('click',openGroups);$('client-editor-form')?.addEventListener('submit',saveClient);$('client-type')?.addEventListener('change',syncClientTypeFields);$('client-route-preset')?.addEventListener('change',()=>{applyRoutePreset(true);syncClientGroupConfigWarning();});$('client-allowed-ips')?.addEventListener('input',()=>{if($('client-route-preset')){$('client-route-preset').value='custom';syncRoutePresetFields();syncClientGroupConfigWarning();}});$('client-group')?.addEventListener('change',()=>{const form=$('client-editor-form');$('client-policy-mode').value='inherit';$('client-internet-access').value='inherit';$('client-local-access').value='inherit';$('client-policy-allow').value='';$('client-policy-deny').value='';$('client-config-override').checked=false;if($('client-group').value)applySelectedGroupDefaults(false);syncClientGroupFields();});$('client-policy-mode')?.addEventListener('change',syncClientGroupPolicyMode);$('client-internet-access')?.addEventListener('change',renderClientPolicyPreview);$('client-local-access')?.addEventListener('change',renderClientPolicyPreview);$('client-policy-allow')?.addEventListener('input',renderClientPolicyPreview);$('client-policy-deny')?.addEventListener('input',renderClientPolicyPreview);$('apply-group-defaults-button')?.addEventListener('click',()=>applySelectedGroupDefaults(true));$('client-config-override')?.addEventListener('change',syncClientGroupConfigMode);$('client-dns')?.addEventListener('input',syncClientGroupConfigWarning);$('client-keepalive')?.addEventListener('input',syncClientGroupConfigWarning);$('client-expiry-preset')?.addEventListener('change',syncClientExpiryFields);$('client-use-psk')?.addEventListener('change',syncClientPskFields);$('client-connection-mode')?.addEventListener('change',syncClientConnectionFields);$('client-relay-vps')?.addEventListener('change',syncClientConnectionFields);$('rotate-psk-button')?.addEventListener('click',rotateClientPsk);renderEndpointHistory();
+    $('add-client-button')?.addEventListener('click',()=>openClientEditor());$('manage-groups-button')?.addEventListener('click',openGroups);$('client-use-panel-host')?.addEventListener('click',usePanelHostForClient);$('client-editor-form')?.addEventListener('submit',saveClient);$('client-type')?.addEventListener('change',syncClientTypeFields);$('client-route-preset')?.addEventListener('change',()=>{applyRoutePreset(true);syncClientGroupConfigWarning();});$('client-allowed-ips')?.addEventListener('input',()=>{if($('client-route-preset')){$('client-route-preset').value='custom';syncRoutePresetFields();syncClientGroupConfigWarning();}});$('client-group')?.addEventListener('change',()=>{const form=$('client-editor-form');$('client-policy-mode').value='inherit';$('client-internet-access').value='inherit';$('client-local-access').value='inherit';$('client-policy-allow').value='';$('client-policy-deny').value='';$('client-config-override').checked=false;if($('client-group').value)applySelectedGroupDefaults(false);syncClientGroupFields();});$('client-policy-mode')?.addEventListener('change',syncClientGroupPolicyMode);$('client-internet-access')?.addEventListener('change',renderClientPolicyPreview);$('client-local-access')?.addEventListener('change',renderClientPolicyPreview);$('client-policy-allow')?.addEventListener('input',renderClientPolicyPreview);$('client-policy-deny')?.addEventListener('input',renderClientPolicyPreview);$('apply-group-defaults-button')?.addEventListener('click',()=>applySelectedGroupDefaults(true));$('client-config-override')?.addEventListener('change',syncClientGroupConfigMode);$('client-dns')?.addEventListener('input',syncClientGroupConfigWarning);$('client-keepalive')?.addEventListener('input',syncClientGroupConfigWarning);$('client-expiry-preset')?.addEventListener('change',syncClientExpiryFields);$('client-use-psk')?.addEventListener('change',syncClientPskFields);$('client-connection-mode')?.addEventListener('change',syncClientConnectionFields);$('client-relay-vps')?.addEventListener('change',syncClientConnectionFields);$('rotate-credentials-button')?.addEventListener('click',rotateClientCredentials);renderEndpointHistory();
     $('client-body')?.addEventListener('click',e=>{const b=e.target.closest('[data-client-action]');if(!b||!snapshot)return;const peer=(snapshot.peers||[])[Number(b.dataset.clientIndex)];if(!peer)return;if(b.dataset.clientAction==='duplicate')openClientEditor(peer,{duplicate:true});else if(b.dataset.clientAction==='edit')openClientEditor(peer);else if(b.dataset.clientAction==='delete')deleteClient(peer);else if(b.dataset.clientAction==='config')openClientConfig(peer.public_key);});
     $('create-group-button')?.addEventListener('click',()=>openGroupEditor());$('group-editor-form')?.addEventListener('submit',saveGroup);$('group-route-preset')?.addEventListener('change',()=>applyGroupRoutePreset(true));$('group-allowed-ips')?.addEventListener('input',()=>{if($('group-route-preset'))$('group-route-preset').value='custom';});$('groups-list')?.addEventListener('click',e=>{const b=e.target.closest('[data-group-action]');if(!b)return;const g=clientGroups()[Number(b.dataset.groupIndex)];if(!g)return;if(b.dataset.groupAction==='edit')openGroupEditor(g);else if(b.dataset.groupAction==='delete')openGroupDelete(g);});document.querySelectorAll('input[name="group-delete-mode"]').forEach(r=>r.addEventListener('change',()=>{$('group-delete-target').disabled=document.querySelector('input[name="group-delete-mode"]:checked')?.value!=='move';}));$('confirm-delete-group-button')?.addEventListener('click',confirmDeleteGroup);
     document.querySelectorAll('[data-modal-close]').forEach(b=>b.addEventListener('click',()=>modalShow(b.dataset.modalClose,false)));document.querySelectorAll('.modal-backdrop').forEach(m=>m.addEventListener('click',e=>{if(e.target===m)modalShow(m.id,false);}));document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.modal-backdrop:not([hidden])').forEach(m=>modalShow(m.id,false));});$('download-config-button')?.addEventListener('click',downloadClientConfig);$('copy-config-button')?.addEventListener('click',copyClientConfig);
@@ -1078,6 +1452,7 @@
       vpn_network:$('setup-vpn-network').value.trim(),
       server_address:$('setup-server-address').value.trim(),
       listen_port:Number($('setup-port').value),
+      mtu:Number($('setup-mtu').value||0),
       uplink_interface:$('setup-uplink').value.trim(),
       gateway:$('setup-gateway').value.trim(),
       local_network:$('setup-local-network').value.trim(),
@@ -1095,7 +1470,7 @@
       toast(t('server.create_success','WireGuard server created successfully.'));
       await fetchInterfaces(true);
       await fetchSnapshot();
-    }catch(e){ operationStatus('create-status',e.message,'error'); toast(e.message); }
+    }catch(e){ const message=localizedServerError(e.message); operationStatus('create-status',message,'error'); toast(message); }
     finally{ b.disabled=false; }
   }
 
@@ -1173,9 +1548,14 @@
     const body=$('users-table-body'); if(!body)return;
     try{
       const r=await fetch('/api/users',{cache:'no-store'}); const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
-      const users=d.users||[]; const current=Number(d.current_user_id||0);
-      body.innerHTML=users.map(u=>`<tr><td><div class="peer-name">${esc(u.username)}</div>${Number(u.id)===current?`<div class="subtle">${esc(t('settings.current_user','Current user'))}</div>`:''}</td><td>${esc(formatDate(u.created_at))}</td><td>${esc(formatDate(u.last_login))}</td><td><div class="action-row"><button class="btn small" data-user-action="password" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}">${esc(t('settings.change_password','Change password'))}</button><button class="btn small danger" data-user-action="delete" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" ${Number(u.id)===current?'disabled':''}>${esc(t('settings.delete_user','Delete'))}</button></div></td></tr>`).join('') || `<tr><td colspan="4" class="empty">—</td></tr>`;
-    }catch(e){body.innerHTML=`<tr><td colspan="4" class="empty">${esc(e.message)}</td></tr>`;}
+      const users=d.users||[]; const current=Number(d.current_user_id||0); const mailConfigured=Boolean(d.mail_configured);
+      body.innerHTML=users.map(u=>{
+        const email=String(u.email||'');
+        const resetDisabled=!mailConfigured||!email;
+        const resetTitle=!mailConfigured?t('settings.user_reset_mail_not_configured','Configure and enable mail first.'):(!email?t('settings.user_reset_email_missing','Add an email address first.'):'');
+        return `<tr><td><div class="peer-name">${esc(u.username)}</div>${Number(u.id)===current?`<div class="subtle">${esc(t('settings.current_user','Current user'))}</div>`:''}</td><td>${email?esc(email):'<span class="subtle">—</span>'}</td><td>${esc(formatDate(u.created_at))}</td><td>${esc(formatDate(u.last_login))}</td><td><div class="action-row"><button class="btn small" data-user-action="email" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" data-user-email="${esc(email)}">${esc(t('settings.change_email','E-mail'))}</button><button class="btn small" data-user-action="password" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}">${esc(t('settings.change_password','Change password'))}</button><button class="btn small" data-user-action="reset" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" data-user-email="${esc(email)}" ${resetDisabled?'disabled':''} title="${esc(resetTitle)}">${esc(t('settings.send_password_reset','Send reset'))}</button><button class="btn small danger" data-user-action="delete" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" ${Number(u.id)===current?'disabled':''}>${esc(t('settings.delete_user','Delete'))}</button></div></td></tr>`;
+      }).join('') || `<tr><td colspan="5" class="empty">—</td></tr>`;
+    }catch(e){body.innerHTML=`<tr><td colspan="5" class="empty">${esc(e.message)}</td></tr>`;}
   }
 
   function openAddUser(){
@@ -1187,7 +1567,7 @@
     if(password!==repeat){operationStatus('user-form-status',t('settings.passwords_mismatch','Passwords do not match.'),'error');return;}
     const button=event.currentTarget.querySelector('button[type="submit"]'); button.disabled=true;
     try{
-      const r=await fetch('/api/users',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('new-user-name').value.trim(),password})}); const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
+      const r=await fetch('/api/users',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('new-user-name').value.trim(),email:$('new-user-email')?.value.trim()||'',password})}); const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
       modalShow('user-modal',false); toast(t('settings.user_created_ok','User created.')); await loadUsers();
     }catch(e){operationStatus('user-form-status',e.message,'error');}finally{button.disabled=false;}
   }
@@ -1203,7 +1583,29 @@
     try{
       const r=await fetch(`/api/users/${id}/password`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})}); const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
       modalShow('password-modal',false); toast(t('settings.password_changed','Password changed.'));
+      if(d.reauthenticate){setTimeout(()=>location.replace(appUrl('/login')),450);}
     }catch(e){operationStatus('password-form-status',e.message,'error');}finally{button.disabled=false;}
+  }
+
+  function openEmailUser(id,name,email){
+    $('email-form')?.reset(); $('email-user-id').value=String(id); $('email-user-name').textContent=name; $('email-new').value=email||''; operationStatus('email-form-status',''); modalShow('email-modal',true); setTimeout(()=>$('email-new')?.focus(),30);
+  }
+
+  async function saveUserEmail(event){
+    event.preventDefault(); const id=Number($('email-user-id').value); const button=event.currentTarget.querySelector('button[type="submit"]'); if(button)button.disabled=true;
+    try{
+      const r=await fetch(`/api/users/${id}/email`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:$('email-new').value.trim()})}); const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
+      modalShow('email-modal',false); toast(t('settings.user_email_saved','E-mail saved.')); await loadUsers();
+    }catch(e){operationStatus('email-form-status',e.message,'error');}finally{if(button)button.disabled=false;}
+  }
+
+  async function sendUserPasswordReset(id,name,email){
+    const template=t('settings.user_reset_confirm','Send a password reset code to {name} at {email}?');
+    if(!confirm(template.replace('{name}',name).replace('{email}',email)))return;
+    try{
+      const r=await fetch(`/api/users/${id}/password-reset`,{method:'POST'}); const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
+      toast(t('settings.user_reset_sent','Password reset code sent to {email}.').replace('{email}',d.masked_email||email),4200);
+    }catch(e){toast(e.message,4200);}
   }
 
   async function deleteUser(id,name){
@@ -1212,12 +1614,12 @@
   }
 
   async function logout(){
-    try{await fetch('/api/auth/logout',{method:'POST'});}finally{location.replace('/login');}
+    try{await fetch('/api/auth/logout',{method:'POST'});}finally{location.replace(appUrl('/login'));}
   }
 
   function bindUserManagement(){
-    $('add-user-button')?.addEventListener('click',openAddUser); $('user-form')?.addEventListener('submit',createUser); $('password-form')?.addEventListener('submit',saveUserPassword); $('logout-button')?.addEventListener('click',logout);
-    $('users-table-body')?.addEventListener('click',e=>{const b=e.target.closest('[data-user-action]');if(!b||b.disabled)return;const id=Number(b.dataset.userId),name=b.dataset.userName||'';if(b.dataset.userAction==='password')openPasswordUser(id,name);else if(b.dataset.userAction==='delete')deleteUser(id,name);});
+    $('add-user-button')?.addEventListener('click',openAddUser); $('user-form')?.addEventListener('submit',createUser); $('password-form')?.addEventListener('submit',saveUserPassword); $('email-form')?.addEventListener('submit',saveUserEmail); $('logout-button')?.addEventListener('click',logout);
+    $('users-table-body')?.addEventListener('click',e=>{const b=e.target.closest('[data-user-action]');if(!b||b.disabled)return;const id=Number(b.dataset.userId),name=b.dataset.userName||'',email=b.dataset.userEmail||'';if(b.dataset.userAction==='password')openPasswordUser(id,name);else if(b.dataset.userAction==='email')openEmailUser(id,name,email);else if(b.dataset.userAction==='reset')sendUserPasswordReset(id,name,email);else if(b.dataset.userAction==='delete')deleteUser(id,name);});
     if(page==='settings')loadUsers();
   }
 
@@ -1236,14 +1638,40 @@
   }
 
   let auditItems=[];
+  let auditLoaded=false;
+  let auditLoadPromise=null;
+  let auditAutoRefreshTimer=null;
+
+  function auditRefreshSeconds(){
+    const value=Number($('audit-modal')?.dataset.refreshSeconds||5);
+    return Number.isFinite(value)?Math.max(2,Math.min(value,60)):5;
+  }
+  function stopAuditAutoRefresh(){
+    if(auditAutoRefreshTimer){clearInterval(auditAutoRefreshTimer);auditAutoRefreshTimer=null;}
+  }
+  function startAuditAutoRefresh(){
+    stopAuditAutoRefresh();
+    const interval=auditRefreshSeconds()*1000;
+    auditAutoRefreshTimer=setInterval(()=>{
+      const modal=$('audit-modal');
+      if(!modal||modal.hidden){stopAuditAutoRefresh();return;}
+      loadAudit({showLoading:false});
+    },interval);
+  }
 
   function auditTone(item){
     const action=String(item?.action||'').toLocaleLowerCase(), result=String(item?.result||'').toLocaleLowerCase();
     if(action==='wireguard.client_connected')return 'connection';
     if(/failed|deleted|stopped|detached/.test(action)||/failed|error|invalid|denied/.test(result))return 'danger';
-    if(/created|started|installed|restored|auth\.login$/.test(action))return 'success';
+    if(/created|started|installed|restored|completed|auth\.login$/.test(action))return 'success';
     if(/updated|applied|changed|rotated|scheduled|restarted/.test(action))return 'warning';
     return 'info';
+  }
+
+  function compactAuditUsername(username){
+    const value=String(username||'system');
+    if(value.startsWith('Telegram ·'))return `${t('audit.user.telegram_short','TG')} ·${value.slice('Telegram ·'.length)}`;
+    return value;
   }
 
   function syncAuditSearchClear(){
@@ -1255,34 +1683,380 @@
     const body=$('audit-table-body'); if(!body)return;
     const query=String($('audit-quick-search')?.value||'').trim().toLocaleLowerCase();
     const items=query?auditItems.filter(item=>{
-      const haystack=[formatDate(item.created_at),item.username,auditActionLabel(item.action),item.action,item.object,auditResultLabel(item.result),item.result].map(value=>String(value||'').toLocaleLowerCase()).join(' ');
+      const haystack=[formatDate(item.created_at),item.username,compactAuditUsername(item.username),auditActionLabel(item.action),item.action,item.object,auditResultLabel(item.result),item.result].map(value=>String(value||'').toLocaleLowerCase()).join(' ');
       return haystack.includes(query);
     }):auditItems;
     syncAuditSearchClear();
     if(!auditItems.length){body.innerHTML=`<tr><td colspan="5" class="empty">${esc(t('settings.audit_empty','No audit events yet'))}</td></tr>`;return;}
     if(!items.length){body.innerHTML=`<tr><td colspan="5" class="empty">${esc(t('settings.audit_search_empty','No audit events match the search'))}</td></tr>`;return;}
     body.innerHTML=items.map(item=>{
-      const tone=auditTone(item), username=item.username||'system', userClass=username==='system'?'system':'user';
-      return `<tr class="audit-row audit-tone-${tone}"><td>${esc(formatDate(item.created_at))}</td><td><span class="audit-user-badge audit-user-${userClass}">${esc(username)}</span></td><td><span class="audit-action-badge">${esc(auditActionLabel(item.action))}</span></td><td>${esc(item.object||'—')}</td><td><span class="audit-result-badge">${esc(auditResultLabel(item.result))}</span></td></tr>`;
+      const tone=auditTone(item);
+      const rawUsername=item.username||'system', username=compactAuditUsername(rawUsername), userClass=rawUsername==='system'?'system':'user';
+      return `<tr class="audit-row audit-tone-${tone}"><td>${esc(formatDate(item.created_at))}</td><td><span class="audit-user-badge audit-user-${userClass}" title="${esc(rawUsername)}">${esc(username)}</span></td><td><span class="audit-action-badge">${esc(auditActionLabel(item.action))}</span></td><td>${esc(item.object||'—')}</td><td><span class="audit-result-badge">${esc(auditResultLabel(item.result))}</span></td></tr>`;
     }).join('');
   }
 
-  async function loadAudit(){
+  async function loadAudit({showLoading=true}={}){
     const body=$('audit-table-body'); if(page!=='settings'||!body)return;
-    body.innerHTML=`<tr><td colspan="5" class="empty">${esc(t('common.loading','Loading…'))}</td></tr>`;
-    try{
-      const r=await fetch('/api/audit?limit=1000',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');
-      auditItems=d.items||[]; renderAudit();
-    }catch(e){body.innerHTML=`<tr><td colspan="5" class="empty">${esc(e.message)}</td></tr>`;}
+    if(auditLoadPromise)return auditLoadPromise;
+    if(showLoading&&!auditLoaded)body.innerHTML=`<tr><td colspan="5" class="empty">${esc(t('common.loading','Loading…'))}</td></tr>`;
+    auditLoadPromise=(async()=>{
+      try{
+        const r=await fetch('/api/audit?limit=1000',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');
+        auditItems=d.items||[];auditLoaded=true;renderAudit();
+      }catch(e){
+        if(showLoading||!auditLoaded)body.innerHTML=`<tr><td colspan="5" class="empty">${esc(e.message)}</td></tr>`;
+      }finally{auditLoadPromise=null;}
+    })();
+    return auditLoadPromise;
   }
 
   function bindAudit(){
     const search=$('audit-quick-search'), clear=$('audit-quick-search-clear');
-    $('audit-log-button')?.addEventListener('click',()=>{modalShow('audit-modal');loadAudit();});
-    $('audit-refresh-button')?.addEventListener('click',loadAudit);
+    $('audit-log-button')?.addEventListener('click',()=>{
+      modalShow('audit-modal');
+      if(auditLoaded)renderAudit();else loadAudit();
+      startAuditAutoRefresh();
+    });
+    $('audit-refresh-button')?.addEventListener('click',()=>loadAudit({showLoading:false}));
     search?.addEventListener('input',renderAudit);
     clear?.addEventListener('click',()=>{if(!search)return;search.value='';syncAuditSearchClear();search.focus();renderAudit();});
     syncAuditSearchClear();
+    if(page==='settings')loadAudit({showLoading:false});
+  }
+
+  let mailState = null;
+
+  function renderMailSettings(data){
+    mailState=data||{};
+    if($('mail-enabled'))$('mail-enabled').checked=Boolean(data?.enabled);
+    if($('mail-smtp-host'))$('mail-smtp-host').value=data?.smtp_host||'';
+    if($('mail-smtp-port'))$('mail-smtp-port').value=Number(data?.smtp_port||587);
+    if($('mail-security'))$('mail-security').value=data?.security||'starttls';
+    if($('mail-username'))$('mail-username').value=data?.username||'';
+    if($('mail-password')){$('mail-password').value='';$('mail-password').placeholder=data?.password_masked||'';}
+    if($('mail-from-name'))$('mail-from-name').value=data?.from_name||'WGTools';
+    const remove=$('mail-remove-password-button');if(remove)remove.disabled=!data?.password_configured;
+    const badge=$('mail-status-badge');
+    if(badge){
+      let label=t('settings.mail_not_configured','Not configured'),cls='badge';
+      if(data?.enabled&&data?.configured){label=t('settings.mail_enabled_badge','Enabled');cls='badge managed';}
+      else if(data?.configured){label=t('settings.mail_disabled_badge','Disabled');cls='badge';}
+      badge.className=cls;badge.textContent=label;
+    }
+  }
+
+  async function loadMailSettings(){
+    if(page!=='settings'||!$('mail-settings-form'))return;
+    try{const r=await fetch('/api/mail/settings',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');renderMailSettings(d.settings||{});}
+    catch(e){operationStatus('mail-settings-status',e.message,'error');}
+  }
+
+  async function saveMailSettings(event){
+    event.preventDefault();const button=event.currentTarget.querySelector('button[type="submit"]');if(button)button.disabled=true;operationStatus('mail-settings-status',t('settings.saving','Saving settings…'),'working');
+    try{
+      const username=$('mail-username')?.value.trim()||'';
+      const payload={enabled:Boolean($('mail-enabled')?.checked),smtp_host:$('mail-smtp-host')?.value.trim()||'',smtp_port:Number($('mail-smtp-port')?.value||587),security:$('mail-security')?.value||'starttls',username,password:$('mail-password')?.value||'',clear_password:false,from_email:username||(mailState?.from_email||''),from_name:$('mail-from-name')?.value.trim()||'WGTools'};
+      const r=await fetch('/api/mail/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');
+      renderMailSettings(d.settings||{});operationStatus('mail-settings-status',t('settings.mail_saved','Mail settings saved.'),'success');toast(t('settings.mail_saved','Mail settings saved.'));await loadUsers();
+    }catch(e){operationStatus('mail-settings-status',e.message,'error');}finally{if(button)button.disabled=false;}
+  }
+
+  async function removeMailPassword(){
+    if(!confirm(t('settings.mail_remove_password_confirm','Remove the saved SMTP password?')))return;
+    const current=mailState||{};
+    try{
+      const payload={enabled:false,smtp_host:current.smtp_host||'',smtp_port:Number(current.smtp_port||587),security:current.security||'starttls',username:current.username||'',password:'',clear_password:true,from_email:current.username||current.from_email||'',from_name:current.from_name||'WGTools'};
+      const r=await fetch('/api/mail/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');renderMailSettings(d.settings||{});operationStatus('mail-settings-status',t('settings.mail_password_removed','SMTP password removed and mail disabled.'),'success');await loadUsers();
+    }catch(e){operationStatus('mail-settings-status',e.message,'error');}
+  }
+
+  async function testMail(){
+    const recipient=$('mail-test-recipient')?.value.trim()||'';if(!recipient){operationStatus('mail-settings-status',t('settings.mail_test_recipient_required','Enter a test recipient email.'),'error');return;}
+    const button=$('mail-test-button');if(button)button.disabled=true;operationStatus('mail-settings-status',t('settings.mail_testing','Sending a test email…'),'working');
+    try{const r=await fetch('/api/mail/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient})});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');operationStatus('mail-settings-status',t('settings.mail_test_ok','Test email sent successfully.'),'success');toast(t('settings.mail_test_ok','Test email sent successfully.'));}
+    catch(e){operationStatus('mail-settings-status',e.message,'error');}finally{if(button)button.disabled=false;}
+  }
+
+  function defaultSmtpPort(security){
+    if(security==='tls')return 465;
+    if(security==='none')return 25;
+    return 587;
+  }
+
+  function bindMailSettings(){
+    $('mail-settings-form')?.addEventListener('submit',saveMailSettings);
+    $('mail-test-button')?.addEventListener('click',testMail);
+    $('mail-remove-password-button')?.addEventListener('click',removeMailPassword);
+    $('mail-security')?.addEventListener('change',event=>{
+      const port=$('mail-smtp-port');
+      if(port)port.value=String(defaultSmtpPort(event.currentTarget.value));
+    });
+    if(page==='settings')loadMailSettings();
+  }
+
+  let httpsState = null;
+
+  function normalizedHttpsAccessPath(value){
+    const core=String(value||'').trim().replace(/^\/+|\/+$/g,'');
+    return core?`/${core}/`:'';
+  }
+  function httpsPayload(){
+    return {
+      target_type:$('https-target-type')?.value||'domain',
+      target:$('https-target')?.value.trim()||'',
+      email:$('https-email')?.value.trim()||'',
+      https_port:Number($('https-port')?.value||443),
+      access_path:normalizedHttpsAccessPath($('https-access-path')?.value||''),
+    };
+  }
+  function httpsUrlHost(value){const host=String(value||'').trim().replace(/^\[|\]$/g,'');return host.includes(':')?`[${host}]`:host;}
+  function httpsOrigin(host,port){const p=Number(port||443);return `https://${httpsUrlHost(host)}${p===443?'':`:${p}`}`;}
+  function httpsPanelUrl(host,port,path,suffix=''){return `${httpsOrigin(host,port)}${normalizedHttpsAccessPath(path)}${String(suffix||'').replace(/^\//,'')}`;}
+
+  function usePanelHostForHttps(){
+    const field=$('https-target'),type=$('https-target-type');
+    if(!field)return;
+    const host=String(location.hostname||'').replace(/^\[|\]$/g,'');
+    if(!host)return;
+    field.value=host;
+    if(type){
+      const isIpv4=/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host);
+      const isIpv6=host.includes(':');
+      type.value=(isIpv4||isIpv6)?'ip':'domain';
+      field.placeholder=type.value==='ip'?'203.0.113.10':'wg.example.com';
+    }
+  }
+
+  function httpsReconnectUrl(payload,suffix='settings#https'){
+    return httpsPanelUrl(payload.target||location.hostname,payload.https_port||443,payload.access_path||'',suffix);
+  }
+
+  const wait = ms => new Promise(resolve=>setTimeout(resolve,ms));
+
+  async function currentPanelInstance(){
+    try{
+      const r=await fetch('/healthz',{cache:'no-store'});
+      if(!r.ok)return '';
+      const d=await r.json();
+      return String(d?.instance||'');
+    }catch(_){return '';}
+  }
+
+  async function waitForHttpsReady(payload,previousInstance='',timeoutMs=35000){
+    const health=httpsPanelUrl(payload.target||location.hostname,payload.https_port||443,payload.access_path||'','healthz');
+    const deadline=Date.now()+Math.max(5000,Number(timeoutMs||35000));
+    while(Date.now()<deadline){
+      try{
+        const separator=health.includes('?')?'&':'?';
+        const r=await nativeFetch(`${health}${separator}_switch=${Date.now()}`,{
+          method:'GET',
+          mode:'cors',
+          credentials:'omit',
+          cache:'no-store',
+          redirect:'follow',
+        });
+        if(r.ok){
+          const d=await r.json().catch(()=>null);
+          const instance=String(d?.instance||'');
+          if(d?.ok && (!previousInstance || (instance && instance!==previousInstance)))return true;
+        }
+      }catch(_){}
+      await wait(650);
+    }
+    return false;
+  }
+
+  async function reconnectAfterHttpsSwitch(payload,previousInstance='',initialDelay=4800){
+    const destination=httpsReconnectUrl(payload);
+    // The privileged helper schedules a guarded service restart after the API
+    // response has had time to flush. Do not navigate on a fixed timer: the
+    // first browser request can otherwise hit the old route (404) or the TLS
+    // socket while Uvicorn is still coming up (PR_END_OF_FILE_ERROR).
+    await wait(Math.max(0,Number(initialDelay||0)));
+    await waitForHttpsReady(payload,previousInstance);
+    location.replace(destination);
+  }
+
+  function httpsPortLabel(item,port){
+    if(!item)return '—';
+    if(item.free)return t('settings.https_port_free','Free');
+    if(item.wgtools)return 'WGTools';
+    return `${t('settings.https_port_busy','Busy')}${item.owner?` · ${item.owner}`:''}`;
+  }
+
+  function renderHttpsPorts(ports,httpsPort){
+    const port=Number(httpsPort||$('https-port')?.value||443),p80=ports?.['80'],panel=ports?.[String(port)];
+    const e80=$('https-port-80'),ep=$('https-panel-port'),label=$('https-panel-port-label');
+    if(label)label.textContent=`TCP ${port}`;
+    if(e80){e80.textContent=httpsPortLabel(p80,80);e80.className=p80?.free?'text-ok':'text-warn';}
+    if(ep){const ok=Boolean(panel?.free||panel?.wgtools);ep.textContent=httpsPortLabel(panel,port);ep.className=ok?'text-ok':'text-warn';}
+  }
+
+  function httpsCertificateMatchesTarget(cert,targetType,target){
+    if(!cert?.exists||!target)return false;
+    const expires=Number(cert?.expires_at||0);
+    if(!expires||expires<=Math.floor(Date.now()/1000)+300)return false;
+    const wanted=String(target||'').trim();
+    const sans=Array.isArray(cert?.sans)?cert.sans:[];
+    if(targetType==='ip')return sans.some(item=>String(item||'').trim()===wanted);
+    const normalized=wanted.replace(/\.$/,'').toLowerCase();
+    return sans.some(item=>String(item||'').trim().replace(/\.$/,'').toLowerCase()===normalized);
+  }
+
+  function httpsEnableRequirement(){
+    const cert=httpsState?.certificate||{},payload=httpsPayload();
+    if(!cert.exists)return {ready:false,message:t('settings.https_enable_need_certificate','First obtain a certificate.')};
+    if(Number(cert.expires_at||0)<=Math.floor(Date.now()/1000)+300)return {ready:false,message:t('settings.https_enable_certificate_expired','The certificate has expired. Renew it before enabling HTTPS.')};
+    if(!httpsCertificateMatchesTarget(cert,payload.target_type,payload.target))return {ready:false,message:t('settings.https_enable_certificate_mismatch','Obtain a certificate for the current domain/public IP first.')};
+    return {ready:true,message:t('settings.https_enable_certificate_ready','Certificate is ready. Built-in HTTPS can now be enabled.')};
+  }
+
+  function syncHttpsEnableAvailability(){
+    const checkbox=$('https-enabled'),help=$('https-enable-help'),certState=$('https-certificate-state');
+    if(!checkbox)return;
+    const cert=httpsState?.certificate||{},payload=httpsPayload();
+    const expired=Boolean(cert.exists&&Number(cert.expires_at||0)<=Math.floor(Date.now()/1000)+300);
+    const matches=Boolean(cert.exists&&!expired&&httpsCertificateMatchesTarget(cert,payload.target_type,payload.target));
+    if(certState){
+      if(!cert.exists)certState.textContent=t('settings.https_certificate_missing','Not issued');
+      else if(expired)certState.textContent=t('settings.https_certificate_expired','Expired');
+      else if(!matches)certState.textContent=t('settings.https_certificate_wrong_target','For another address');
+      else certState.textContent=t('settings.https_certificate_ready','Ready');
+    }
+    if(httpsState?.enabled){
+      checkbox.disabled=false;
+      if(help)help.textContent=t('settings.https_enable_active_help','Clear the checkbox and save to return to HTTP.');
+      return;
+    }
+    const requirement=httpsEnableRequirement();
+    checkbox.disabled=!requirement.ready;
+    checkbox.checked=false;
+    if(help)help.textContent=requirement.message;
+  }
+
+  function localizedHttpsError(message){
+    const raw=String(message||'');
+    if(raw.includes("Obtain a Let's Encrypt certificate before enabling HTTPS"))return t('settings.https_enable_need_certificate','First obtain a certificate.');
+    if(raw.includes('existing certificate does not contain the requested domain/IP')||raw.includes('existing certificate belongs to a different domain/IP'))return t('settings.https_enable_certificate_mismatch','Obtain a certificate for the current domain/public IP first.');
+    if(raw.includes('existing certificate is expired'))return t('settings.https_enable_certificate_expired','The certificate has expired. Renew it before enabling HTTPS.');
+    return raw;
+  }
+
+  function renderHttpsStatus(data){
+    httpsState=data||{};
+    if($('https-enabled'))$('https-enabled').checked=Boolean(data?.enabled);
+    if($('https-target-type'))$('https-target-type').value=data?.target_type||'domain';
+    if($('https-target'))$('https-target').value=data?.target||'';
+    if($('https-email'))$('https-email').value=data?.email||'';
+    if($('https-port'))$('https-port').value=String(data?.https_port||443);
+    if($('https-access-path'))$('https-access-path').value=data?.access_path||'';
+    const badge=$('https-status-badge');if(badge){badge.textContent=data?.enabled?t('settings.https_enabled','Enabled'):t('settings.https_disabled','Disabled');badge.className=data?.enabled?'badge managed':'badge';}
+    const cert=data?.certificate||{};
+    if($('https-certificate-state'))$('https-certificate-state').textContent=cert.exists?t('settings.https_certificate_ready','Ready'):t('settings.https_certificate_missing','Not issued');
+    if($('https-certificate-expiry'))$('https-certificate-expiry').textContent=cert.expires_at?formatDate(cert.expires_at):'—';
+    if($('https-renewal-state'))$('https-renewal-state').textContent=data?.renewal_timer_enabled?t('settings.https_renewal_enabled','Enabled'):t('settings.https_renewal_disabled','Disabled');
+    if($('https-certbot-version'))$('https-certbot-version').textContent=data?.certbot_version?`v${data.certbot_version}`:'—';
+    const paths=$('https-paths');if(paths)paths.hidden=!cert.exists;
+    if($('https-certificate-path'))$('https-certificate-path').value=cert.certificate_path||'';
+    if($('https-private-key-path'))$('https-private-key-path').value=cert.private_key_path||'';
+    renderHttpsPorts(data?.ports||{},data?.https_port||443);
+    const target=$('https-target');if(target)target.placeholder=(data?.target_type||'domain')==='ip'?'203.0.113.10':'wg.example.com';
+    syncHttpsEnableAvailability();
+  }
+
+  async function loadHttpsStatus(){
+    if(page!=='settings'||!$('https-settings-form'))return;
+    try{const r=await fetch('/api/https/status',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');renderHttpsStatus(d);}
+    catch(e){operationStatus('https-settings-status',e.message,'error');}
+  }
+
+  async function checkHttpsPorts(){
+    const button=$('https-check-ports-button'),port=Number($('https-port')?.value||443);if(button)button.disabled=true;
+    try{const r=await fetch('/api/https/ports',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({https_port:port})});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');renderHttpsPorts(d.ports||{},d.https_port||port);operationStatus('https-settings-status',t('settings.https_ports_checked','Port check completed.'),'success');}
+    catch(e){operationStatus('https-settings-status',e.message,'error');}finally{if(button)button.disabled=false;}
+  }
+
+  async function issueHttpsCertificate(){
+    const payload=httpsPayload(),button=$('https-issue-button'),wasEnabled=Boolean(httpsState?.enabled);
+    if(!payload.target||!payload.email||!payload.access_path){operationStatus('https-settings-status',t('settings.https_issue_fields_required','Enter the domain/public IP, Let’s Encrypt e-mail, and panel access path.'),'error');return;}
+    if(!confirm(t('settings.https_issue_confirm','Request or renew the Let’s Encrypt certificate for {target}? The entered HTTPS settings will be saved. TCP port 80 must be reachable from the Internet.').replace('{target}',payload.target)))return;
+    if(button)button.disabled=true;operationStatus('https-settings-status',t('settings.https_issuing','Requesting certificate from Let’s Encrypt…'),'working');
+    try{
+      const previousInstance=wasEnabled?await currentPanelInstance():'';
+      const r=await fetch('/api/https/issue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      const d=await r.json();
+      if(!r.ok)throw new Error(d.error||'Failed');
+      operationStatus('https-settings-status',t('settings.https_issue_ok_saved','Certificate is ready and HTTPS settings are saved.'),'success');
+      toast(t('settings.https_issue_ok','Certificate is ready.'));
+      if(wasEnabled){
+        const host=httpsState?.target||location.hostname,port=httpsState?.https_port||443,path=httpsState?.access_path||basePath;
+        void reconnectAfterHttpsSwitch({target:host,https_port:port,access_path:path},previousInstance,4800);
+      }else{
+        await loadHttpsStatus();
+      }
+    }
+    catch(e){
+      const message=localizedHttpsError(e.message);
+      if(!wasEnabled)await loadHttpsStatus();
+      operationStatus('https-settings-status',message,'error');
+    }finally{if(button)button.disabled=false;}
+  }
+
+  async function saveHttpsSettings(event){
+    event.preventDefault();const enabled=Boolean($('https-enabled')?.checked),payload=httpsPayload();const button=event.currentTarget.querySelector('button[type="submit"]');if(button)button.disabled=true;
+    try{
+      if(enabled){
+        if(!payload.target||!payload.email||!payload.access_path)throw new Error(t('settings.https_enable_fields_required','Enter the domain/public IP, Let’s Encrypt e-mail, and panel access path.'));
+        const requirement=httpsEnableRequirement();
+        if(!requirement.ready)throw new Error(requirement.message);
+        const unchanged=Boolean(httpsState?.enabled&&httpsState?.target===payload.target&&httpsState?.target_type===payload.target_type&&Number(httpsState?.https_port||443)===payload.https_port&&normalizedHttpsAccessPath(httpsState?.access_path)===payload.access_path);
+        if(unchanged){operationStatus('https-settings-status',t('settings.https_already_enabled','Built-in HTTPS is already enabled.'),'success');return;}
+        const confirmText=t('settings.https_enable_confirm','Enable built-in HTTPS on TCP {port} with path {path}? WGTools will restart and this page will reconnect at the new address.').replace('{port}',String(payload.https_port)).replace('{path}',payload.access_path);
+        if(!confirm(confirmText))return;
+        const previousInstance=await currentPanelInstance();
+        operationStatus('https-settings-status',t('settings.https_switching','Enabling HTTPS and restarting WGTools…'),'working');
+        let r;
+        try{
+          r=await fetch('/api/https/enable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),keepalive:true});
+        }catch(networkError){
+          // Changing the HTTPS port/path restarts this very web service. If the
+          // response socket is cut during the hand-off, continue to the exact
+          // requested HTTPS URL instead of leaving the browser on the old origin.
+          operationStatus('https-settings-status',t('settings.https_reconnecting','WGTools is switching to the new HTTPS address…'),'working');
+          void reconnectAfterHttpsSwitch(payload,previousInstance,4800);
+          return;
+        }
+        const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');
+        const destination={target:String(d.redirect_host||payload.target),https_port:Number(d.redirect_port||payload.https_port),access_path:d.access_path||payload.access_path};
+        operationStatus('https-settings-status',t('settings.https_reconnecting','WGTools is switching to the new HTTPS address…'),'working');
+        void reconnectAfterHttpsSwitch(destination,previousInstance,4800);
+      }else{
+        if(!httpsState?.enabled){operationStatus('https-settings-status',t('settings.https_already_disabled','Built-in HTTPS is already disabled.'),'success');return;}
+        if(!confirm(t('settings.https_disable_confirm','Disable built-in HTTPS and return WGTools to HTTP?')))return;
+        operationStatus('https-settings-status',t('settings.https_switching_http','Disabling HTTPS and restarting WGTools…'),'working');
+        const r=await fetch('/api/https/disable',{method:'POST'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');
+        const host=httpsUrlHost(location.hostname),port=Number(d.http_port||8341);setTimeout(()=>{location.replace(`http://${host}:${port}/settings#https`);},6500);
+      }
+    }catch(e){operationStatus('https-settings-status',localizedHttpsError(e.message),'error');if(httpsState)$('https-enabled').checked=Boolean(httpsState.enabled);syncHttpsEnableAvailability();}finally{if(button)button.disabled=false;}
+  }
+
+  async function copyHttpsPath(id){
+    const field=$(id);if(!field?.value)return;
+    try{await navigator.clipboard.writeText(field.value);toast(t('common.copied','Copied'));}
+    catch(_){field.focus();field.select();document.execCommand('copy');field.setSelectionRange(0,0);toast(t('common.copied','Copied'));}
+  }
+
+  function bindHttpsSettings(){
+    $('https-settings-form')?.addEventListener('submit',saveHttpsSettings);
+    $('https-check-ports-button')?.addEventListener('click',checkHttpsPorts);
+    $('https-issue-button')?.addEventListener('click',issueHttpsCertificate);
+    $('https-use-panel-host')?.addEventListener('click',()=>{usePanelHostForHttps();syncHttpsEnableAvailability();});
+    $('https-port')?.addEventListener('input',()=>renderHttpsPorts(httpsState?.ports||{},Number($('https-port')?.value||443)));
+    $('https-target')?.addEventListener('input',syncHttpsEnableAvailability);
+    $('https-target-type')?.addEventListener('change',e=>{const f=$('https-target');if(f)f.placeholder=e.currentTarget.value==='ip'?'203.0.113.10':'wg.example.com';syncHttpsEnableAvailability();});
+    document.querySelectorAll('[data-copy-path]').forEach(button=>button.addEventListener('click',()=>copyHttpsPath(button.dataset.copyPath)));
+    if(page==='settings')loadHttpsStatus();
   }
 
   let telegramState = null;
@@ -1455,7 +2229,7 @@
       const d=await r.json(); if(!r.ok)throw new Error(d.error||t('settings.full_backup_restore_failed','Restore failed'));
       operationStatus('migration-backup-status',t('settings.full_backup_restored','Backup restored successfully. Sign in with an account from the restored backup.'),'success');
       toast(t('settings.full_backup_restored_short','Backup restored.'));
-      setTimeout(()=>{location.href='/login';},1200);
+      setTimeout(()=>{location.href=appUrl('/login');},1200);
     }catch(e){
       operationStatus('migration-backup-status',e.message,'error'); toast(e.message);
       button.disabled=false; if(download)download.disabled=false;if(select)select.disabled=false;
@@ -1630,7 +2404,29 @@
   function bindAppSettings(){ $('app-settings-form')?.addEventListener('submit',saveAppSettings); $('save-backup-settings-button')?.addEventListener('click',()=>$('app-settings-form')?.requestSubmit()); }
 
   function setTheme(value){ localStorage.setItem('wgtools.theme',value); let actual=value; if(value==='system')actual=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'; document.documentElement.dataset.theme=actual; }
-  function initSettings(){ const theme=localStorage.getItem('wgtools.theme')||'dark'; setTheme(theme); const s=$('theme-select'); if(s){s.value=theme;s.addEventListener('change',()=>setTheme(s.value));} const l=$('language-select'); if(l){l.value=window.WGToolsI18n.getLanguage();l.addEventListener('change',()=>window.WGToolsI18n.setLanguage(l.value));} }
+  function setSidebarCollapsed(collapsed,persist=true){
+    const next=Boolean(collapsed);
+    document.body.classList.toggle('sidebar-collapsed',next);
+    document.documentElement.classList.remove('sidebar-pref-collapsed');
+    if(persist){try{localStorage.setItem('wgtools.sidebar.collapsed',next?'1':'0');}catch(_){}}
+    const toggle=$('sidebar-collapsed-toggle');if(toggle)toggle.checked=next;
+  }
+  function initSettings(){
+    const theme=localStorage.getItem('wgtools.theme')||'dark';setTheme(theme);
+    const s=$('theme-select');if(s){s.value=theme;s.addEventListener('change',()=>setTheme(s.value));}
+    const l=$('language-select');if(l){l.value=window.WGToolsI18n.getLanguage();l.addEventListener('change',()=>window.WGToolsI18n.setLanguage(l.value));}
+    const sidebarToggle=$('sidebar-collapsed-toggle');
+    if(sidebarToggle){
+      let collapsed=false;try{collapsed=localStorage.getItem('wgtools.sidebar.collapsed')==='1';}catch(_){}
+      sidebarToggle.checked=collapsed;
+      sidebarToggle.addEventListener('change',()=>setSidebarCollapsed(sidebarToggle.checked));
+    }
+  }
+  function initSidebar(){
+    let collapsed=false;
+    try{collapsed=localStorage.getItem('wgtools.sidebar.collapsed')==='1';}catch(_){}
+    setSidebarCollapsed(collapsed,false);
+  }
 
   function fillCreateInterfaceForm(){
     const x=interfacesData.suggested||{};
@@ -1639,6 +2435,7 @@
     if($('new-interface-vpn-network'))$('new-interface-vpn-network').value=x.vpn_network||'10.0.1.0/24';
     if($('new-interface-server-address'))$('new-interface-server-address').value=x.server_address||firstHostFromCidr(x.vpn_network||'10.0.1.0/24')||'';
     if($('new-interface-port'))$('new-interface-port').value=x.listen_port||51821;
+    if($('new-interface-mtu'))$('new-interface-mtu').value=x.mtu||'';
     if($('new-interface-uplink'))$('new-interface-uplink').value=x.uplink_interface||snapshot?.system?.default_uplink||'';
     if($('new-interface-gateway'))$('new-interface-gateway').value=x.gateway||snapshot?.system?.default_gateway||'';
     if($('new-interface-local-network'))$('new-interface-local-network').value=x.local_network||snapshot?.system?.local_network||'';
@@ -1656,7 +2453,7 @@
     event.preventDefault();const button=$('interface-create-save');if(!button)return;
     const payload={
       interface:$('new-interface-name').value.trim(),display_name:$('new-interface-display-name').value.trim(),
-      vpn_network:$('new-interface-vpn-network').value.trim(),server_address:$('new-interface-server-address').value.trim(),listen_port:Number($('new-interface-port').value),
+      vpn_network:$('new-interface-vpn-network').value.trim(),server_address:$('new-interface-server-address').value.trim(),listen_port:Number($('new-interface-port').value),mtu:Number($('new-interface-mtu').value||0),
       uplink_interface:$('new-interface-uplink').value.trim(),gateway:$('new-interface-gateway').value.trim(),local_network:$('new-interface-local-network').value.trim(),policy_table:$('new-interface-policy-table').value.trim(),
       nat_enabled:$('new-interface-nat').checked,ip_forwarding:$('new-interface-forwarding').checked,
     };
@@ -1666,8 +2463,8 @@
     try{
       const r=await fetch('/api/interfaces/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||t('interfaces.create_failed','Interface could not be created'));
       operationStatus('interface-create-status',t('interfaces.created','Interface created successfully.'),'success');toast(t('interfaces.created','Interface created successfully.'));
-      setInterfaceCookie(payload.interface);setTimeout(()=>{location.href='/server';},500);
-    }catch(e){operationStatus('interface-create-status',e.message,'error');toast(e.message);}finally{button.disabled=false;}
+      setInterfaceCookie(payload.interface);setTimeout(()=>{location.href=appUrl('/server');},500);
+    }catch(e){const message=localizedServerError(e.message);operationStatus('interface-create-status',message,'error');toast(message);}finally{button.disabled=false;}
   }
   async function deleteInterface(name){
     const item=(interfacesData.interfaces||[]).find(x=>x.name===name);if(!item)return;
@@ -1683,7 +2480,7 @@
       const backupName=String(d.backup||'').split('/').pop()||'—';
       toast(t('interfaces.deleted','Interface deleted. Backup: {backup}').replace('{backup}',backupName),5000);
       if(d.next_interface)setInterfaceCookie(d.next_interface);
-      setTimeout(()=>{location.href='/server';},600);
+      setTimeout(()=>{location.href=appUrl('/server');},600);
     }catch(e){toast(e.message,5000);if(button)button.disabled=false;}
   }
 
@@ -1701,20 +2498,30 @@
   }
 
   async function boot(){
-    setTheme(localStorage.getItem('wgtools.theme')||'dark'); initSettings(); bindDelayedTooltips(); bindHelp(); bindInterfaceSwitcher(); bindInterfaceManager(); bindServerTabs(); bindVps(); bindAppSettings(); bindUpdates(); bindMigrationBackup(); bindTelegramSettings(); bindWireGuardControls(); bindProvisioning(); bindServerEditor(); bindServerRules(); bindClientManagement(); bindRawConfigEditor(); bindUserManagement(); bindAudit();
+    setTheme(localStorage.getItem('wgtools.theme')||'dark'); initSettings(); initSidebar(); bindDelayedTooltips(); bindHelp(); bindInterfaceSwitcher(); bindInterfaceManager(); bindServerTabs(); bindSettingsTabs(); bindNodes(); bindVps(); bindAppSettings(); bindUpdates(); bindMigrationBackup(); bindTelegramSettings(); bindMailSettings(); bindHttpsSettings(); bindWireGuardControls(); bindProvisioning(); bindServerEditor(); bindServerRules(); bindClientManagement(); bindRawConfigEditor(); bindUserManagement(); bindAudit();
     restoreUpdateNotice();
     $('refresh-button')?.addEventListener('click',()=>fetchSnapshot(true));
+    $('traffic-reset-button')?.addEventListener('click',resetTraffic);
     const dashboardSearch=$('dashboard-peer-search'), dashboardSearchClear=$('dashboard-peer-search-clear');
     const syncDashboardSearchClear=()=>{if(dashboardSearchClear) dashboardSearchClear.hidden=!String(dashboardSearch?.value||'').length;};
     dashboardSearch?.addEventListener('input',()=>{syncDashboardSearchClear();if(snapshot)renderDashboard(snapshot);});
     dashboardSearchClear?.addEventListener('click',()=>{if(!dashboardSearch)return;dashboardSearch.value='';syncDashboardSearchClear();dashboardSearch.focus();if(snapshot)renderDashboard(snapshot);});
     syncDashboardSearchClear();
     $('diagnostics-button')?.addEventListener('click',diagnostics);
-    await fetchInterfaces(true);
-    await fetchSnapshot();
+    await Promise.all([fetchInterfaces(true),fetchSnapshot()]);
+    if(snapshot)renderHeader(snapshot);
     refreshUpdateNotice();
     updateNoticeTimer=setInterval(refreshUpdateNotice,10*60*1000);
-    if(page==='dashboard'){await loadMetricsHistory();historyTimer=setInterval(loadMetricsHistory,60*1000);}
+    if(page==='dashboard'){
+      loadMetricsHistory();
+      loadDashboardDiagnostics();
+      historyTimer=setInterval(loadMetricsHistory,60*1000);
+      dashboardDiagnosticsTimer=setInterval(loadDashboardDiagnostics,60*1000);
+    }
+    if(page==='server'){
+      loadServerDiagnostics();
+      serverDiagnosticsTimer=setInterval(loadServerDiagnostics,60*1000);
+    }
     if(page!=='settings') timer=setInterval(()=>fetchSnapshot(false),Math.max(2,refreshSeconds)*1000);
   }
   boot();

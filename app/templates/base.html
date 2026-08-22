@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
   <script>
     (() => {
       try {
@@ -11,6 +12,9 @@
           ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
           : savedTheme;
         document.documentElement.dataset.theme = actualTheme;
+
+        const sidebarCollapsed = localStorage.getItem('wgtools.sidebar.collapsed') === '1';
+        if (sidebarCollapsed) document.documentElement.classList.add('sidebar-pref-collapsed');
 
         const savedLanguage = localStorage.getItem('wgtools.language');
         const cookieMatch = document.cookie.match(/(?:^|;\s*)wgtools_language=([^;]+)/);
@@ -24,14 +28,14 @@
     })();
   </script>
   <title>{{ app_name }}</title>
-  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/favicon.png?v={{ version }}">
-  <link rel="apple-touch-icon" href="/static/img/wgtools-logo.png?v={{ version }}">
-  <link rel="stylesheet" href="/static/css/app.css?v={{ version }}">
+  <link rel="icon" type="image/png" sizes="32x32" href="{{ base_path }}/static/img/favicon.png?v={{ version }}">
+  <link rel="apple-touch-icon" href="{{ base_path }}/static/img/wgtools-logo.png?v={{ version }}">
+  <link rel="stylesheet" href="{{ base_path }}/static/css/app.css?v={{ version }}">
 </head>
-<body data-page="{{ page }}" data-interface="{{ interface }}" data-refresh="{{ refresh_seconds }}" data-online-threshold="{{ online_threshold }}">
+<body data-base-path="{{ base_path }}" data-page="{{ page }}" data-interface="{{ interface }}" data-refresh="{{ refresh_seconds }}" data-online-threshold="{{ online_threshold }}">
   <header class="topbar">
     <div class="brand">
-      <img class="brand-mark brand-logo" src="/static/img/wgtools-logo.png?v={{ version }}" alt="WGTools">
+      <img class="brand-mark brand-logo" src="{{ base_path }}/static/img/wgtools-logo.png?v={{ version }}" alt="WGTools">
       <div>
         <div class="brand-title">WGTools</div>
         <div class="brand-subtitle">WireGuard Server Manager · v{{ version }}</div>
@@ -53,19 +57,36 @@
     </div>
   </header>
 
-  <aside class="sidebar">
-    <nav>
-      <a href="/" class="nav-item {% if page == 'dashboard' %}active{% endif %}"><span class="nav-icon">⌂</span><span data-i18n="nav.dashboard">{{ tr('nav.dashboard') }}</span></a>
-      <a href="/server" class="nav-item {% if page == 'server' %}active{% endif %}"><span class="nav-icon">⚙</span><span data-i18n="nav.server">{{ tr('nav.server') }}</span></a>
-      <a href="/clients" class="nav-item {% if page == 'clients' %}active{% endif %}"><span class="nav-icon">≡</span><span data-i18n="nav.clients">{{ tr('nav.clients') }}</span></a>
-      <a href="/settings" class="nav-item {% if page == 'settings' %}active{% endif %}"><span class="nav-icon">◈</span><span data-i18n="nav.settings">{{ tr('nav.settings') }}</span></a>
-    </nav>
-    <div class="sidebar-footer">
-      <a class="sidebar-update-notice" id="sidebar-update-notice" href="/settings#about" hidden title="{{ tr('settings.update_sidebar_hint') }}">
-        <span class="sidebar-update-mark">↑</span>
-        <span class="sidebar-update-copy"><strong>{{ tr('settings.update_sidebar') }}</strong><small id="sidebar-update-version"></small></span>
+  <aside class="sidebar" id="sidebar">
+    <nav aria-label="{{ tr('nav.navigation') }}">
+      <a href="{{ base_path }}/" class="nav-item {% if page == 'dashboard' %}active{% endif %}" data-tooltip="{{ tr('nav.dashboard') }}">
+        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10.5V20h13v-9.5"/><path d="M9.5 20v-6h5v6"/></svg></span>
+        <span class="nav-label" data-i18n="nav.dashboard">{{ tr('nav.dashboard') }}</span>
       </a>
-      <div class="sidebar-version">WGTools<br><span>v{{ version }}</span></div>
+      <a href="{{ base_path }}/server" class="nav-item {% if page == 'server' %}active{% endif %}" data-tooltip="{{ tr('nav.server') }}">
+        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/><path d="M8 7h.01M8 17h.01M12 7h5M12 17h5"/></svg></span>
+        <span class="nav-label" data-i18n="nav.server">{{ tr('nav.server') }}</span>
+      </a>
+      <a href="{{ base_path }}/clients" class="nav-item {% if page == 'clients' %}active{% endif %}" data-tooltip="{{ tr('nav.clients') }}">
+        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3.5 19c.6-3.4 2.5-5 5.5-5s4.9 1.6 5.5 5"/><circle cx="17" cy="9" r="2.3"/><path d="M15.5 14.5c2.8-.4 4.5 1.1 5 4.5"/></svg></span>
+        <span class="nav-label" data-i18n="nav.clients">{{ tr('nav.clients') }}</span>
+      </a>
+      <a href="{{ base_path }}/settings" class="nav-item {% if page == 'settings' %}active{% endif %}" data-tooltip="{{ tr('nav.settings') }}">
+        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.5 1A7 7 0 0 0 14.3 5L14 2h-4l-.3 3a7 7 0 0 0-2.1 1.2l-2.5-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.5-1A7 7 0 0 0 9.7 19l.3 3h4l.3-3a7 7 0 0 0 2.1-1.2l2.5 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2Z"/></svg></span>
+        <span class="nav-label" data-i18n="nav.settings">{{ tr('nav.settings') }}</span>
+      </a>
+    </nav>
+    <div class="sidebar-bottom">
+      <div class="sidebar-footer">
+        <a class="sidebar-update-notice" id="sidebar-update-notice" href="{{ base_path }}/settings#about" hidden title="{{ tr('settings.update_sidebar_hint') }}">
+          <span class="sidebar-update-mark">↑</span>
+          <span class="sidebar-update-copy"><strong>{{ tr('settings.update_sidebar') }}</strong><small id="sidebar-update-version"></small></span>
+        </a>
+        <a class="sidebar-project-link" href="https://github.com/KindMich/WGTools" target="_blank" rel="noopener noreferrer" data-tooltip="{{ tr('nav.project_github') }}">
+          <img class="sidebar-project-logo" src="{{ base_path }}/static/img/wgtools-logo.png?v={{ version }}" alt="">
+          <span class="sidebar-project-copy">WGTools - v{{ version }}</span>
+        </a>
+      </div>
     </div>
   </aside>
 
@@ -129,7 +150,7 @@
   <script>
     window.WGTOOLS_I18N = {language: {{ language|tojson }}, messages: {{ messages_json|safe }}};
   </script>
-  <script src="/static/js/i18n.js?v={{ version }}"></script>
-  <script src="/static/js/app.js?v={{ version }}"></script>
+  <script src="{{ base_path }}/static/js/i18n.js?v={{ version }}"></script>
+  <script src="{{ base_path }}/static/js/app.js?v={{ version }}"></script>
 </body>
 </html>

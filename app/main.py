@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import secrets
 import threading
@@ -18,22 +19,41 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 
-from app.core.auth import authenticate, create_user, delete_user, get_user, init_database, list_users, load_session_secret, set_password, user_count
-from app.core.audit import init_audit_database, list_audit, record_wireguard_connections, write_audit
+from app.core.auth import (
+    authenticate, create_user, delete_user, get_user, init_database, list_users,
+    load_session_secret, set_password, update_user_email, user_count,
+)
+from app.core.audit import init_audit_database, list_audit, merge_wireguard_last_seen, record_wireguard_connections, write_audit
 from app.core.helper import HelperError, run_helper
 from app.core.settings import APP_NAME, ONLINE_THRESHOLD_SECONDS, REFRESH_SECONDS, SESSION_MAX_AGE_SECONDS, VERSION, WG_INTERFACE
 from app.core.preferences import get_preferences, init_preferences, update_preferences
 from app.core.telegram_config import get_telegram_settings, init_telegram_settings, test_telegram_connection, update_telegram_settings
+from app.core.mail_config import (
+    get_mail_settings, init_mail_settings, mask_email, password_recovery_available,
+    send_test_email, update_mail_settings,
+)
+from app.core.password_reset import (
+    confirm_password_reset, init_password_reset_database, issue_password_reset,
+    public_reset_request_allowed, request_password_reset,
+)
 from app.core.help_content import get_help_sections
 from app.core.vps import (
     delete_vps_candidate, detach_vps, init_vps_database, install_relay, list_vps,
     preflight_vps, reconcile_local_relays, relay_health, save_vps_candidate,
+)
+from app.core.nodes import (
+    DEFAULT_LISTEN_PORT as NODE_DEFAULT_LISTEN_PORT,
+    DEFAULT_TRANSPORT_NETWORK as NODE_DEFAULT_TRANSPORT_NETWORK,
+    connect_to_hub, create_join_code, disable_nodes, enable_hub, get_nodes_status,
+    init_nodes_database, node_control_server_loop, node_details, reconcile_node,
+    remove_peer, sync_spoke_once, update_local_settings,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 LOCALE_DIR = BASE_DIR / "locales"
 SUPPORTED_LANGUAGES = {"en", "ru"}
 DEFAULT_LANGUAGE = "en"
+PROCESS_INSTANCE = secrets.token_urlsafe(12)
 
 
 def _load_locales() -> dict[str, dict[str, str]]:
@@ -56,14 +76,20 @@ init_database()
 init_audit_database()
 init_preferences()
 init_telegram_settings()
+init_mail_settings()
+init_password_reset_database()
 init_vps_database()
+init_nodes_database()
 # Installed Relay state is durable in SQLite. If this is a restored/reinstalled
 # WGTools host, rebuild only the missing local transport and reuse the VPS tenant.
 reconcile_local_relays()
+reconcile_node()
 
 _metrics_sampler_started = False
 _update_notice_started = False
 _wg_connection_audit_started = False
+_node_sync_started = False
+_node_control_thread: threading.Thread | None = None
 
 
 def _metrics_sampler_loop() -> None:
@@ -115,7 +141,7 @@ def _wg_connection_audit_loop() -> None:
                 if not iface or not item.get("configured") or is_internal_interface(iface):
                     continue
                 try:
-                    snapshot = run_helper("snapshot", interface=iface)
+                    snapshot = run_helper("snapshot", {"view": "peers"}, interface=iface)
                     record_wireguard_connections(iface, list(snapshot.get("peers") or []), online_threshold)
                 except Exception:
                     continue
@@ -133,11 +159,43 @@ def _start_wg_connection_audit() -> None:
     threading.Thread(target=_wg_connection_audit_loop, name="wgtools-wg-audit", daemon=True).start()
 
 
+def _node_sync_loop() -> None:
+    while True:
+        try:
+            sync_spoke_once()
+        except Exception:
+            pass
+        time.sleep(15)
+
+
+@app.on_event("startup")
+def _start_node_sync() -> None:
+    global _node_sync_started
+    if _node_sync_started:
+        return
+    _node_sync_started = True
+    threading.Thread(target=_node_sync_loop, name="wgtools-node-sync", daemon=True).start()
+
+
+@app.on_event("startup")
+def _start_node_control() -> None:
+    global _node_control_thread
+    if _node_control_thread is not None and _node_control_thread.is_alive():
+        return
+    _node_control_thread = threading.Thread(
+        target=node_control_server_loop,
+        name="wgtools-node-control",
+        daemon=True,
+    )
+    _node_control_thread.start()
+
+
 class CreateServerRequest(BaseModel):
     display_name: str = Field(default="", max_length=64)
     vpn_network: str = Field(min_length=3, max_length=64)
     server_address: str = Field(default="", max_length=64)
     listen_port: int = Field(default=51820, ge=1, le=65535)
+    mtu: int = Field(default=0, ge=0, le=65535)
     uplink_interface: str = Field(min_length=1, max_length=15)
     gateway: str = Field(default="", max_length=64)
     local_network: str = Field(default="", max_length=64)
@@ -163,6 +221,7 @@ class ServerSettingsRequest(BaseModel):
     vpn_network: str = Field(min_length=3, max_length=64)
     server_address: str = Field(min_length=3, max_length=64)
     listen_port: int = Field(default=51820, ge=1, le=65535)
+    mtu: int = Field(default=0, ge=0, le=65535)
     uplink_interface: str = Field(min_length=1, max_length=15)
     gateway: str = Field(default="", max_length=64)
     local_network: str = Field(default="", max_length=64)
@@ -171,6 +230,18 @@ class ServerSettingsRequest(BaseModel):
     ip_forwarding: bool = True
     forward_from_vpn: bool = True
     forward_to_vpn: bool = True
+
+
+class HttpsRequest(BaseModel):
+    target_type: str = Field(default="domain", max_length=16)
+    target: str = Field(min_length=1, max_length=255)
+    email: str = Field(min_length=3, max_length=254)
+    https_port: int = Field(default=443, ge=1, le=65535)
+    access_path: str = Field(default="", max_length=100)
+
+
+class HttpsPortsRequest(BaseModel):
+    https_port: int = Field(default=443, ge=1, le=65535)
 
 
 class ClientRequest(BaseModel):
@@ -193,6 +264,7 @@ class ClientRequest(BaseModel):
     policy_deny: list[str] = Field(default_factory=list)
     config_mode: str = Field(default="", max_length=16)
     use_preshared_key: bool = True
+    peer_isolation: bool = False
     expires_at: int = Field(default=0, ge=0, le=4102444800)
     expiration_action: str = Field(default="delete", max_length=16)
     access_schedule_enabled: bool = False
@@ -296,6 +368,60 @@ class RawConfigRequest(BaseModel):
 class AuthRequest(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=256)
+    email: str = Field(default="", max_length=254)
+
+
+class UserEmailRequest(BaseModel):
+    email: str = Field(default="", max_length=254)
+
+
+class MailSettingsRequest(BaseModel):
+    enabled: bool = False
+    smtp_host: str = Field(default="", max_length=253)
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    security: str = Field(default="starttls", max_length=16)
+    username: str = Field(default="", max_length=254)
+    password: str = Field(default="", max_length=512)
+    clear_password: bool = False
+    from_email: str = Field(default="", max_length=254)
+    from_name: str = Field(default="WGTools", max_length=120)
+
+
+class MailTestRequest(BaseModel):
+    recipient: str = Field(min_length=3, max_length=254)
+
+
+class PasswordResetRequest(BaseModel):
+    identifier: str = Field(min_length=1, max_length=254)
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    identifier: str = Field(min_length=1, max_length=254)
+    code: str = Field(min_length=6, max_length=6)
+    password: str = Field(min_length=8, max_length=256)
+
+
+class NodeHubEnableRequest(BaseModel):
+    node_name: str = Field(default="", max_length=64)
+    listen_port: int = Field(default=NODE_DEFAULT_LISTEN_PORT, ge=1, le=65535)
+    transport_network: str = Field(default=NODE_DEFAULT_TRANSPORT_NETWORK, max_length=64)
+    published_networks: list[str] | None = None
+    extra_networks: list[str] = Field(default_factory=list)
+
+
+class NodeConnectRequest(BaseModel):
+    node_name: str = Field(default="", max_length=64)
+    hub_endpoint: str = Field(min_length=1, max_length=320)
+    join_code: str = Field(min_length=8, max_length=256)
+    published_networks: list[str] | None = None
+    extra_networks: list[str] = Field(default_factory=list)
+
+
+class NodeSettingsRequest(BaseModel):
+    node_name: str = Field(default="", max_length=64)
+    panel_url: str = Field(default="", max_length=512)
+    published_networks: list[str] | None = None
+    extra_networks: list[str] = Field(default_factory=list)
 
 
 class AppSettingsRequest(BaseModel):
@@ -328,7 +454,7 @@ def request_language(request: Request) -> str:
 
 
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
-INTERNAL_INTERFACE_PREFIXES = ("wgrly",)
+INTERNAL_INTERFACE_PREFIXES = ("wgrly", "wgnode")
 
 
 def is_internal_interface(name: str) -> bool:
@@ -342,6 +468,25 @@ def request_interface(request: Request) -> str:
         fallback = str(WG_INTERFACE or "wg0").strip()
         return fallback if IFACE_RE.fullmatch(fallback) and not is_internal_interface(fallback) else "wg0"
     return value
+
+
+def request_base_path(request: Request) -> str:
+    value = str(request.scope.get("root_path") or "").rstrip("/")
+    return value if value.startswith("/") else ""
+
+
+def request_route_path(request: Request) -> str:
+    path = request.url.path
+    base = request_base_path(request)
+    if base and path.startswith(base):
+        path = path[len(base):] or "/"
+    return path
+
+
+def app_url(request: Request, path: str) -> str:
+    base = request_base_path(request)
+    suffix = path if path.startswith("/") else f"/{path}"
+    return f"{base}{suffix}" or "/"
 
 
 def render(request: Request, template: str, page: str, title_key: str) -> HTMLResponse:
@@ -360,6 +505,7 @@ def render(request: Request, template: str, page: str, title_key: str) -> HTMLRe
             "app_name": APP_NAME,
             "version": VERSION,
             "page": page,
+            "base_path": request_base_path(request),
             "title_key": title_key,
             "interface": request_interface(request),
             "refresh_seconds": preferences["refresh_seconds"],
@@ -371,6 +517,7 @@ def render(request: Request, template: str, page: str, title_key: str) -> HTMLRe
             "current_user": get_user(int(request.session.get("user_id", 0))) if request.session.get("user_id") else None,
             "help_sections": get_help_sections(language),
         },
+        headers={"X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"},
     )
 
 
@@ -388,11 +535,20 @@ def render_auth(request: Request, template: str, page: str, error: str = "") -> 
             "app_name": APP_NAME,
             "version": VERSION,
             "page": page,
+            "base_path": request_base_path(request),
             "language": language,
             "tr": tr,
             "error": error,
+            "password_recovery_available": password_recovery_available(),
         },
+        headers={"X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"},
     )
+
+
+def request_ip(request: Request | None) -> str:
+    if request is None or request.client is None:
+        return ""
+    return str(request.client.host or "")[:120]
 
 
 def audit_username(request: Request | None = None, fallback: str = "system") -> str:
@@ -411,12 +567,16 @@ def audit_action(request: Request | None, action: str, *, object: str = "", resu
 
 
 PUBLIC_PREFIXES = ("/static/",)
-PUBLIC_PATHS = {"/healthz", "/login", "/setup", "/api/auth/login", "/api/auth/setup"}
+PUBLIC_PATHS = {
+    "/healthz", "/robots.txt", "/login", "/setup", "/forgot-password",
+    "/api/auth/login", "/api/auth/setup",
+    "/api/auth/password-reset/request", "/api/auth/password-reset/confirm",
+}
 
 
 @app.middleware("http")
 async def require_authentication(request: Request, call_next):
-    path = request.url.path
+    path = request_route_path(request)
     if path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
         return await call_next(request)
 
@@ -425,17 +585,32 @@ async def require_authentication(request: Request, call_next):
     current = get_user(int(user_id)) if user_id else None
     if user_id and not current:
         request.session.clear()
+    if current:
+        current_version = int(current.get("session_version") or 1)
+        session_version = request.session.get("session_version")
+        if session_version is None:
+            # Sessions created before this feature may be upgraded only while the
+            # account still has its initial session version. After any password
+            # change/reset, an old cookie without a version must be rejected.
+            if current_version == 1:
+                request.session["session_version"] = current_version
+            else:
+                request.session.clear()
+                current = None
+        elif int(session_version) != current_version:
+            request.session.clear()
+            current = None
 
     if not users_exist:
         if path.startswith("/api/"):
             return JSONResponse(status_code=428, content={"ok": False, "error": "Initial user setup is required"})
-        return RedirectResponse(url="/setup", status_code=303)
+        return RedirectResponse(url=app_url(request, "/setup"), status_code=303)
 
     if not current:
         if path.startswith("/api/"):
             return JSONResponse(status_code=401, content={"ok": False, "error": "Authentication required"})
         next_path = path if path.startswith("/") else "/"
-        return RedirectResponse(url=f"/login?next={next_path}", status_code=303)
+        return RedirectResponse(url=f"{app_url(request, '/login')}?next={next_path}", status_code=303)
 
     request.state.current_user = current
     return await call_next(request)
@@ -453,21 +628,37 @@ app.add_middleware(
 )
 
 
+@app.get("/robots.txt", include_in_schema=False)
+def robots_txt():
+    return Response(
+        content="User-agent: *\nDisallow: /\n",
+        media_type="text/plain",
+        headers={"X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"},
+    )
+
+
 @app.get("/setup", response_class=HTMLResponse)
 def setup_page(request: Request):
     if user_count() > 0:
-        return RedirectResponse(url="/login", status_code=303)
+        return RedirectResponse(url=app_url(request, "/login"), status_code=303)
     return render_auth(request, "setup.html", "setup")
 
 
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
     if user_count() == 0:
-        return RedirectResponse(url="/setup", status_code=303)
+        return RedirectResponse(url=app_url(request, "/setup"), status_code=303)
     user_id = request.session.get("user_id")
     if user_id and get_user(int(user_id)):
-        return RedirectResponse(url="/", status_code=303)
+        return RedirectResponse(url=app_url(request, "/"), status_code=303)
     return render_auth(request, "login.html", "login")
+
+
+@app.get("/forgot-password", response_class=HTMLResponse)
+def forgot_password_page(request: Request):
+    if user_count() == 0:
+        return RedirectResponse(url=app_url(request, "/setup"), status_code=303)
+    return render_auth(request, "forgot_password.html", "forgot-password")
 
 
 @app.post("/api/auth/setup")
@@ -475,11 +666,12 @@ def api_auth_setup(request: Request, payload: AuthRequest):
     if user_count() > 0:
         return JSONResponse(status_code=409, content={"ok": False, "error": "Initial setup has already been completed"})
     try:
-        user = create_user(payload.username, payload.password)
+        user = create_user(payload.username, payload.password, payload.email)
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
     request.session.clear()
     request.session["user_id"] = int(user["id"])
+    request.session["session_version"] = int(user.get("session_version") or 1)
     try:
         write_audit(str(user["username"]), "auth.first_user_created", object=user["username"], result="created")
     except Exception:
@@ -492,17 +684,86 @@ def api_auth_login(request: Request, payload: AuthRequest):
     user = authenticate(payload.username, payload.password)
     if not user:
         try:
-            write_audit(str(payload.username or "unknown"), "auth.login_failed", object="login", result="invalid credentials")
+            ip = request_ip(request)
+            obj = f"login · IP {ip}" if ip else "login"
+            write_audit(str(payload.username or "unknown"), "auth.login_failed", object=obj, result="invalid credentials")
         except Exception:
             pass
         return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid username or password"})
     request.session.clear()
     request.session["user_id"] = int(user["id"])
+    request.session["session_version"] = int(user.get("session_version") or 1)
     try:
         write_audit(str(user["username"]), "auth.login", object=user["username"], result="ok")
     except Exception:
         pass
     return {"ok": True, "user": user}
+
+
+def _deliver_public_password_reset(identifier: str, ip: str, language: str) -> None:
+    try:
+        result = request_password_reset(identifier, request_ip=ip, rate_checked=True, language=language)
+        if result.get("delivered"):
+            actor = str(result.get("username") or "anonymous")
+            write_audit(
+                actor,
+                "auth.password_reset_code_sent",
+                object=actor,
+                result="sent",
+                details={"email": result.get("masked_email"), "ip": ip},
+            )
+    except Exception as exc:
+        try:
+            write_audit("anonymous", "auth.password_reset_failed", object=f"password recovery · IP {ip}" if ip else "password recovery", result=f"error: {exc}")
+        except Exception:
+            pass
+
+
+@app.post("/api/auth/password-reset/request")
+def api_auth_password_reset_request(request: Request, payload: PasswordResetRequest):
+    generic = {
+        "ok": True,
+        "message": "If the account exists and has an email address, a password reset code has been sent.",
+    }
+    ip = request_ip(request)
+    try:
+        allowed = public_reset_request_allowed(payload.identifier, ip)
+        if allowed:
+            # Log accepted recovery requests, but do not let a rate-limited public
+            # endpoint become an unlimited Audit-log flooding path.
+            write_audit("anonymous", "auth.password_reset_requested", object=f"password recovery · IP {ip}" if ip else "password recovery", result="accepted")
+            threading.Thread(
+                target=_deliver_public_password_reset,
+                args=(str(payload.identifier), ip, request_language(request)),
+                name="wgtools-password-reset",
+                daemon=True,
+            ).start()
+    except Exception:
+        # Public recovery deliberately returns the same response on internal errors.
+        pass
+    return generic
+
+
+@app.post("/api/auth/password-reset/confirm")
+def api_auth_password_reset_confirm(request: Request, payload: PasswordResetConfirmRequest):
+    ip = request_ip(request)
+    try:
+        result = confirm_password_reset(payload.identifier, payload.code, payload.password)
+        write_audit(
+            str(result.get("username") or "anonymous"),
+            "auth.password_reset_completed",
+            object=str(result.get("username") or "password recovery"),
+            result="changed",
+            details={"email": result.get("masked_email"), "ip": ip},
+        )
+        request.session.clear()
+        return {"ok": True}
+    except ValueError:
+        try:
+            write_audit("anonymous", "auth.password_reset_failed", object=f"password recovery · IP {ip}" if ip else "password recovery", result="invalid code")
+        except Exception:
+            pass
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Invalid or expired reset code"})
 
 
 @app.post("/api/auth/logout")
@@ -629,6 +890,79 @@ async def api_migration_restore(request: Request):
     finally:
         _unlink_quiet(path)
 
+@app.get("/api/https/status")
+def api_https_status(request: Request):
+    try:
+        return run_helper("https_status", interface=request_interface(request))
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/https/ports")
+def api_https_ports(payload: HttpsPortsRequest, request: Request):
+    try:
+        return run_helper("https_ports", {"https_port": payload.https_port}, interface=request_interface(request))
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/https/issue")
+def api_https_issue(payload: HttpsRequest, request: Request):
+    try:
+        result = run_helper("https_issue", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "https.certificate_issued", object=payload.target, result="issued", details={"type": payload.target_type, "email": mask_email(payload.email)})
+        return result
+    except HelperError as exc:
+        audit_action(request, "https.certificate_failed", object=payload.target, result=f"error: {exc}", details={"type": payload.target_type})
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/https/enable")
+def api_https_enable(payload: HttpsRequest, request: Request):
+    try:
+        result = run_helper("https_enable", payload.model_dump(), interface=request_interface(request))
+        audit_action(request, "https.enabled", object=payload.target, result="enabled")
+        return result
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/https/disable")
+def api_https_disable(request: Request):
+    try:
+        result = run_helper("https_disable", interface=request_interface(request))
+        audit_action(request, "https.disabled", object="built-in HTTPS", result="disabled")
+        return result
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/mail/settings")
+def api_mail_settings():
+    return {"ok": True, "settings": get_mail_settings()}
+
+
+@app.post("/api/mail/settings")
+def api_mail_settings_update(payload: MailSettingsRequest, request: Request):
+    try:
+        settings = update_mail_settings(**payload.model_dump())
+        audit_action(request, "mail.settings_updated", object="SMTP", result="saved", details=payload.model_dump())
+        return {"ok": True, "settings": settings}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/mail/test")
+def api_mail_test(payload: MailTestRequest, request: Request):
+    try:
+        result = send_test_email(payload.recipient, language=request_language(request))
+        audit_action(request, "mail.test_sent", object=mask_email(payload.recipient), result="sent")
+        return result
+    except (ValueError, RuntimeError) as exc:
+        audit_action(request, "mail.test_failed", object=mask_email(payload.recipient), result=f"error: {exc}")
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
 @app.get("/api/telegram/settings")
 def api_telegram_settings():
     return {"ok": True, "settings": get_telegram_settings()}
@@ -665,14 +999,14 @@ def api_telegram_test(request: Request):
 @app.get("/api/users")
 def api_users(request: Request):
     current_id = int(request.session.get("user_id"))
-    return {"ok": True, "users": list_users(), "current_user_id": current_id}
+    return {"ok": True, "users": list_users(), "current_user_id": current_id, "mail_configured": password_recovery_available()}
 
 
 @app.post("/api/users")
 def api_users_create(payload: AuthRequest, request: Request):
     try:
-        user = create_user(payload.username, payload.password)
-        audit_action(request, "user.created", object=user["username"], result="created")
+        user = create_user(payload.username, payload.password, payload.email)
+        audit_action(request, "user.created", object=user["username"], result="created", details={"email": mask_email(str(user.get("email") or ""))})
         return {"ok": True, "user": user}
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
@@ -684,8 +1018,47 @@ def api_users_password(user_id: int, payload: PasswordRequest, request: Request)
         set_password(user_id, payload.password)
         user = get_user(user_id)
         audit_action(request, "user.password_changed", object=str((user or {}).get("username") or user_id), result="changed")
-        return {"ok": True}
+        reauthenticate = user_id == int(request.session.get("user_id") or 0)
+        if reauthenticate:
+            request.session.clear()
+        return {"ok": True, "reauthenticate": reauthenticate}
     except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/users/{user_id}/email")
+def api_users_email(user_id: int, payload: UserEmailRequest, request: Request):
+    try:
+        user = update_user_email(user_id, payload.email)
+        audit_action(
+            request,
+            "user.email_changed",
+            object=str(user.get("username") or user_id),
+            result="changed",
+            details={"email": mask_email(str(user.get("email") or ""))},
+        )
+        return {"ok": True, "user": user}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/users/{user_id}/password-reset")
+def api_users_password_reset(user_id: int, request: Request):
+    user = get_user(user_id)
+    if not user:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "User not found"})
+    try:
+        result = issue_password_reset(user_id, request_ip=request_ip(request), language=request_language(request))
+        audit_action(
+            request,
+            "user.password_reset_sent",
+            object=str(user.get("username") or user_id),
+            result="sent",
+            details={"email": result.get("masked_email")},
+        )
+        return {"ok": True, "masked_email": result.get("masked_email", "")}
+    except (ValueError, RuntimeError) as exc:
+        audit_action(request, "user.password_reset_failed", object=str(user.get("username") or user_id), result=f"error: {exc}")
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
@@ -726,6 +1099,109 @@ def clients(request: Request):
 @app.get("/settings", response_class=HTMLResponse)
 def settings(request: Request):
     return render(request, "settings.html", "settings", "nav.settings")
+
+
+def _node_error_response(exc: Exception, *, status_code: int = 400) -> JSONResponse:
+    content: dict[str, object] = {"ok": False, "error": str(exc)}
+    error_code = str(getattr(exc, "code", "") or getattr(exc, "error_code", ""))
+    if error_code:
+        content["error_code"] = error_code
+    conflicts = getattr(exc, "conflicts", None)
+    if isinstance(conflicts, list):
+        content["conflicts"] = conflicts[:64]
+    return JSONResponse(status_code=status_code, content=content)
+
+
+@app.get("/api/nodes")
+def api_nodes_list():
+    try:
+        return get_nodes_status()
+    except Exception as exc:
+        return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/nodes/{node_id}/details")
+def api_node_details(node_id: str):
+    try:
+        return node_details(node_id)
+    except ValueError as exc:
+        return JSONResponse(status_code=404, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/nodes/hub/enable")
+def api_nodes_hub_enable(payload: NodeHubEnableRequest, request: Request):
+    try:
+        result = enable_hub(payload.model_dump())
+        # Startup hooks of mounted FastAPI apps are not guaranteed to run.
+        # Ensure the control worker exists immediately when HUB mode is enabled,
+        # and restart it if a previous worker ever died unexpectedly.
+        _start_node_control()
+        audit_action(request, "nodes.hub_enabled", object=str(result.get("local", {}).get("name") or "HUB"), result="enabled", details={"listen_port": payload.listen_port, "transport_network": payload.transport_network})
+        return result
+    except (ValueError, RuntimeError) as exc:
+        audit_action(request, "nodes.hub_enabled", object=payload.node_name or "HUB", result="failed", details={"error": str(exc)})
+        return _node_error_response(exc)
+
+
+@app.post("/api/nodes/hub/code")
+def api_nodes_hub_code(request: Request):
+    try:
+        result = create_join_code()
+        audit_action(request, "nodes.join_code_created", object="HUB", result="created", details={"expires_at": result.get("expires_at")})
+        return result
+    except (ValueError, RuntimeError) as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/nodes/connect")
+def api_nodes_connect(payload: NodeConnectRequest, request: Request):
+    try:
+        result = connect_to_hub(payload.model_dump())
+        audit_action(request, "nodes.connected", object=str(result.get("hub", {}).get("hub_name") or payload.hub_endpoint), result="connected", details={"hub_endpoint": payload.hub_endpoint})
+        return result
+    except (ValueError, RuntimeError) as exc:
+        audit_action(request, "nodes.connected", object=payload.hub_endpoint, result="failed", details={"error": str(exc)})
+        return _node_error_response(exc)
+
+
+@app.post("/api/nodes/settings")
+def api_nodes_settings(payload: NodeSettingsRequest, request: Request):
+    try:
+        result = update_local_settings(payload.model_dump())
+        audit_action(request, "nodes.settings_saved", object=str(result.get("local", {}).get("name") or "node"), result="saved")
+        return result
+    except (ValueError, RuntimeError) as exc:
+        return _node_error_response(exc)
+
+
+@app.post("/api/nodes/sync-now")
+def api_nodes_sync_now(request: Request):
+    try:
+        result = sync_spoke_once()
+        audit_action(request, "nodes.synced", object="HUB", result="ok")
+        return result
+    except (ValueError, RuntimeError) as exc:
+        return _node_error_response(exc)
+
+
+@app.delete("/api/nodes/{node_id}")
+def api_nodes_peer_remove(node_id: str, request: Request):
+    try:
+        result = remove_peer(node_id)
+        audit_action(request, "nodes.peer_removed", object=node_id, result="removed")
+        return result
+    except (ValueError, RuntimeError) as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/nodes/disable")
+def api_nodes_disable(request: Request):
+    try:
+        result = disable_nodes()
+        audit_action(request, "nodes.disabled", object="nodes", result="disabled")
+        return result
+    except (ValueError, RuntimeError) as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.get("/api/vps")
@@ -815,6 +1291,7 @@ def api_interface_create(payload: CreateInterfaceRequest, request: Request):
         data = payload.model_dump()
         iface = data.pop("interface")
         result = run_helper("create_server", data, interface=iface)
+        reconcile_node()
         audit_action(request, "interface.created", object=iface, result="created", details=data)
         return result
     except HelperError as exc:
@@ -835,6 +1312,7 @@ def api_interface_name(payload: InterfaceNameRequest, request: Request):
 def api_interface_delete(payload: InterfaceDeleteRequest, request: Request):
     try:
         result = run_helper("interface_delete", {}, interface=payload.interface)
+        reconcile_node()
         audit_action(request, "interface.deleted", object=payload.interface, result="deleted", details={"backup": result.get("backup")})
         return result
     except HelperError as exc:
@@ -842,10 +1320,14 @@ def api_interface_delete(payload: InterfaceDeleteRequest, request: Request):
 
 
 @app.get("/api/snapshot")
-def api_snapshot(request: Request):
+def api_snapshot(request: Request, view: str = "full"):
     try:
         iface = request_interface(request)
-        data = run_helper("snapshot", interface=iface)
+        selected_view = str(view or "full").strip().lower()
+        if selected_view not in {"full", "clients", "dashboard", "server"}:
+            selected_view = "full"
+        data = run_helper("snapshot", {"view": selected_view}, interface=iface)
+        data["peers"] = merge_wireguard_last_seen(iface, list(data.get("peers") or []))
         data["vps_relays"] = [
             {
                 "id": item.get("id"),
@@ -888,6 +1370,17 @@ def api_diagnostics(request: Request):
         return run_helper("diagnostics", interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/traffic/reset")
+def api_traffic_reset(request: Request):
+    try:
+        iface = request_interface(request)
+        result = run_helper("traffic_reset", interface=iface)
+        audit_action(request, "traffic.reset", object=iface, result="reset")
+        return result
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/server/start")
@@ -938,6 +1431,7 @@ def api_create_server(payload: CreateServerRequest, request: Request):
     try:
         iface = request_interface(request)
         result = run_helper("create_server", payload.model_dump(), interface=iface)
+        reconcile_node()
         audit_action(request, "server.created", object=iface, result="created", details=payload.model_dump())
         return result
     except HelperError as exc:
@@ -949,6 +1443,7 @@ def api_server_settings_apply(payload: ServerSettingsRequest, request: Request):
     try:
         iface = request_interface(request)
         result = run_helper("server_settings_apply", payload.model_dump(), interface=iface)
+        reconcile_node()
         audit_action(request, "server.settings_applied", object=iface, result="applied", details=payload.model_dump())
         return result
     except HelperError as exc:
@@ -1028,6 +1523,7 @@ def api_raw_config_apply(payload: RawConfigRequest, request: Request):
     try:
         iface = request_interface(request)
         result = run_helper("raw_config_apply", payload.model_dump(), interface=iface)
+        reconcile_node()
         audit_action(request, "server.raw_config_applied", object=iface, result="applied")
         return result
     except HelperError as exc:
@@ -1038,7 +1534,8 @@ def api_raw_config_apply(payload: RawConfigRequest, request: Request):
 def api_create_client(payload: ClientRequest, request: Request):
     try:
         result = run_helper("create_client", payload.model_dump(), interface=request_interface(request))
-        audit_action(request, "client.created", object=payload.name, result="created", details={"type": payload.type, "connection_mode": payload.connection_mode})
+        reconcile_node()
+        audit_action(request, "client.created", object=payload.name, result="created", details={"type": payload.type, "connection_mode": payload.connection_mode, "peer_isolation": payload.peer_isolation})
         return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
@@ -1048,7 +1545,8 @@ def api_create_client(payload: ClientRequest, request: Request):
 def api_update_client(payload: UpdateClientRequest, request: Request):
     try:
         result = run_helper("update_client", payload.model_dump(), interface=request_interface(request))
-        audit_action(request, "client.updated", object=payload.name, result="updated", details={"type": payload.type, "connection_mode": payload.connection_mode})
+        reconcile_node()
+        audit_action(request, "client.updated", object=payload.name, result="updated", details={"type": payload.type, "connection_mode": payload.connection_mode, "peer_isolation": payload.peer_isolation})
         return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
@@ -1058,17 +1556,24 @@ def api_update_client(payload: UpdateClientRequest, request: Request):
 def api_delete_client(payload: ClientKeyRequest, request: Request):
     try:
         result = run_helper("delete_client", payload.model_dump(), interface=request_interface(request))
+        reconcile_node()
         audit_action(request, "client.deleted", object=str(result.get("name") or "client"), result="deleted")
         return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
-@app.post("/api/clients/psk/rotate")
-def api_rotate_client_psk(payload: ClientKeyRequest, request: Request):
+@app.post("/api/clients/credentials/rotate")
+def api_rotate_client_credentials(payload: ClientKeyRequest, request: Request):
     try:
-        result = run_helper("rotate_psk", payload.model_dump(), interface=request_interface(request))
-        audit_action(request, "client.psk_rotated", object=str(result.get("name") or "client"), result="rotated")
+        result = run_helper("rotate_client_credentials", payload.model_dump(), interface=request_interface(request))
+        audit_action(
+            request,
+            "client.credentials_rotated",
+            object=str(result.get("name") or "client"),
+            result="rotated",
+            details={"psk_rotated": bool(result.get("psk_rotated"))},
+        )
         return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
@@ -1133,7 +1638,8 @@ def api_client_config_download(payload: ClientKeyRequest, request: Request):
 def api_client_qr(payload: ClientKeyRequest, request: Request):
     try:
         data = run_helper("client_config", payload.model_dump(), interface=request_interface(request))
-        audit_action(request, "client.qr_viewed", object=str(data.get("filename") or "client config"), result="shown")
+        # The web UI displays config text and QR in one modal. Opening that modal is
+        # already audited by /api/clients/config, so do not create a duplicate QR row.
         image = qrcode.make(data["config"], image_factory=qrcode.image.svg.SvgPathImage, border=2)
         stream = io.BytesIO()
         image.save(stream)
@@ -1144,4 +1650,48 @@ def api_client_qr(payload: ClientKeyRequest, request: Request):
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "version": VERSION}
+    # Public, non-sensitive readiness endpoint used during live HTTPS port/path
+    # hand-offs. CORS is intentionally limited to this endpoint so the old
+    # browser origin can verify that the *new* WGTools process is ready before
+    # navigating to a different HTTPS port.
+    return JSONResponse(
+        content={"ok": True, "version": VERSION, "instance": PROCESS_INSTANCE},
+        headers={
+            "Cache-Control": "no-store, max-age=0",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
+# When built-in HTTPS has a configured access path, expose the whole application
+# only below that prefix. Direct requests to /, /login, /api, /static, etc. then
+# receive the outer application's normal 404 response. Disabling built-in HTTPS
+# intentionally returns WGTools to its regular unprefixed HTTP mode for reverse proxies.
+def _configured_access_path() -> str:
+    if os.environ.get("WGTOOLS_HTTPS_ENABLED", "0").strip() != "1":
+        return ""
+    raw = os.environ.get("WGTOOLS_ACCESS_PATH", "").strip().strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,96}", raw):
+        return ""
+    return f"/{raw}"
+
+
+ACCESS_PATH = _configured_access_path()
+if ACCESS_PATH:
+    application = FastAPI(title=APP_NAME, version=VERSION, docs_url=None, redoc_url=None)
+    application.mount(ACCESS_PATH, app)
+
+    # Starlette/FastAPI does not run a mounted sub-application's lifespan/startup
+    # handlers as the parent application's own lifespan.  WGTools keeps the web
+    # app mounted below the private HTTPS path, so explicitly start the same
+    # background services from the outer application as well.  The per-service
+    # guards make this safe even if framework lifespan behaviour changes later.
+    @application.on_event("startup")
+    def _start_private_path_background_services() -> None:
+        _start_metrics_sampler()
+        _start_update_notice_checker()
+        _start_wg_connection_audit()
+        _start_node_sync()
+        _start_node_control()
+else:
+    application = app

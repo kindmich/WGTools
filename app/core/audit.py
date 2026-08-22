@@ -26,6 +26,8 @@ SECRET_KEYS = {
     "ssh_password",
     "ssh_private_key",
     "key_passphrase",
+    "reset_code",
+    "verification_code",
 }
 
 
@@ -33,7 +35,7 @@ SECRET_TEXT_PATTERNS = (
     re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])"),
     re.compile(
-        r"(?i)(password|bot[_ -]?token|private[_ -]?key|preshared[_ -]?key|psk|control[_ -]?token|ssh[_ -]?password|key[_ -]?passphrase)"
+        r"(?i)(password|bot[_ -]?token|private[_ -]?key|preshared[_ -]?key|psk|control[_ -]?token|ssh[_ -]?password|key[_ -]?passphrase|reset[_ -]?code|verification[_ -]?code)"
         r"(\s*[:=]\s*)([^\s,;]+)"
     ),
 )
@@ -193,11 +195,16 @@ def record_wireguard_connections(
     with _connection() as conn:
         for peer in peers:
             public_key = str(peer.get("public_key") or "").strip()
+            if not public_key:
+                continue
+            # A configured peer must remain in the durable last-seen state even
+            # when wg(8) currently reports handshake=0 after an interface or host
+            # restart.  Only remove state when the peer itself disappears.
+            seen_public_keys.add(public_key)
             latest_handshake = int(peer.get("latest_handshake") or 0)
             endpoint = str(peer.get("endpoint") or "").strip()
-            if not public_key or latest_handshake <= 0 or not endpoint:
+            if latest_handshake <= 0 or not endpoint:
                 continue
-            seen_public_keys.add(public_key)
             previous = conn.execute(
                 """
                 SELECT latest_handshake,endpoint
@@ -252,3 +259,154 @@ def record_wireguard_connections(
                     (interface, str(state["public_key"])),
                 )
         _prune_audit(conn, now)
+
+def wireguard_last_seen(interface: str, public_key: str, name: str = "") -> dict[str, Any] | None:
+    """Return durable last-seen state for a configured WireGuard peer.
+
+    audit_wg_connection_state is intentionally not subject to the 30-day audit
+    retention window.  For installations affected by the old state-pruning bug,
+    a recent client_connected audit event is used once as a migration fallback
+    and is then promoted back into the durable state table.
+    """
+    init_audit_database()
+    iface = str(interface or "").strip()
+    key = str(public_key or "").strip()
+    if not iface or not key:
+        return None
+    with _connection() as conn:
+        row = conn.execute(
+            """
+            SELECT latest_handshake,endpoint
+            FROM audit_wg_connection_state
+            WHERE interface=? AND public_key=?
+            """,
+            (iface, key),
+        ).fetchone()
+        if row and int(row["latest_handshake"] or 0) > 0:
+            return {
+                "latest_handshake": int(row["latest_handshake"] or 0),
+                "endpoint": str(row["endpoint"] or ""),
+                "source": "state",
+            }
+
+        peer_name = _clean_text(name, 160)
+        if not peer_name:
+            return None
+        event = conn.execute(
+            """
+            SELECT created_at,details
+            FROM audit_log
+            WHERE action='wireguard.client_connected' AND object=?
+            ORDER BY created_at DESC,id DESC
+            LIMIT 1
+            """,
+            (f"{iface} · {peer_name}",),
+        ).fetchone()
+        if not event:
+            return None
+        handshake_at = int(event["created_at"] or 0)
+        endpoint = ""
+        try:
+            details = json.loads(str(event["details"] or "{}"))
+            handshake_at = int(details.get("handshake_at") or handshake_at)
+            endpoint = str(details.get("endpoint_ip") or "")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+        if handshake_at <= 0:
+            return None
+        conn.execute(
+            """
+            INSERT INTO audit_wg_connection_state(interface,public_key,latest_handshake,endpoint)
+            VALUES(?,?,?,?)
+            ON CONFLICT(interface,public_key) DO UPDATE SET
+                latest_handshake=MAX(audit_wg_connection_state.latest_handshake, excluded.latest_handshake),
+                endpoint=CASE
+                    WHEN excluded.latest_handshake>=audit_wg_connection_state.latest_handshake THEN excluded.endpoint
+                    ELSE audit_wg_connection_state.endpoint
+                END
+            """,
+            (iface, key, handshake_at, endpoint),
+        )
+        return {"latest_handshake": handshake_at, "endpoint": endpoint, "source": "audit"}
+
+
+def merge_wireguard_last_seen(interface: str, peers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fill missing runtime handshakes from durable history in one DB session.
+
+    The previous implementation opened/initialized SQLite once for every
+    offline peer.  Clients and Dashboard call this on every refresh, so a
+    handful of offline peers could make navigation feel much heavier than the
+    actual WireGuard snapshot.
+    """
+    missing = [
+        peer for peer in peers
+        if int(peer.get("latest_handshake") or 0) <= 0 and str(peer.get("public_key") or "").strip()
+    ]
+    if not missing:
+        return peers
+
+    init_audit_database()
+    iface = str(interface or "").strip()
+    if not iface:
+        return peers
+
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT public_key,latest_handshake,endpoint
+            FROM audit_wg_connection_state
+            WHERE interface=?
+            """,
+            (iface,),
+        ).fetchall()
+        states = {str(row["public_key"]): row for row in rows}
+
+        for peer in missing:
+            key = str(peer.get("public_key") or "").strip()
+            row = states.get(key)
+            handshake_at = int(row["latest_handshake"] or 0) if row else 0
+            endpoint = str(row["endpoint"] or "") if row else ""
+
+            if handshake_at <= 0:
+                peer_name = _clean_text(peer.get("name") or "", 160)
+                if peer_name:
+                    event = conn.execute(
+                        """
+                        SELECT created_at,details
+                        FROM audit_log
+                        WHERE action='wireguard.client_connected' AND object=?
+                        ORDER BY created_at DESC,id DESC
+                        LIMIT 1
+                        """,
+                        (f"{iface} · {peer_name}",),
+                    ).fetchone()
+                    if event:
+                        handshake_at = int(event["created_at"] or 0)
+                        try:
+                            details = json.loads(str(event["details"] or "{}"))
+                            handshake_at = int(details.get("handshake_at") or handshake_at)
+                            endpoint = str(details.get("endpoint_ip") or "")
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            pass
+                        if handshake_at > 0:
+                            conn.execute(
+                                """
+                                INSERT INTO audit_wg_connection_state(interface,public_key,latest_handshake,endpoint)
+                                VALUES(?,?,?,?)
+                                ON CONFLICT(interface,public_key) DO UPDATE SET
+                                    latest_handshake=MAX(audit_wg_connection_state.latest_handshake, excluded.latest_handshake),
+                                    endpoint=CASE
+                                        WHEN excluded.latest_handshake>=audit_wg_connection_state.latest_handshake THEN excluded.endpoint
+                                        ELSE audit_wg_connection_state.endpoint
+                                    END
+                                """,
+                                (iface, key, handshake_at, endpoint),
+                            )
+
+            if handshake_at <= 0:
+                continue
+            peer["latest_handshake"] = handshake_at
+            peer["last_seen_historical"] = True
+            if endpoint:
+                peer["last_seen_endpoint"] = endpoint
+    return peers

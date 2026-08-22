@@ -111,7 +111,10 @@
             <div class="setup-grid">
               <label>
                 <span data-i18n="clients.server_host">{{ tr('clients.server_host') }}</span>
-                <input id="client-server-host" class="mono" list="client-endpoint-history" autocomplete="off" placeholder="vpn.example.com" required>
+                <div class="input-action-wrap">
+                  <input id="client-server-host" class="mono" list="client-endpoint-history" autocomplete="off" placeholder="vpn.example.com" required>
+                  <button class="input-action-button" type="button" id="client-use-panel-host" aria-label="{{ tr('clients.use_panel_host') }}" data-tooltip="{{ tr('clients.use_panel_host') }}">🌐</button>
+                </div>
                 <datalist id="client-endpoint-history"></datalist>
                 <small data-i18n="clients.server_host_hint">{{ tr('clients.server_host_hint') }}</small>
               </label>
@@ -271,6 +274,11 @@
                 <small data-i18n="clients.expiration_action_hint">{{ tr('clients.expiration_action_hint') }}</small>
               </div>
               <div class="inline-note warn-note" id="client-expired-disabled-note" hidden data-i18n="clients.expired_disabled_hint">{{ tr('clients.expired_disabled_hint') }}</div>
+              <div class="field-button-wrap span-2" id="client-peer-isolation-field">
+                <span data-i18n="clients.peer_isolation">{{ tr('clients.peer_isolation') }}</span>
+                <label class="choice-row compact-choice"><input type="checkbox" id="client-peer-isolation"> <span data-i18n="clients.peer_isolation_enable">{{ tr('clients.peer_isolation_enable') }}</span></label>
+                <small data-i18n="clients.peer_isolation_hint">{{ tr('clients.peer_isolation_hint') }}</small>
+              </div>
             </div>
 
             <div class="setup-section-title section-space" id="client-schedule-title" data-i18n="clients.schedule_title">{{ tr('clients.schedule_title') }}</div>
@@ -306,10 +314,10 @@
             </div>
 
             <div class="setup-grid section-space">
-              <div class="field-button-wrap" id="client-rotate-psk-wrap" hidden>
-                <span data-i18n="clients.psk_rotate">{{ tr('clients.psk_rotate') }}</span>
-                <button type="button" class="btn" id="rotate-psk-button" data-i18n="clients.psk_rotate_button">{{ tr('clients.psk_rotate_button') }}</button>
-                <small data-i18n="clients.psk_rotate_hint">{{ tr('clients.psk_rotate_hint') }}</small>
+              <div class="field-button-wrap span-2" id="client-rotate-credentials-wrap" hidden>
+                <span data-i18n="clients.credentials_rotate">{{ tr('clients.credentials_rotate') }}</span>
+                <button type="button" class="btn" id="rotate-credentials-button" data-i18n="clients.credentials_rotate_button">{{ tr('clients.credentials_rotate_button') }}</button>
+                <small data-i18n="clients.credentials_rotate_hint">{{ tr('clients.credentials_rotate_hint') }}</small>
               </div>
             </div>
           </div>

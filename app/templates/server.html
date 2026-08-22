@@ -52,10 +52,15 @@
           <span data-i18n="server.listen_port">{{ tr('server.listen_port') }}</span>
           <input id="setup-port" type="number" min="1" max="65535" value="51820" required>
         </label>
-        <label class="span-2">
+        <label>
           <span data-i18n="interfaces.display_name">{{ tr('interfaces.display_name') }}</span>
           <input id="setup-display-name" maxlength="64" placeholder="Home">
           <small data-i18n="interfaces.display_name_hint">{{ tr('interfaces.display_name_hint') }}</small>
+        </label>
+        <label>
+          <span data-i18n="server.mtu">{{ tr('server.mtu') }}</span>
+          <input id="setup-mtu" type="number" min="576" max="65535" placeholder="1420">
+          <small data-i18n="server.mtu_hint">{{ tr('server.mtu_hint') }}</small>
         </label>
         <label>
           <span data-i18n="server.vpn_network">{{ tr('server.vpn_network') }}</span>
@@ -119,6 +124,7 @@
   <div class="server-editor-tabs" role="tablist" aria-label="{{ tr('server.tabs_aria') }}">
     <button type="button" class="server-editor-tab active" data-server-tab="interface" role="tab" aria-selected="true">{{ tr('server.tab_interface') }}</button>
     <button type="button" class="server-editor-tab" data-server-tab="routing" role="tab" aria-selected="false">{{ tr('server.tab_routing') }}</button>
+    <button type="button" class="server-editor-tab" data-server-tab="nodes" role="tab" aria-selected="false">{{ tr('server.tab_nodes') }}</button>
     <button type="button" class="server-editor-tab" data-server-tab="vps" role="tab" aria-selected="false">{{ tr('server.tab_vps') }}</button>
     <button type="button" class="server-editor-tab" data-server-tab="config" role="tab" aria-selected="false">{{ tr('server.tab_config') }}</button>
   </div>
@@ -172,6 +178,52 @@
     </section>
   </div>
 
+  <div class="server-tab-panel" data-server-tab-panel="nodes" hidden>
+    <section class="card nodes-card">
+      <div class="card-head">
+        <div>
+          <h2>{{ tr('nodes.title') }}</h2>
+          <p>{{ tr('nodes.subtitle') }}</p>
+        </div>
+        <div class="action-row" id="nodes-primary-actions">
+          <button class="btn primary" type="button" id="nodes-enable-hub-button">{{ tr('nodes.enable_hub') }}</button>
+          <button class="btn" type="button" id="nodes-connect-button">{{ tr('nodes.connect_hub') }}</button>
+          <button class="btn" type="button" id="nodes-settings-button" hidden>{{ tr('nodes.settings_action') }}</button>
+          <button class="btn" type="button" id="nodes-sync-button" hidden>{{ tr('nodes.sync_now') }}</button>
+          <button class="btn danger" type="button" id="nodes-disable-button" hidden>{{ tr('nodes.disable_action') }}</button>
+        </div>
+      </div>
+      <div id="nodes-status" class="nodes-status"></div>
+      <div class="operation-status" id="nodes-operation-status" hidden></div>
+    </section>
+
+    <section class="card" id="nodes-join-card" hidden>
+      <div class="card-head">
+        <div>
+          <h2>{{ tr('nodes.join_title') }}</h2>
+          <p>{{ tr('nodes.join_help') }}</p>
+        </div>
+        <button class="btn" type="button" id="nodes-create-code-button">{{ tr('nodes.create_code') }}</button>
+      </div>
+      <div class="nodes-code-row" id="nodes-code-row" hidden>
+        <input class="mono" id="nodes-join-code" readonly>
+        <button class="btn" type="button" id="nodes-copy-code-button">{{ tr('common.copy') }}</button>
+      </div>
+      <p class="hint" id="nodes-code-expiry"></p>
+    </section>
+
+    <section class="card" id="nodes-list-card" hidden>
+      <div class="card-head">
+        <div>
+          <h2>{{ tr('nodes.connected_nodes') }}</h2>
+          <p>{{ tr('nodes.connected_nodes_help') }}</p>
+        </div>
+        <button class="btn" type="button" id="nodes-refresh-button">{{ tr('common.refresh') }}</button>
+      </div>
+      <div id="nodes-list" class="nodes-list"></div>
+    </section>
+  </div>
+
   <div class="server-tab-panel" data-server-tab-panel="vps" hidden>
     <section class="card vps-card">
       <div class="card-head">
@@ -210,6 +262,82 @@
         <button class="btn" id="raw-config-button">{{ tr('settings.edit_raw_config') }}</button>
       </div>
     </section>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="node-hub-modal" hidden>
+  <div class="modal-card modal-wide">
+    <div class="modal-head">
+      <div><h2>{{ tr('nodes.enable_hub') }}</h2><p>{{ tr('nodes.enable_hub_help') }}</p></div>
+      <button class="icon-btn" type="button" data-modal-close="node-hub-modal" aria-label="{{ tr('common.close') }}">×</button>
+    </div>
+    <form id="node-hub-form">
+      <div class="modal-body">
+        <div class="setup-grid">
+          <label><span>{{ tr('nodes.node_name') }}</span><input id="node-hub-name" maxlength="64" required></label>
+          <label><span>{{ tr('nodes.service_port') }}</span><input id="node-hub-port" type="number" min="1" max="65535" value="51950" required><small>{{ tr('nodes.service_port_help') }}</small></label>
+          <label><span>{{ tr('nodes.transport_network') }}</span><input id="node-hub-network" class="mono" value="10.254.240.0/24" required><small>{{ tr('nodes.transport_help') }}</small></label>
+          <label class="span-2"><span>{{ tr('nodes.published_networks') }}</span><textarea id="node-hub-extra" class="mono controlled-textarea" rows="4"></textarea><small>{{ tr('nodes.published_networks_select_help') }}</small></label>
+        </div>
+        <div class="inline-note">{{ tr('nodes.hub_port_forward_note') }}</div>
+        <div class="operation-status" id="node-hub-status" hidden></div>
+      </div>
+      <div class="modal-actions"><button type="button" class="btn" data-modal-close="node-hub-modal">{{ tr('common.cancel') }}</button><button type="submit" class="btn primary" id="node-hub-save">{{ tr('nodes.enable_hub') }}</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="node-connect-modal" hidden>
+  <div class="modal-card modal-wide">
+    <div class="modal-head">
+      <div><h2>{{ tr('nodes.connect_hub') }}</h2><p>{{ tr('nodes.connect_help') }}</p></div>
+      <button class="icon-btn" type="button" data-modal-close="node-connect-modal" aria-label="{{ tr('common.close') }}">×</button>
+    </div>
+    <form id="node-connect-form">
+      <div class="modal-body">
+        <div class="setup-grid">
+          <label><span>{{ tr('nodes.node_name') }}</span><input id="node-connect-name" maxlength="64" required></label>
+          <label><span>{{ tr('nodes.hub_endpoint') }}</span><input id="node-connect-hub-endpoint" class="mono" placeholder="vpn.example.com:51950" required><small>{{ tr('nodes.hub_endpoint_help') }}</small></label>
+          <label class="span-2"><span>{{ tr('nodes.join_code') }}</span><input id="node-connect-code" class="mono" autocomplete="off" required></label>
+          <label class="span-2"><span>{{ tr('nodes.published_networks') }}</span><textarea id="node-connect-extra" class="mono controlled-textarea" rows="4"></textarea><small>{{ tr('nodes.published_networks_select_help') }}</small></label>
+        </div>
+        <div class="inline-note">{{ tr('nodes.connect_reachability_note') }}</div>
+        <div class="operation-status" id="node-connect-status" hidden></div>
+      </div>
+      <div class="modal-actions"><button type="button" class="btn" data-modal-close="node-connect-modal">{{ tr('common.cancel') }}</button><button type="submit" class="btn primary" id="node-connect-save">{{ tr('nodes.connect') }}</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="node-settings-modal" hidden>
+  <div class="modal-card modal-wide">
+    <div class="modal-head">
+      <div><h2>{{ tr('nodes.settings') }}</h2><p>{{ tr('nodes.settings_help') }}</p></div>
+      <button class="icon-btn" type="button" data-modal-close="node-settings-modal" aria-label="{{ tr('common.close') }}">×</button>
+    </div>
+    <form id="node-settings-form">
+      <div class="modal-body">
+        <div class="setup-grid">
+          <label><span>{{ tr('nodes.node_name') }}</span><input id="node-settings-name" maxlength="64" required></label>
+          <label><span>{{ tr('nodes.panel_url') }}</span><input id="node-settings-panel-url" class="mono"></label>
+          <label class="span-2"><span>{{ tr('nodes.published_networks') }}</span><textarea id="node-settings-extra" class="mono controlled-textarea" rows="4"></textarea><small>{{ tr('nodes.published_networks_settings_help') }}</small><small id="node-settings-available" class="nodes-available-networks"></small></label>
+        </div>
+        <div class="inline-note warn-note" id="node-settings-network-change" hidden></div>
+        <div class="operation-status" id="node-settings-status" hidden></div>
+      </div>
+      <div class="modal-actions"><button type="button" class="btn" data-modal-close="node-settings-modal">{{ tr('common.cancel') }}</button><button type="submit" class="btn primary" id="node-settings-save">{{ tr('common.save') }}</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="node-details-modal" hidden>
+  <div class="modal-card modal-wide node-details-modal">
+    <div class="modal-head">
+      <div><h2 id="node-details-title">{{ tr('nodes.details') }}</h2><p id="node-details-subtitle"></p></div>
+      <button class="icon-btn" type="button" data-modal-close="node-details-modal" aria-label="{{ tr('common.close') }}">×</button>
+    </div>
+    <div class="modal-body" id="node-details-body"></div>
+    <div class="modal-actions"><button type="button" class="btn" data-modal-close="node-details-modal">{{ tr('common.close') }}</button></div>
   </div>
 </div>
 
@@ -253,6 +381,11 @@
             <span>{{ tr('server.listen_port') }}</span>
             <input id="new-interface-port" type="number" min="1" max="65535" required>
             <small>{{ tr('interfaces.unique_port_hint') }}</small>
+          </label>
+          <label>
+            <span>{{ tr('server.mtu') }}</span>
+            <input id="new-interface-mtu" type="number" min="576" max="65535" placeholder="1420">
+            <small>{{ tr('server.mtu_hint') }}</small>
           </label>
           <label>
             <span>{{ tr('server.uplink') }}</span>
@@ -312,6 +445,11 @@
           <label>
             <span>{{ tr('server.listen_port') }}</span>
             <input id="server-edit-port" type="number" min="1" max="65535" required>
+          </label>
+          <label>
+            <span>{{ tr('server.mtu') }}</span>
+            <input id="server-edit-mtu" type="number" min="576" max="65535" placeholder="1420">
+            <small>{{ tr('server.mtu_hint') }}</small>
           </label>
           <label>
             <span>{{ tr('server.vpn_pool') }}</span>
@@ -439,7 +577,7 @@
       <div class="modal-body">
         <div class="setup-section-title">{{ tr('vps.identity') }}</div>
         <div class="setup-grid">
-          <label><span>{{ tr('vps.name') }}</span><input id="vps-name" maxlength="64" placeholder="Moscow VPS"></label>
+          <label><span>{{ tr('vps.name') }}</span><input id="vps-name" maxlength="64" placeholder="Relay VPS"></label>
           <label><span>{{ tr('vps.host') }}</span><input id="vps-host" class="mono" maxlength="255" placeholder="203.0.113.10"></label>
           <label><span>{{ tr('vps.ssh_port') }}</span><input id="vps-ssh-port" type="number" min="1" max="65535" value="22"></label>
           <label><span>{{ tr('vps.ssh_user') }}</span><input id="vps-ssh-user" maxlength="64" value="root" placeholder="root"></label>

@@ -24,7 +24,10 @@
     <div class="metric-lines"><span><span data-i18n="common.total">{{ tr('common.total') }}</span>: <b id="peer-total">0</b></span><span><span data-i18n="dashboard.site_to_site">{{ tr('dashboard.site_to_site') }}</span>: <b id="peer-s2s">0</b></span></div>
   </section>
   <section class="card metric-card">
-    <div class="metric-title" data-i18n="dashboard.traffic">{{ tr('dashboard.traffic') }}</div>
+    <div class="metric-title-row">
+      <div class="metric-title" data-i18n="dashboard.traffic">{{ tr('dashboard.traffic') }}</div>
+      <button class="btn small traffic-reset-button" id="traffic-reset-button" type="button" data-i18n="dashboard.traffic_reset">{{ tr('dashboard.traffic_reset') }}</button>
+    </div>
     <div class="traffic-pair"><div><span class="traffic-arrow">↓</span><b id="rx-total">0 B</b><small>RX</small></div><div><span class="traffic-arrow">↑</span><b id="tx-total">0 B</b><small>TX</small></div></div>
   </section>
   <section class="card metric-card">

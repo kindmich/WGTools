@@ -1,0 +1,11 @@
+[Unit]
+Description=Check WGTools Let's Encrypt certificate renewal
+
+[Timer]
+OnCalendar=*-*-* 03,15:17:00
+RandomizedDelaySec=45m
+Persistent=true
+Unit=wgtools-certbot-renew.service
+
+[Install]
+WantedBy=timers.target

@@ -33,6 +33,8 @@ SELECTED_INTERFACES: dict[int, str] = {}
 BOT_TEXT = {
     "en": {
         "interface": "🧩 Interface",
+        "server": "⚙ Server",
+        "server_controls": "WireGuard server · {interface}\nChoose an action:",
         "choose_interface": "Choose the WireGuard interface to manage:",
         "interface_selected": "Interface selected: {name}",
         "welcome": "WGTools Telegram control is ready. Choose an action:",
@@ -49,9 +51,9 @@ BOT_TEXT = {
         "legacy_config_unavailable": "🔒 WGTools cannot recreate this older client configuration because the server does not have the client's private key. Only clients created by WGTools can be reissued as .conf/QR.",
         "sending_config": "Preparing configuration for {name}…",
         "config_sent": "✅ Configuration sent: {name}",
-        "start": "▶️ Start WG",
-        "restart": "🔄 Restart WG",
-        "stop": "⏹ Stop WG",
+        "start": "Start",
+        "restart": "Restart",
+        "stop": "Stop",
         "cancel": "Cancel",
         "back": "⬅️ Menu",
         "running": "Running",
@@ -92,6 +94,8 @@ BOT_TEXT = {
     },
     "ru": {
         "interface": "🧩 Интерфейс",
+        "server": "⚙ Сервер",
+        "server_controls": "Сервер WireGuard · {interface}\nВыберите действие:",
         "choose_interface": "Выберите интерфейс WireGuard для управления:",
         "interface_selected": "Выбран интерфейс: {name}",
         "welcome": "WGTools Telegram готов к работе. Выберите действие:",
@@ -108,9 +112,9 @@ BOT_TEXT = {
         "legacy_config_unavailable": "🔒 WGTools не может заново собрать конфигурацию этого старого клиента: на сервере нет его приватного ключа. Повторно выдавать .conf/QR можно только для клиентов, созданных WGTools.",
         "sending_config": "Готовлю конфигурацию для {name}…",
         "config_sent": "✅ Конфигурация отправлена: {name}",
-        "start": "▶️ Запустить WG",
-        "restart": "🔄 Перезапустить WG",
-        "stop": "⏹ Остановить WG",
+        "start": "Пуск",
+        "restart": "Перезапуск",
+        "stop": "Стоп",
         "cancel": "Отмена",
         "back": "⬅️ Меню",
         "running": "Работает",
@@ -225,13 +229,36 @@ def interface_keyboard(lang: str, user_id: int) -> dict[str, Any]:
 def main_keyboard(lang: str, user_id: int = 0) -> dict[str, Any]:
     return {
         "inline_keyboard": [
-            [{"text": f"{tr(lang, 'interface')}: {selected_interface(user_id)}", "callback_data": "interfaces"}],
+            [
+                {"text": f"{tr(lang, 'interface')}: {selected_interface(user_id)}", "callback_data": "interfaces"},
+                {"text": tr(lang, "server"), "callback_data": "server"},
+            ],
             [{"text": tr(lang, "status"), "callback_data": "status"}, {"text": tr(lang, "clients"), "callback_data": "clients"}],
             [{"text": tr(lang, "create"), "callback_data": "create"}, {"text": tr(lang, "delete"), "callback_data": "delete"}],
             [{"text": tr(lang, "configs"), "callback_data": "configs"}],
-            [{"text": "▶️", "callback_data": "start"}, {"text": "🔄", "callback_data": "restart"}, {"text": "⏹️", "callback_data": "stop"}],
         ]
     }
+
+
+def server_controls_text(lang: str, user_id: int) -> str:
+    return tr(lang, "server_controls", interface=selected_interface(user_id))
+
+
+def server_keyboard(lang: str) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": tr(lang, "start"), "callback_data": "start", "style": "success"},
+                {"text": tr(lang, "restart"), "callback_data": "restart", "style": "primary"},
+                {"text": tr(lang, "stop"), "callback_data": "stop", "style": "danger"},
+            ],
+            [{"text": tr(lang, "back"), "callback_data": "menu"}],
+        ]
+    }
+
+
+def server_controls_screen(lang: str, user_id: int, prefix: str = "") -> tuple[str, dict[str, Any]]:
+    return picker_text(prefix, server_controls_text(lang, user_id)), server_keyboard(lang)
 
 
 def back_keyboard(lang: str) -> dict[str, Any]:
@@ -583,6 +610,30 @@ def config_keyboard(lang: str, peers: list[dict[str, Any]]) -> dict[str, Any]:
     return {"inline_keyboard": rows}
 
 
+
+
+def picker_text(prefix: str, body: str) -> str:
+    prefix = str(prefix or "").strip()
+    return f"{prefix}\n\n{body}" if prefix else body
+
+
+def config_picker(lang: str, peers: list[dict[str, Any]], prefix: str = "") -> tuple[str, dict[str, Any]]:
+    if not peers:
+        return picker_text(prefix, tr(lang, "no_configs")), back_keyboard(lang)
+    return picker_text(prefix, tr(lang, "choose_config")), config_keyboard(lang, peers)
+
+
+def delete_picker(lang: str, peers: list[dict[str, Any]], prefix: str = "") -> tuple[str, dict[str, Any]]:
+    if not peers:
+        return picker_text(prefix, tr(lang, "no_clients")), back_keyboard(lang)
+    return picker_text(prefix, tr(lang, "choose_delete")), delete_keyboard(lang, peers)
+
+
+def current_peers(interface: str) -> list[dict[str, Any]]:
+    snap = run_helper("snapshot", interface=interface)
+    return list(snap.get("peers") or [])
+
+
 def create_group_keyboard(lang: str, groups: list[dict[str, Any]]) -> dict[str, Any]:
     rows: list[list[dict[str, str]]] = [[{"text": f"— {tr(lang, 'create_no_group')}", "callback_data": "creategroup:none"}]]
     for group in groups[:40]:
@@ -808,12 +859,20 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
         edit_or_send(token, chat_id, message_id, tr(lang, "choose_interface"), interface_keyboard(lang, user_id))
         return
 
+    if data == "server":
+        PENDING.pop(user_id, None)
+        text, keyboard = server_controls_screen(lang, user_id)
+        edit_or_send(token, chat_id, message_id, text, keyboard)
+        return
+
     if data.startswith("iface:"):
         candidate = data.split(":", 1)[1]
         listing = run_helper("interfaces_list", interface=iface)
         valid = {str(item.get("name") or "") for item in listing.get("interfaces") or [] if item.get("configured")}
         if candidate not in valid:
-            raise HelperError("WireGuard interface is no longer available")
+            text = picker_text(tr(lang, "error", error="WireGuard interface is no longer available"), tr(lang, "choose_interface"))
+            edit_or_send(token, chat_id, message_id, text, interface_keyboard(lang, user_id))
+            return
         SELECTED_INTERFACES[user_id] = candidate
         PENDING.pop(user_id, None)
         edit_or_send(token, chat_id, message_id, tr(lang, "interface_selected", name=candidate), main_keyboard(lang, user_id))
@@ -858,7 +917,10 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
         valid = {str(g.get("id") or "") for g in groups}
         group_id = "" if requested == "none" else requested
         if group_id and group_id not in valid:
-            raise HelperError("Client group is no longer available")
+            state["step"] = "group"
+            text = picker_text(tr(lang, "error", error="Client group is no longer available"), tr(lang, "choose_create_group"))
+            edit_or_send(token, chat_id, message_id, text, create_group_keyboard(lang, groups))
+            return
         state["group_id"] = group_id
         state["step"] = "name"
         state["chat_id"] = chat_id
@@ -868,53 +930,78 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
 
     if data == "configs":
         PENDING.pop(user_id, None)
-        snap = run_helper("snapshot", interface=iface)
-        peers = snap.get("peers") or []
-        if not peers:
-            edit_or_send(token, chat_id, message_id, tr(lang, "no_configs"), back_keyboard(lang))
-        else:
-            edit_or_send(token, chat_id, message_id, tr(lang, "choose_config"), config_keyboard(lang, peers))
+        peers = current_peers(iface)
+        text, keyboard = config_picker(lang, peers)
+        edit_or_send(token, chat_id, message_id, text, keyboard)
         return
 
     if data.startswith("cfgpick:"):
         public_key = data.split(":", 1)[1]
-        snap = run_helper("snapshot", interface=iface)
-        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
+        peers = current_peers(iface)
+        peer = next((p for p in peers if p.get("public_key") == public_key), None)
         if not peer:
-            edit_or_send(token, chat_id, message_id, tr(lang, "no_configs"), main_keyboard(lang, user_id))
+            text, keyboard = config_picker(lang, peers, tr(lang, "error", error="Peer not found"))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
             return
         if not peer.get("managed"):
-            edit_or_send(token, chat_id, message_id, tr(lang, "legacy_config_unavailable"), main_keyboard(lang, user_id))
+            text, keyboard = config_picker(lang, peers, tr(lang, "legacy_config_unavailable"))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
             return
+
         name = str(peer.get("name") or "Peer")
         clear_inline_keyboard(token, chat_id, message_id)
         edit_or_send(token, chat_id, message_id, tr(lang, "sending_config", name=name), {"inline_keyboard": []})
-        config = run_helper("client_config", {"public_key": public_key}, interface=iface)
-        send_client_files(token, chat_id, config, lang)
-        edit_or_send(token, chat_id, message_id, tr(lang, "config_sent", name=name), main_keyboard(lang, user_id))
+        try:
+            config = run_helper("client_config", {"public_key": public_key}, interface=iface)
+            send_client_files(token, chat_id, config, lang)
+        except Exception as exc:
+            # A document may already have been sent before a QR/upload error. Keep the
+            # next actionable screen below any emitted files and stay inside Configs.
+            telegram_audit_failure(actor_user, "Open client config", exc, interface=iface, object=name)
+            edit_or_send(token, chat_id, message_id, tr(lang, "error", error=str(exc)), {"inline_keyboard": []})
+            peers = current_peers(iface)
+            text, keyboard = config_picker(lang, peers)
+            send_message(token, chat_id, text, keyboard)
+            return
+
+        # Config text and QR are one logical disclosure in WGTools, just like the
+        # combined web modal. Record one audit event after both Telegram files were sent.
+        telegram_audit(
+            actor_user,
+            "client.config_viewed",
+            object=str(config.get("filename") or name or "client config"),
+            result="shown",
+            details={"interface": iface, "client_name": name},
+        )
+
+        # The selected .conf and QR are separate Telegram messages. Do not leave the
+        # actionable menu above them: retire the old picker, then send a fresh Configs
+        # picker below the files so the conversation continues in visual order.
+        edit_or_send(token, chat_id, message_id, tr(lang, "config_sent", name=name), {"inline_keyboard": []})
+        peers = current_peers(iface)
+        text, keyboard = config_picker(lang, peers)
+        send_message(token, chat_id, text, keyboard)
         return
 
     if data == "delete":
         PENDING.pop(user_id, None)
-        snap = run_helper("snapshot", interface=iface)
-        peers = snap.get("peers") or []
-        if not peers:
-            edit_or_send(token, chat_id, message_id, tr(lang, "no_clients"), back_keyboard(lang))
-        else:
-            edit_or_send(token, chat_id, message_id, tr(lang, "choose_delete"), delete_keyboard(lang, peers))
+        peers = current_peers(iface)
+        text, keyboard = delete_picker(lang, peers)
+        edit_or_send(token, chat_id, message_id, text, keyboard)
         return
 
     if data.startswith("delpick:"):
         public_key = data.split(":", 1)[1]
-        snap = run_helper("snapshot", interface=iface)
-        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
+        peers = current_peers(iface)
+        peer = next((p for p in peers if p.get("public_key") == public_key), None)
         if not peer:
-            edit_or_send(token, chat_id, message_id, tr(lang, "error", error="Peer not found"), main_keyboard(lang, user_id))
+            text, keyboard = delete_picker(lang, peers, tr(lang, "error", error="Peer not found"))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
             return
         keyboard = {
             "inline_keyboard": [[
                 {"text": tr(lang, "yes"), "callback_data": f"delyes:{public_key}"},
-                {"text": tr(lang, "no"), "callback_data": "menu"},
+                {"text": tr(lang, "no"), "callback_data": "delete"},
             ]]
         }
         PENDING[user_id] = {
@@ -937,17 +1024,20 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
     if data.startswith("delyes:"):
         public_key = data.split(":", 1)[1]
         state = PENDING.get(user_id) or {}
-        snap = run_helper("snapshot", interface=iface)
-        peer = next((p for p in snap.get("peers") or [] if p.get("public_key") == public_key), None)
+        peers = current_peers(iface)
+        peer = next((p for p in peers if p.get("public_key") == public_key), None)
         if state.get("step") != "confirm_delete" or str(state.get("public_key") or "") != public_key:
             # A queued second tap after a successful delete is harmless. A stale confirmation
-            # after navigation is never allowed to delete a still-existing peer.
-            text = tr(lang, "already_deleted") if not peer else tr(lang, "cancelled")
-            edit_or_send(token, chat_id, message_id, text, main_keyboard(lang, user_id))
+            # after navigation is never allowed to delete a still-existing peer. Return to
+            # the parent delete picker instead of unexpectedly jumping to the main menu.
+            prefix = tr(lang, "already_deleted") if not peer else tr(lang, "cancelled")
+            text, keyboard = delete_picker(lang, peers, prefix)
+            edit_or_send(token, chat_id, message_id, text, keyboard)
             return
         PENDING.pop(user_id, None)
         if not peer:
-            edit_or_send(token, chat_id, message_id, tr(lang, "already_deleted"), main_keyboard(lang, user_id))
+            text, keyboard = delete_picker(lang, peers, tr(lang, "already_deleted"))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
             return
         name = str(peer.get("name") or "Peer")
         clear_inline_keyboard(token, chat_id, message_id)
@@ -956,7 +1046,10 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
             run_helper("delete_client", {"public_key": public_key}, interface=iface)
         except Exception as exc:
             telegram_audit_failure(actor_user, "Delete client", exc, interface=iface, object=name)
-            raise
+            peers = current_peers(iface)
+            text, keyboard = delete_picker(lang, peers, tr(lang, "error", error=str(exc)))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
+            return
         telegram_audit(
             actor_user,
             "client.deleted",
@@ -964,7 +1057,9 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
             result="deleted",
             details={"interface": iface, "client_name": name},
         )
-        edit_or_send(token, chat_id, message_id, tr(lang, "deleted", name=name), main_keyboard(lang, user_id))
+        peers = current_peers(iface)
+        text, keyboard = delete_picker(lang, peers, tr(lang, "deleted", name=name))
+        edit_or_send(token, chat_id, message_id, text, keyboard)
         return
 
     if data == "start":
@@ -975,9 +1070,12 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
             run_helper("wireguard_start", interface=iface)
         except Exception as exc:
             telegram_audit_failure(actor_user, "Start WireGuard", exc, interface=iface)
-            raise
+            text, keyboard = server_controls_screen(lang, user_id, tr(lang, "error", error=str(exc)))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
+            return
         telegram_audit(actor_user, "wireguard.started", object=iface, result="started", details={"interface": iface})
-        edit_or_send(token, chat_id, message_id, tr(lang, "started"), main_keyboard(lang, user_id))
+        text, keyboard = server_controls_screen(lang, user_id, tr(lang, "started"))
+        edit_or_send(token, chat_id, message_id, text, keyboard)
         return
 
     if data == "stop":
@@ -985,7 +1083,7 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
         keyboard = {
             "inline_keyboard": [[
                 {"text": tr(lang, "yes"), "callback_data": "stop_yes"},
-                {"text": tr(lang, "no"), "callback_data": "menu"},
+                {"text": tr(lang, "no"), "callback_data": "server"},
             ]]
         }
         edit_or_send(token, chat_id, message_id, tr(lang, "confirm_stop"), keyboard)
@@ -996,7 +1094,7 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
         keyboard = {
             "inline_keyboard": [[
                 {"text": tr(lang, "yes"), "callback_data": "restart_yes"},
-                {"text": tr(lang, "no"), "callback_data": "menu"},
+                {"text": tr(lang, "no"), "callback_data": "server"},
             ]]
         }
         edit_or_send(token, chat_id, message_id, tr(lang, "confirm_restart"), keyboard)
@@ -1005,7 +1103,8 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
     if data == "stop_yes":
         state = PENDING.get(user_id) or {}
         if state.get("step") != "confirm_stop":
-            edit_or_send(token, chat_id, message_id, tr(lang, "cancelled"), main_keyboard(lang, user_id))
+            text, keyboard = server_controls_screen(lang, user_id, tr(lang, "cancelled"))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
             return
         PENDING.pop(user_id, None)
         clear_inline_keyboard(token, chat_id, message_id)
@@ -1015,15 +1114,19 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
             run_helper("wireguard_stop", interface=target_iface)
         except Exception as exc:
             telegram_audit_failure(actor_user, "Stop WireGuard", exc, interface=target_iface)
-            raise
+            text, keyboard = server_controls_screen(lang, user_id, tr(lang, "error", error=str(exc)))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
+            return
         telegram_audit(actor_user, "wireguard.stopped", object=target_iface, result="stopped", details={"interface": target_iface})
-        edit_or_send(token, chat_id, message_id, tr(lang, "stopped_ok"), main_keyboard(lang, user_id))
+        text, keyboard = server_controls_screen(lang, user_id, tr(lang, "stopped_ok"))
+        edit_or_send(token, chat_id, message_id, text, keyboard)
         return
 
     if data == "restart_yes":
         state = PENDING.get(user_id) or {}
         if state.get("step") != "confirm_restart":
-            edit_or_send(token, chat_id, message_id, tr(lang, "cancelled"), main_keyboard(lang, user_id))
+            text, keyboard = server_controls_screen(lang, user_id, tr(lang, "cancelled"))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
             return
         PENDING.pop(user_id, None)
         clear_inline_keyboard(token, chat_id, message_id)
@@ -1033,9 +1136,12 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
             run_helper("wireguard_restart", interface=target_iface)
         except Exception as exc:
             telegram_audit_failure(actor_user, "Restart WireGuard", exc, interface=target_iface)
-            raise
+            text, keyboard = server_controls_screen(lang, user_id, tr(lang, "error", error=str(exc)))
+            edit_or_send(token, chat_id, message_id, text, keyboard)
+            return
         telegram_audit(actor_user, "wireguard.restarted", object=target_iface, result="restarted", details={"interface": target_iface})
-        edit_or_send(token, chat_id, message_id, tr(lang, "restarted"), main_keyboard(lang, user_id))
+        text, keyboard = server_controls_screen(lang, user_id, tr(lang, "restarted"))
+        edit_or_send(token, chat_id, message_id, text, keyboard)
         return
 
     PENDING.pop(user_id, None)

@@ -18,8 +18,8 @@ python3 -m unittest -q tests.test_telegram_audit
 7. Create an annotated tag, for example:
 
 ```bash
-git tag -a v0.20.2 -m "WGTools v0.20.2"
-git push origin v0.20.2
+git tag -a v0.30.0 -m "WGTools v0.30.0"
+git push origin v0.30.0
 ```
 
 8. Create a GitHub Release from that tag and paste the relevant changelog section.
@@ -27,3 +27,21 @@ git push origin v0.20.2
 10. Test backup/restore and a real client connection before marking the release stable.
 11. From an installed release that already contains the updater, test **Settings → About → Check for updates / Update WGTools** against the new published release. Verify the pre-update backups, temporary web restart and final version.
 12. For the first updater-capable release, a full end-to-end update test can be performed on a disposable VM by installing the release code, temporarily lowering only `/opt/wgtools/VERSION`, then updating back to the real published release. Never use this trick on production.
+
+## Public project discovery / SEO
+
+The WGTools admin panel is private software and must not be indexed. The HTML templates carry `noindex,nofollow,noarchive,nosnippet`, rendered HTML adds `X-Robots-Tag`, and `/robots.txt` disallows crawling. Verify this before a public release.
+
+For the public GitHub repository, use a concise natural-language description rather than keyword stuffing:
+
+> Self-hosted WireGuard web UI and server management panel for Debian/Ubuntu — clients, Site-to-Site, routing/NAT, Nodes, VPS Relay, monitoring, backups, HTTPS and Telegram.
+
+Recommended GitHub topics:
+
+`wireguard`, `wireguard-ui`, `wireguard-manager`, `vpn`, `self-hosted`, `debian`, `ubuntu`, `network-management`, `site-to-site-vpn`, `homelab`, `fastapi`, `systemd`
+
+Recommended release title:
+
+`WGTools v0.30.0 — WireGuard Web UI and Server Manager`
+
+Before publishing, search the repository and screenshots for personal domains/IPs, passwords, tokens, private keys, QR codes and environment-specific hostnames. Keep screenshot filenames and alt text descriptive so GitHub/readme previews remain understandable to both users and search engines.

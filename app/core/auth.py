@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .mail_config import normalize_email
 from .settings import DATABASE_PATH, SESSION_KEY_FILE
 
 PBKDF2_ITERATIONS = 390_000
@@ -30,13 +31,23 @@ def init_database() -> None:
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                email TEXT NOT NULL DEFAULT '',
                 password_hash TEXT NOT NULL,
                 salt TEXT NOT NULL,
                 iterations INTEGER NOT NULL,
+                session_version INTEGER NOT NULL DEFAULT 1,
                 created_at INTEGER NOT NULL,
                 last_login INTEGER
             );
             """
+        )
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "email" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+        if "session_version" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(lower(email)) WHERE email<>''"
         )
 
 
@@ -79,9 +90,10 @@ def user_count() -> int:
         return int(row["c"])
 
 
-def create_user(username: str, password: str) -> dict[str, Any]:
+def create_user(username: str, password: str, email: str = "") -> dict[str, Any]:
     init_database()
     username = _normalize_username(username)
+    email = normalize_email(email, allow_empty=True)
     salt = secrets.token_bytes(18)
     encoded_salt = base64.b64encode(salt).decode("ascii")
     password_hash = _hash_password(password, salt)
@@ -89,20 +101,23 @@ def create_user(username: str, password: str) -> dict[str, Any]:
     try:
         with _connect() as conn:
             cur = conn.execute(
-                "INSERT INTO users(username,password_hash,salt,iterations,created_at) VALUES(?,?,?,?,?)",
-                (username, password_hash, encoded_salt, PBKDF2_ITERATIONS, now),
+                "INSERT INTO users(username,email,password_hash,salt,iterations,session_version,created_at) VALUES(?,?,?,?,?,?,?)",
+                (username, email, password_hash, encoded_salt, PBKDF2_ITERATIONS, 1, now),
             )
             user_id = int(cur.lastrowid)
     except sqlite3.IntegrityError as exc:
+        text = str(exc).lower()
+        if "email" in text or "idx_users_email_unique" in text:
+            raise ValueError("A user with this email already exists") from exc
         raise ValueError("A user with this name already exists") from exc
-    return get_user(user_id) or {"id": user_id, "username": username, "created_at": now, "last_login": None}
+    return get_user(user_id) or {"id": user_id, "username": username, "email": email, "created_at": now, "last_login": None, "session_version": 1}
 
 
 def get_user(user_id: int) -> dict[str, Any] | None:
     init_database()
     with _connect() as conn:
         row = conn.execute(
-            "SELECT id,username,created_at,last_login FROM users WHERE id=?", (int(user_id),)
+            "SELECT id,username,email,session_version,created_at,last_login FROM users WHERE id=?", (int(user_id),)
         ).fetchone()
     return dict(row) if row else None
 
@@ -111,7 +126,7 @@ def list_users() -> list[dict[str, Any]]:
     init_database()
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT id,username,created_at,last_login FROM users ORDER BY username COLLATE NOCASE"
+            "SELECT id,username,email,session_version,created_at,last_login FROM users ORDER BY username COLLATE NOCASE"
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -120,7 +135,7 @@ def authenticate(username: str, password: str) -> dict[str, Any] | None:
     init_database()
     with _connect() as conn:
         row = conn.execute(
-            "SELECT id,username,password_hash,salt,iterations,created_at,last_login FROM users WHERE username=? COLLATE NOCASE",
+            "SELECT id,username,email,password_hash,salt,iterations,session_version,created_at,last_login FROM users WHERE username=? COLLATE NOCASE",
             (username.strip(),),
         ).fetchone()
         if not row:
@@ -136,6 +151,8 @@ def authenticate(username: str, password: str) -> dict[str, Any] | None:
         return {
             "id": int(row["id"]),
             "username": row["username"],
+            "email": str(row["email"] or ""),
+            "session_version": int(row["session_version"] or 1),
             "created_at": int(row["created_at"]),
             "last_login": now,
         }
@@ -148,12 +165,57 @@ def set_password(user_id: int, password: str) -> None:
     password_hash = _hash_password(password, salt)
     with _connect() as conn:
         cur = conn.execute(
-            "UPDATE users SET password_hash=?,salt=?,iterations=? WHERE id=?",
+            "UPDATE users SET password_hash=?,salt=?,iterations=?,session_version=session_version+1 WHERE id=?",
             (password_hash, encoded_salt, PBKDF2_ITERATIONS, int(user_id)),
         )
         if cur.rowcount != 1:
             raise ValueError("User not found")
+        reset_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='password_reset_codes'").fetchone()
+        if reset_table:
+            conn.execute(
+                "UPDATE password_reset_codes SET consumed_at=? WHERE user_id=? AND consumed_at=0",
+                (int(time.time()), int(user_id)),
+            )
 
+
+def find_user_by_identifier(identifier: str) -> dict[str, Any] | None:
+    init_database()
+    value = str(identifier or "").strip()
+    if not value:
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            """
+            SELECT id,username,email,session_version,created_at,last_login
+            FROM users
+            WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE
+            LIMIT 1
+            """,
+            (value, value),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def update_user_email(user_id: int, email: str) -> dict[str, Any]:
+    init_database()
+    normalized = normalize_email(email, allow_empty=True)
+    try:
+        with _connect() as conn:
+            cur = conn.execute("UPDATE users SET email=? WHERE id=?", (normalized, int(user_id)))
+            if cur.rowcount != 1:
+                raise ValueError("User not found")
+            reset_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='password_reset_codes'").fetchone()
+            if reset_table:
+                conn.execute(
+                    "UPDATE password_reset_codes SET consumed_at=? WHERE user_id=? AND consumed_at=0",
+                    (int(time.time()), int(user_id)),
+                )
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("A user with this email already exists") from exc
+    user = get_user(user_id)
+    if not user:
+        raise ValueError("User not found")
+    return user
 
 def delete_user(user_id: int) -> None:
     init_database()

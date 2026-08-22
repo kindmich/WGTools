@@ -11,6 +11,9 @@
   <form id="login-form" class="auth-form">
     <label><span>{{ tr('auth.username') }}</span><input id="auth-username" name="username" autocomplete="username" maxlength="64" required autofocus></label>
     <label><span>{{ tr('auth.password') }}</span><input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+    {% if password_recovery_available %}
+    <div class="auth-secondary-row"><a href="{{ base_path }}/forgot-password">{{ tr('auth.forgot_password') }}</a></div>
+    {% endif %}
     <div id="auth-error" class="operation-status error" hidden></div>
     <button type="submit" class="btn primary auth-submit">{{ tr('auth.sign_in') }}</button>
   </form>

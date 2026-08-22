@@ -18,10 +18,10 @@ fi
 
 echo "[1/8] Installing WGTools runtime packages..."
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip iproute2 curl openssh-client sshpass
+DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip iproute2 curl openssh-client sshpass openssl
 
 echo "[2/8] Preparing directories..."
-install -d -o root -g root -m 0755 /var/lib/wgtools /etc/wgtools /usr/local/libexec
+install -d -o root -g root -m 0755 /var/lib/wgtools /etc/wgtools /usr/local/libexec /usr/local/bin
 if [[ ! -s /var/lib/wgtools/session.key ]]; then
   python3 - <<'PYSECRET'
 from pathlib import Path
@@ -42,6 +42,9 @@ fi
 if systemctl is-active --quiet wgtools-expiry.timer 2>/dev/null; then
   systemctl stop wgtools-expiry.timer
 fi
+if systemctl is-active --quiet wgtools-certbot-renew.timer 2>/dev/null; then
+  systemctl stop wgtools-certbot-renew.timer
+fi
 if systemctl is-active --quiet wgtools.service 2>/dev/null; then
   systemctl stop wgtools.service
 fi
@@ -58,6 +61,8 @@ python3 -m venv "$APP_DIR/.venv"
 
 echo "[4/8] Installing root helper..."
 install -o root -g root -m 0755 "$APP_DIR/scripts/wgtools-helper" /usr/local/libexec/wgtools-helper
+install -o root -g root -m 0755 "$APP_DIR/scripts/wgtools-certbot-reload" /usr/local/libexec/wgtools-certbot-reload
+install -o root -g root -m 0755 "$APP_DIR/scripts/wgtools-cli" /usr/local/bin/wgtools
 
 cat > /etc/wgtools/wgtools.env <<ENV
 WGTOOLS_INTERFACE=$WG_INTERFACE
@@ -77,18 +82,38 @@ cp "$APP_DIR/systemd/wgtools.service" /etc/systemd/system/wgtools.service
 cp "$APP_DIR/systemd/wgtools-telegram.service" /etc/systemd/system/wgtools-telegram.service
 cp "$APP_DIR/systemd/wgtools-expiry.service" /etc/systemd/system/wgtools-expiry.service
 cp "$APP_DIR/systemd/wgtools-expiry.timer" /etc/systemd/system/wgtools-expiry.timer
-sed -i "s/--port 8341/--port ${WEB_PORT}/" /etc/systemd/system/wgtools.service
+cp "$APP_DIR/systemd/wgtools-certbot-renew.service" /etc/systemd/system/wgtools-certbot-renew.service
+cp "$APP_DIR/systemd/wgtools-certbot-renew.timer" /etc/systemd/system/wgtools-certbot-renew.timer
 systemctl daemon-reload
 systemctl enable wgtools.service >/dev/null
 systemctl enable wgtools-telegram.service >/dev/null
 systemctl enable wgtools-expiry.timer >/dev/null
+if [[ -r /etc/wgtools/https.env ]] && grep -q '^WGTOOLS_HTTPS_ENABLED=1$' /etc/wgtools/https.env; then
+  systemctl enable wgtools-certbot-renew.timer >/dev/null
+  systemctl restart wgtools-certbot-renew.timer
+fi
 systemctl restart wgtools.service
 systemctl restart wgtools-expiry.timer
 
 echo "[6/8] Waiting for web service..."
 READY=0
+HTTPS_ENABLED=0
+HTTPS_PORT=443
+WGTOOLS_ACCESS_PATH=""
+if [[ -r /etc/wgtools/https.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/wgtools/https.env
+  HTTPS_ENABLED="${WGTOOLS_HTTPS_ENABLED:-0}"
+  HTTPS_PORT="${WGTOOLS_HTTPS_PORT:-443}"
+  WGTOOLS_ACCESS_PATH="${WGTOOLS_ACCESS_PATH:-}"
+fi
 for _ in $(seq 1 25); do
-  if curl -fsS "http://127.0.0.1:${WEB_PORT}/healthz" >/dev/null 2>&1; then
+  if [[ "$HTTPS_ENABLED" == "1" ]]; then
+    if curl -kfsS "https://127.0.0.1:${HTTPS_PORT}${WGTOOLS_ACCESS_PATH%/}/healthz" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+  elif curl -fsS "http://127.0.0.1:${WEB_PORT}/healthz" >/dev/null 2>&1; then
     READY=1
     break
   fi
@@ -111,7 +136,7 @@ fi
 echo "Telegram service OK (it stays idle until a BotFather token is enabled in Settings)."
 
 echo "[8/8] Running helper self-test..."
-/usr/local/libexec/wgtools-helper snapshot "$WG_INTERFACE" >/tmp/wgtools-selftest.json
+printf '%s\n' '{"view":"server"}' | timeout --foreground 20s /usr/local/libexec/wgtools-helper snapshot "$WG_INTERFACE" >/tmp/wgtools-selftest.json
 python3 - <<'PY'
 import json
 with open('/tmp/wgtools-selftest.json', encoding='utf-8') as f:
@@ -121,13 +146,12 @@ wg=data.get('wireguard', {})
 assert isinstance(data.get('route_items', []), list), data
 assert isinstance(data.get('firewall_items', []), list), data
 assert isinstance(data.get('client_groups', []), list), data
-assert isinstance(data.get('metrics', {}), dict) and isinstance(data.get('backups', {}), dict), data
-print(f"Helper OK: state={wg.get('state')} interface={data.get('interface')} peers={len(data.get('peers', []))} routes={len(data.get('route_items', []))} firewall={len(data.get('firewall_items', []))} CPU={data.get('metrics', {}).get('cpu', {}).get('percent')}%")
+print(f"Helper OK: state={wg.get('state')} interface={data.get('interface')} routes={len(data.get('route_items', []))} firewall={len(data.get('firewall_items', []))}")
 PY
 rm -f /tmp/wgtools-selftest.json
 
 # Create and immediately remove a full migration backup as a non-destructive smoke test.
-/usr/local/libexec/wgtools-helper migration_backup_create "$WG_INTERFACE" >/tmp/wgtools-migration-selftest.json
+timeout --foreground 60s /usr/local/libexec/wgtools-helper migration_backup_create "$WG_INTERFACE" </dev/null >/tmp/wgtools-migration-selftest.json
 python3 - <<'PY'
 import json
 from pathlib import Path
@@ -144,7 +168,7 @@ rm -f /tmp/wgtools-migration-selftest.json
 # Smoke-test the raw configuration helper when a WireGuard config already exists.
 # The HTTP API is intentionally protected by authentication from v0.6 onward.
 if [[ -f "/etc/wireguard/${WG_INTERFACE}.conf" ]]; then
-  /usr/local/libexec/wgtools-helper raw_config_get "$WG_INTERFACE" >/tmp/wgtools-raw-config-selftest.json
+  timeout --foreground 20s /usr/local/libexec/wgtools-helper raw_config_get "$WG_INTERFACE" </dev/null >/tmp/wgtools-raw-config-selftest.json
   python3 - <<'PY'
 import json
 with open('/tmp/wgtools-raw-config-selftest.json', encoding='utf-8') as f:
@@ -161,9 +185,41 @@ echo "WGTools v$(cat "$APP_DIR/VERSION") is installed."
 echo "Service account: root (no additional Linux user is created)."
 echo "WireGuard is NOT installed by the WGTools deploy script on a clean VM."
 echo "If it is missing, install it later from Server -> Install WireGuard."
-echo "Open: http://$(hostname -I | awk '{print $1}'):${WEB_PORT}"
+if [[ "$HTTPS_ENABLED" == "1" ]]; then
+  HTTPS_OPEN_HOST=""
+  if [[ -r /etc/wgtools/https.json ]]; then
+    HTTPS_OPEN_HOST="$(python3 - <<'PYHTTPSHOST'
+import json
+from pathlib import Path
+try:
+    data=json.loads(Path('/etc/wgtools/https.json').read_text(encoding='utf-8'))
+    print(str(data.get('target') or '').strip())
+except Exception:
+    pass
+PYHTTPSHOST
+)"
+  fi
+  if [[ -z "$HTTPS_OPEN_HOST" ]]; then
+    HTTPS_OPEN_HOST="$(hostname -I | awk '{print $1}')"
+  fi
+  if [[ "$HTTPS_OPEN_HOST" == *:* && "$HTTPS_OPEN_HOST" != \[*\] ]]; then
+    HTTPS_OPEN_HOST="[$HTTPS_OPEN_HOST]"
+  fi
+  HTTPS_OPEN_PATH="${WGTOOLS_ACCESS_PATH:-}"
+  if [[ -n "$HTTPS_OPEN_PATH" && "$HTTPS_OPEN_PATH" != */ ]]; then
+    HTTPS_OPEN_PATH="${HTTPS_OPEN_PATH}/"
+  fi
+  if [[ "$HTTPS_PORT" == "443" ]]; then
+    echo "Open: https://${HTTPS_OPEN_HOST}${HTTPS_OPEN_PATH}"
+  else
+    echo "Open: https://${HTTPS_OPEN_HOST}:${HTTPS_PORT}${HTTPS_OPEN_PATH}"
+  fi
+else
+  echo "Open: http://$(hostname -I | awk '{print $1}'):${WEB_PORT}"
+fi
 echo "Web:      systemctl status wgtools --no-pager"
 echo "Telegram: systemctl status wgtools-telegram --no-pager"
 echo "Access:   systemctl status wgtools-expiry.timer --no-pager"
 echo "Web logs: journalctl -u wgtools -f"
 echo "Bot logs: journalctl -u wgtools-telegram -f"
+echo "Console:  wgtools"

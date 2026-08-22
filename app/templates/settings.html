@@ -4,135 +4,258 @@
   <div><h1 data-i18n="settings.title">{{ tr('settings.title') }}</h1><p data-i18n="settings.subtitle">{{ tr('settings.subtitle') }}</p></div>
   <button type="button" class="btn" id="audit-log-button">{{ tr('settings.audit_log') }}</button>
 </section>
-<div class="two-col">
-<section class="card">
-  <div class="card-head"><h2 data-i18n="settings.appearance">{{ tr('settings.appearance') }}</h2></div>
-  <div class="form-grid settings-form-pad">
-    <label><span data-i18n="settings.theme">{{ tr('settings.theme') }}</span><select id="theme-select"><option value="dark">{{ tr('settings.theme_dark') }}</option><option value="light">{{ tr('settings.theme_light') }}</option><option value="system">{{ tr('settings.theme_system') }}</option></select></label>
-    <label><span data-i18n="settings.language">{{ tr('settings.language') }}</span><select id="language-select"><option value="en">English</option><option value="ru">Русский</option></select></label>
-  </div>
-</section>
-<section class="card">
-  <div class="card-head"><div><h2 data-i18n="settings.status">{{ tr('settings.status') }}</h2><p>{{ tr('settings.status_help') }}</p></div></div>
-  <form id="app-settings-form" class="settings-form-pad">
-    <div class="setup-grid">
-      <label><span>{{ tr('settings.refresh_interval') }}</span><input id="settings-refresh-seconds" type="number" min="2" max="60" value="{{ refresh_seconds }}"><small>{{ tr('settings.refresh_help') }}</small></label>
-      <label><span>{{ tr('settings.online_threshold') }}</span><input id="settings-online-threshold" type="number" min="30" max="3600" value="{{ online_threshold }}"><small>{{ tr('settings.online_help') }}</small></label>
-      <label><span>{{ tr('server.interface') }}</span><input value="{{ interface }}" disabled><small>{{ tr('settings.interface_help') }}</small></label>
-    </div>
-    <div class="settings-save-row"><button class="btn primary" type="submit">{{ tr('common.save') }}</button></div>
-    <div class="operation-status" id="app-settings-status" hidden></div>
-  </form>
-</section>
+<div class="settings-tabs" role="tablist" aria-label="{{ tr('settings.tabs_aria') }}">
+  <button type="button" class="settings-tab active" data-settings-tab="general" role="tab" aria-selected="true">{{ tr('settings.tab_general') }}</button>
+  <button type="button" class="settings-tab" data-settings-tab="backups" role="tab" aria-selected="false">{{ tr('settings.tab_backups') }}</button>
+  <button type="button" class="settings-tab" data-settings-tab="telegram" role="tab" aria-selected="false">{{ tr('settings.tab_telegram') }}</button>
+  <button type="button" class="settings-tab" data-settings-tab="mail" role="tab" aria-selected="false">{{ tr('settings.tab_mail') }}</button>
+  <button type="button" class="settings-tab" data-settings-tab="https" role="tab" aria-selected="false">{{ tr('settings.tab_https') }}</button>
+  <button type="button" class="settings-tab" data-settings-tab="users" role="tab" aria-selected="false">{{ tr('settings.tab_users') }}</button>
+  <button type="button" class="settings-tab" data-settings-tab="about" role="tab" aria-selected="false">{{ tr('settings.tab_about') }}</button>
 </div>
 
-<section class="card backup-card">
-  <div class="card-head">
-    <div><h2>{{ tr('settings.backups') }}</h2><p>{{ tr('settings.backups_subtitle') }}</p></div>
-    <span class="badge managed">{{ tr('settings.backups_always_on') }}</span>
+<div class="settings-tab-panel" data-settings-tab-panel="general">
+  <div class="two-col">
+    <section class="card">
+      <div class="card-head"><h2 data-i18n="settings.appearance">{{ tr('settings.appearance') }}</h2></div>
+      <div class="form-grid settings-form-pad">
+        <label><span data-i18n="settings.theme">{{ tr('settings.theme') }}</span><select id="theme-select"><option value="dark">{{ tr('settings.theme_dark') }}</option><option value="light">{{ tr('settings.theme_light') }}</option><option value="system">{{ tr('settings.theme_system') }}</option></select></label>
+        <label><span data-i18n="settings.language">{{ tr('settings.language') }}</span><select id="language-select"><option value="en">English</option><option value="ru">Русский</option></select></label>
+        <label class="check-label"><input id="sidebar-collapsed-toggle" type="checkbox"><span>{{ tr('settings.collapse_sidebar') }}</span></label>
+      </div>
+    </section>
+    <section class="card">
+      <div class="card-head"><div><h2 data-i18n="settings.status">{{ tr('settings.status') }}</h2><p>{{ tr('settings.status_help') }}</p></div></div>
+      <form id="app-settings-form" class="settings-form-pad">
+        <div class="setup-grid">
+          <label><span>{{ tr('settings.refresh_interval') }}</span><input id="settings-refresh-seconds" type="number" min="2" max="60" value="{{ refresh_seconds }}"><small>{{ tr('settings.refresh_help') }}</small></label>
+          <label><span>{{ tr('settings.online_threshold') }}</span><input id="settings-online-threshold" type="number" min="30" max="3600" value="{{ online_threshold }}"><small>{{ tr('settings.online_help') }}</small></label>
+          <label><span>{{ tr('server.interface') }}</span><input value="{{ interface }}" disabled><small>{{ tr('settings.interface_help') }}</small></label>
+        </div>
+        <div class="settings-save-row"><button class="btn primary" type="submit">{{ tr('common.save') }}</button></div>
+        <div class="operation-status" id="app-settings-status" hidden></div>
+      </form>
+    </section>
   </div>
-  <div class="backup-settings-grid">
-    <label><span>{{ tr('settings.backup_retention') }}</span><input id="settings-backup-retention" type="number" min="1" max="200" value="{{ backup_retention }}"><small>{{ tr('settings.backup_retention_help') }}</small></label>
-    <dl class="kv-list compact-kv"><div><dt>{{ tr('settings.backup_count') }}</dt><dd id="settings-backup-count">—</dd></div><div><dt>{{ tr('settings.last_backup') }}</dt><dd id="settings-last-backup">—</dd></div></dl>
-  </div>
-  <div class="backup-save-row"><button class="btn" type="button" id="save-backup-settings-button">{{ tr('common.save') }}</button></div>
+</div>
 
-  <div class="migration-backup-block">
-    <div class="migration-backup-copy">
-      <h3>{{ tr('settings.full_backup_title') }}</h3>
-      <p>{{ tr('settings.full_backup_help') }}</p>
-      <div class="inline-note danger-note migration-secret-warning">{{ tr('settings.full_backup_secret_warning') }}</div>
-      <ul class="migration-components">
-        <li>{{ tr('settings.full_backup_component_wg') }}</li>
-        <li>{{ tr('settings.full_backup_component_db') }}</li>
-        <li>{{ tr('settings.full_backup_component_clients') }}</li>
-        <li>{{ tr('settings.full_backup_component_relay') }}</li>
-        <li>{{ tr('settings.full_backup_component_system') }}</li>
-      </ul>
-    </div>
-    <div class="migration-actions">
-      <input id="migration-backup-file" type="file" accept=".wgtbackup,application/octet-stream" hidden>
-      <button class="btn primary" type="button" id="migration-backup-download-button">{{ tr('settings.full_backup_download') }}</button>
-      <button class="btn" type="button" id="migration-backup-select-button">{{ tr('settings.full_backup_select') }}</button>
-      <div class="migration-selected-file" id="migration-selected-file">{{ tr('settings.full_backup_no_file') }}</div>
-      <button class="btn danger" type="button" id="migration-backup-restore-button" disabled>{{ tr('settings.full_backup_restore') }}</button>
-    </div>
-  </div>
-  <div class="operation-status migration-status" id="migration-backup-status" hidden></div>
-</section>
+<div class="settings-tab-panel" data-settings-tab-panel="backups" hidden>
+  <div class="settings-backup-grid">
+    <section class="card backup-card">
+      <div class="card-head">
+        <div><h2>{{ tr('settings.backups') }}</h2><p>{{ tr('settings.backups_subtitle') }}</p></div>
+        <span class="badge managed">{{ tr('settings.backups_always_on') }}</span>
+      </div>
+      <div class="backup-settings-grid backup-settings-grid-single">
+        <label><span>{{ tr('settings.backup_retention') }}</span><input id="settings-backup-retention" type="number" min="1" max="200" value="{{ backup_retention }}"><small>{{ tr('settings.backup_retention_help') }}</small></label>
+        <dl class="kv-list compact-kv"><div><dt>{{ tr('settings.backup_count') }}</dt><dd id="settings-backup-count">—</dd></div><div><dt>{{ tr('settings.last_backup') }}</dt><dd id="settings-last-backup">—</dd></div></dl>
+      </div>
+      <div class="backup-save-row"><button class="btn" type="button" id="save-backup-settings-button">{{ tr('common.save') }}</button></div>
+    </section>
 
-<section class="card telegram-card">
-  <div class="card-head">
-    <div><h2>{{ tr('settings.telegram') }}</h2><p>{{ tr('settings.telegram_subtitle') }}</p></div>
-    <span class="badge" id="telegram-status-badge">{{ tr('settings.telegram_not_configured') }}</span>
+    <section class="card full-backup-card">
+      <div class="card-head">
+        <div><h2>{{ tr('settings.full_backup_title') }}</h2><p>{{ tr('settings.full_backup_help') }}</p></div>
+      </div>
+      <div class="migration-backup-block">
+        <div class="migration-backup-copy">
+          <div class="inline-note danger-note migration-secret-warning">{{ tr('settings.full_backup_secret_warning') }}</div>
+          <ul class="migration-components">
+            <li>{{ tr('settings.full_backup_component_wg') }}</li>
+            <li>{{ tr('settings.full_backup_component_db') }}</li>
+            <li>{{ tr('settings.full_backup_component_clients') }}</li>
+            <li>{{ tr('settings.full_backup_component_relay') }}</li>
+            <li>{{ tr('settings.full_backup_component_system') }}</li>
+          </ul>
+        </div>
+        <div class="migration-actions">
+          <input id="migration-backup-file" type="file" accept=".wgtbackup,application/octet-stream" hidden>
+          <button class="btn primary" type="button" id="migration-backup-download-button">{{ tr('settings.full_backup_download') }}</button>
+          <button class="btn" type="button" id="migration-backup-select-button">{{ tr('settings.full_backup_select') }}</button>
+          <div class="migration-selected-file" id="migration-selected-file">{{ tr('settings.full_backup_no_file') }}</div>
+          <button class="btn danger" type="button" id="migration-backup-restore-button" disabled>{{ tr('settings.full_backup_restore') }}</button>
+        </div>
+      </div>
+      <div class="operation-status migration-status" id="migration-backup-status" hidden></div>
+    </section>
   </div>
-  <form id="telegram-settings-form" class="telegram-settings-body">
-    <div class="telegram-enable-row">
-      <label class="checkbox"><input id="telegram-enabled" type="checkbox"><span>{{ tr('settings.telegram_enabled') }}</span></label>
-      <div class="telegram-runtime"><b id="telegram-bot-name">—</b><span id="telegram-last-poll" class="muted">—</span></div>
-    </div>
-    <div class="telegram-grid">
-      <label><span>{{ tr('settings.telegram_token') }}</span><input id="telegram-token" type="password" maxlength="256" autocomplete="off" placeholder=""><small>{{ tr('settings.telegram_token_help') }} {{ tr('settings.telegram_token_keep') }}</small></label>
-      <label><span>{{ tr('settings.telegram_language') }}</span><select id="telegram-language"><option value="auto">{{ tr('settings.telegram_language_auto') }}</option><option value="en">English</option><option value="ru">Русский</option></select><small>{{ tr('settings.telegram_setup_note') }}</small></label>
-      <label><span>{{ tr('settings.telegram_endpoint') }}</span><input id="telegram-endpoint" maxlength="253" autocomplete="off" placeholder="vpn.example.com"><small>{{ tr('settings.telegram_endpoint_help') }}</small></label>
-      <label><span>{{ tr('settings.telegram_dns') }}</span><input id="telegram-dns" maxlength="255" autocomplete="off" placeholder="1.1.1.1, 8.8.8.8"><small>{{ tr('settings.telegram_dns_help') }}</small></label>
-      <label class="telegram-ids-field"><span>{{ tr('settings.telegram_allowed_ids') }}</span><textarea id="telegram-allowed-ids" class="controlled-textarea mono" rows="5" placeholder="123456789"></textarea><small>{{ tr('settings.telegram_allowed_ids_help') }}</small></label>
-    </div>
-    <div class="operation-status" id="telegram-settings-status" hidden></div>
-    <div class="telegram-actions">
-      <button class="btn small danger" type="button" id="telegram-remove-token-button">{{ tr('settings.telegram_remove_token') }}</button>
-      <span class="telegram-actions-spacer"></span>
-      <button class="btn" type="button" id="telegram-test-button">{{ tr('settings.telegram_test') }}</button>
-      <button class="btn primary" type="submit">{{ tr('settings.telegram_save') }}</button>
-    </div>
-  </form>
-</section>
+</div>
 
-<section class="card users-card">
-  <div class="card-head">
-    <div>
-      <h2>{{ tr('settings.users') }}</h2>
-      <p>{{ tr('settings.users_subtitle') }}</p>
+<div class="settings-tab-panel" data-settings-tab-panel="telegram" hidden>
+  <section class="card telegram-card">
+    <div class="card-head">
+      <div><h2>{{ tr('settings.telegram') }}</h2><p>{{ tr('settings.telegram_subtitle') }}</p></div>
+      <span class="badge" id="telegram-status-badge">{{ tr('settings.telegram_not_configured') }}</span>
     </div>
-    <button type="button" class="btn" id="add-user-button">{{ tr('settings.add_user') }}</button>
-  </div>
-  <div class="table-wrap">
-    <table>
-      <thead><tr><th>{{ tr('settings.user_name') }}</th><th>{{ tr('settings.user_created') }}</th><th>{{ tr('settings.user_last_login') }}</th><th>{{ tr('settings.user_actions') }}</th></tr></thead>
-      <tbody id="users-table-body"><tr><td colspan="4" class="empty">{{ tr('common.loading') }}</td></tr></tbody>
-    </table>
-  </div>
-</section>
+    <form id="telegram-settings-form" class="telegram-settings-body">
+      <div class="telegram-enable-row">
+        <label class="checkbox"><input id="telegram-enabled" type="checkbox"><span>{{ tr('settings.telegram_enabled') }}</span></label>
+        <div class="telegram-runtime"><b id="telegram-bot-name">—</b><span id="telegram-last-poll" class="muted">—</span></div>
+      </div>
+      <div class="telegram-grid">
+        <label><span>{{ tr('settings.telegram_token') }}</span><input id="telegram-token" type="password" maxlength="256" autocomplete="off" placeholder=""><small>{{ tr('settings.telegram_token_help') }} {{ tr('settings.telegram_token_keep') }}</small></label>
+        <label><span>{{ tr('settings.telegram_language') }}</span><select id="telegram-language"><option value="auto">{{ tr('settings.telegram_language_auto') }}</option><option value="en">English</option><option value="ru">Русский</option></select><small>{{ tr('settings.telegram_setup_note') }}</small></label>
+        <label><span>{{ tr('settings.telegram_endpoint') }}</span><input id="telegram-endpoint" maxlength="253" autocomplete="off" placeholder="vpn.example.com"><small>{{ tr('settings.telegram_endpoint_help') }}</small></label>
+        <label><span>{{ tr('settings.telegram_dns') }}</span><input id="telegram-dns" maxlength="255" autocomplete="off" placeholder="1.1.1.1, 8.8.8.8"><small>{{ tr('settings.telegram_dns_help') }}</small></label>
+        <label class="telegram-ids-field"><span>{{ tr('settings.telegram_allowed_ids') }}</span><textarea id="telegram-allowed-ids" class="controlled-textarea mono" rows="5" placeholder="123456789"></textarea><small>{{ tr('settings.telegram_allowed_ids_help') }}</small></label>
+      </div>
+      <div class="operation-status" id="telegram-settings-status" hidden></div>
+      <div class="telegram-actions">
+        <button class="btn small danger" type="button" id="telegram-remove-token-button">{{ tr('settings.telegram_remove_token') }}</button>
+        <span class="telegram-actions-spacer"></span>
+        <button class="btn" type="button" id="telegram-test-button">{{ tr('settings.telegram_test') }}</button>
+        <button class="btn primary" type="submit">{{ tr('settings.telegram_save') }}</button>
+      </div>
+    </form>
+  </section>
+</div>
 
-
-<section class="card about-card" id="about">
-  <div class="card-head">
-    <div><h2 data-i18n="settings.about">{{ tr('settings.about') }}</h2><p>{{ tr('settings.update_subtitle') }}</p></div>
-    <span class="badge" id="update-status-badge">{{ tr('settings.update_not_checked') }}</span>
-  </div>
-  <dl class="kv-list about-kv">
-    <div><dt>{{ tr('settings.current_version') }}</dt><dd>v<span id="update-current-version">{{ version }}</span></dd></div>
-    <div><dt>{{ tr('settings.latest_version') }}</dt><dd id="update-latest-version">—</dd></div>
-    <div><dt data-i18n="settings.mode">{{ tr('settings.mode') }}</dt><dd data-i18n="settings.full_mode">{{ tr('settings.full_mode') }}</dd></div>
-  </dl>
-  <div class="update-panel">
-    <div class="update-notes" id="update-release-notes-wrap" hidden>
-      <div class="update-notes-head"><b>{{ tr('settings.release_notes') }}</b><a id="update-release-link" href="https://github.com/KindMich/WGTools/releases" target="_blank" rel="noopener noreferrer">{{ tr('settings.open_release') }}</a></div>
-      <pre id="update-release-notes"></pre>
+<div class="settings-tab-panel" data-settings-tab-panel="mail" hidden>
+  <section class="card mail-card">
+    <div class="card-head">
+      <div><h2>{{ tr('settings.mail') }}</h2><p>{{ tr('settings.mail_subtitle') }}</p></div>
+      <span class="badge" id="mail-status-badge">{{ tr('settings.mail_not_configured') }}</span>
     </div>
-    <div class="update-actions">
-      <a class="btn" href="https://github.com/KindMich/WGTools" target="_blank" rel="noopener noreferrer">{{ tr('settings.project_github') }}</a>
-      <span class="update-actions-spacer"></span>
-      <button class="btn" type="button" id="check-updates-button">{{ tr('settings.check_updates') }}</button>
-      <button class="btn primary" type="button" id="apply-update-button" hidden>{{ tr('settings.update_wgtools') }}</button>
+    <form id="mail-settings-form" class="mail-settings-body">
+      <div class="mail-enable-row">
+        <label class="checkbox"><input id="mail-enabled" type="checkbox"><span>{{ tr('settings.mail_enabled') }}</span></label>
+      </div>
+      <div class="mail-grid">
+        <label><span>{{ tr('settings.mail_smtp_host') }}</span><input id="mail-smtp-host" maxlength="253" autocomplete="off" placeholder="smtp.example.com"></label>
+        <label><span>{{ tr('settings.mail_security') }}</span><select id="mail-security"><option value="starttls">STARTTLS</option><option value="tls">TLS / SSL</option><option value="none">{{ tr('settings.mail_security_none') }}</option></select></label>
+        <label><span>{{ tr('settings.mail_smtp_port') }}</span><input id="mail-smtp-port" type="number" min="1" max="65535" value="587"></label>
+        <label><span>{{ tr('settings.mail_from_name') }}</span><input id="mail-from-name" maxlength="120" autocomplete="off" value="WGTools"></label>
+        <label><span>{{ tr('settings.mail_username') }}</span><input id="mail-username" maxlength="254" autocomplete="off"><small>{{ tr('settings.mail_username_help') }}</small></label>
+        <label><span>{{ tr('settings.mail_password') }}</span><input id="mail-password" type="password" maxlength="512" autocomplete="new-password"><small>{{ tr('settings.mail_password_keep') }}</small></label>
+        <label class="mail-test-recipient-field"><span>{{ tr('settings.mail_test_recipient') }}</span><input id="mail-test-recipient" type="email" maxlength="254" autocomplete="off" placeholder="admin@example.com"><small>{{ tr('settings.mail_test_recipient_help') }}</small></label>
+      </div>
+      <div class="operation-status" id="mail-settings-status" hidden></div>
+      <div class="mail-actions">
+        <button class="btn small danger" type="button" id="mail-remove-password-button">{{ tr('settings.mail_remove_password') }}</button>
+        <span class="mail-actions-spacer"></span>
+        <button class="btn" type="button" id="mail-test-button">{{ tr('settings.mail_test') }}</button>
+        <button class="btn primary" type="submit">{{ tr('settings.mail_save') }}</button>
+      </div>
+    </form>
+  </section>
+</div>
+
+<div class="settings-tab-panel" data-settings-tab-panel="https" hidden>
+  <section class="card https-card">
+    <div class="card-head">
+      <div><h2>{{ tr('settings.https_title') }}</h2><p>{{ tr('settings.https_subtitle') }}</p></div>
+      <span class="badge" id="https-status-badge">{{ tr('settings.https_disabled') }}</span>
     </div>
-    <div class="operation-status" id="update-operation-status" hidden></div>
-    <p class="hint update-safety-hint">{{ tr('settings.update_safety_hint') }}</p>
-  </div>
-</section>
+    <form id="https-settings-form" class="settings-form-pad">
+      <div class="https-enable-block">
+        <label class="check-label https-enable-row"><input id="https-enabled" type="checkbox" disabled><span>{{ tr('settings.https_enable') }}</span></label>
+        <small id="https-enable-help" class="https-enable-help">{{ tr('settings.https_enable_need_certificate') }}</small>
+      </div>
+      <div class="setup-grid https-settings-grid">
+        <label>
+          <span>{{ tr('settings.https_type') }}</span>
+          <select id="https-target-type"><option value="domain">{{ tr('settings.https_domain') }}</option><option value="ip">{{ tr('settings.https_public_ip') }}</option></select>
+        </label>
+        <label>
+          <span>{{ tr('settings.https_target') }}</span>
+          <div class="input-action-wrap">
+            <input id="https-target" class="mono" maxlength="255" autocomplete="off" placeholder="wg.example.com">
+            <button class="input-action-button" type="button" id="https-use-panel-host" data-tooltip="{{ tr('settings.https_use_panel_host') }}" aria-label="{{ tr('settings.https_use_panel_host') }}">🌐</button>
+          </div>
+        </label>
+        <label>
+          <span>{{ tr('settings.https_email') }}</span>
+          <input id="https-email" type="email" maxlength="254" autocomplete="off" placeholder="admin@example.com">
+        </label>
+        <label>
+          <span>{{ tr('settings.https_port') }}</span>
+          <input id="https-port" type="number" min="1" max="65535" value="443">
+        </label>
+        <label class="span-2">
+          <span>{{ tr('settings.https_access_path') }}</span>
+          <input id="https-access-path" class="mono" maxlength="100" autocomplete="off" placeholder="/MyPrivateWGToolsPath/">
+          <small>{{ tr('settings.https_access_path_help') }}</small>
+        </label>
+      </div>
 
+      <div class="inline-note warn-note https-port-note">{{ tr('settings.https_port80_note') }}</div>
 
-<div class="modal-backdrop" id="audit-modal" hidden>
+      <div class="https-port-status">
+        <div><span>TCP 80</span><b id="https-port-80">—</b></div>
+        <div><span id="https-panel-port-label">TCP 443</span><b id="https-panel-port">—</b></div>
+        <button class="btn small" type="button" id="https-check-ports-button">{{ tr('settings.https_check_ports') }}</button>
+      </div>
+
+      <div class="https-certificate-block">
+        <dl class="kv-list compact-kv">
+          <div><dt>{{ tr('settings.https_certificate') }}</dt><dd id="https-certificate-state">—</dd></div>
+          <div><dt>{{ tr('settings.https_expires') }}</dt><dd id="https-certificate-expiry">—</dd></div>
+          <div><dt>{{ tr('settings.https_renewal') }}</dt><dd id="https-renewal-state">—</dd></div>
+          <div><dt>Certbot</dt><dd id="https-certbot-version">—</dd></div>
+        </dl>
+        <div class="https-paths" id="https-paths" hidden>
+          <label><span>{{ tr('settings.https_certificate_path') }}</span><div class="input-action-wrap"><input id="https-certificate-path" class="mono" readonly><button class="input-action-button path-copy-button" type="button" data-copy-path="https-certificate-path" data-tooltip="{{ tr('common.copy') }}">⧉</button></div></label>
+          <label><span>{{ tr('settings.https_private_key_path') }}</span><div class="input-action-wrap"><input id="https-private-key-path" class="mono" readonly><button class="input-action-button path-copy-button" type="button" data-copy-path="https-private-key-path" data-tooltip="{{ tr('common.copy') }}">⧉</button></div></label>
+        </div>
+      </div>
+
+      <div class="operation-status" id="https-settings-status" hidden></div>
+      <div class="https-actions">
+        <button class="btn" type="button" id="https-issue-button">{{ tr('settings.https_issue') }}</button>
+        <span class="https-actions-spacer"></span>
+        <button class="btn primary" type="submit">{{ tr('common.save') }}</button>
+      </div>
+    </form>
+  </section>
+</div>
+
+<div class="settings-tab-panel" data-settings-tab-panel="users" hidden>
+  <section class="card users-card">
+    <div class="card-head">
+      <div>
+        <h2>{{ tr('settings.users') }}</h2>
+        <p>{{ tr('settings.users_subtitle') }}</p>
+      </div>
+      <button type="button" class="btn" id="add-user-button">{{ tr('settings.add_user') }}</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>{{ tr('settings.user_name') }}</th><th>{{ tr('settings.user_email') }}</th><th>{{ tr('settings.user_created') }}</th><th>{{ tr('settings.user_last_login') }}</th><th>{{ tr('settings.user_actions') }}</th></tr></thead>
+        <tbody id="users-table-body"><tr><td colspan="5" class="empty">{{ tr('common.loading') }}</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<div class="settings-tab-panel" data-settings-tab-panel="about" id="about" hidden>
+  <section class="card about-card">
+    <div class="card-head">
+      <div><h2 data-i18n="settings.about">{{ tr('settings.about') }}</h2><p>{{ tr('settings.update_subtitle') }}</p></div>
+      <span class="badge" id="update-status-badge">{{ tr('settings.update_not_checked') }}</span>
+    </div>
+    <dl class="kv-list about-kv">
+      <div><dt>{{ tr('settings.current_version') }}</dt><dd>v<span id="update-current-version">{{ version }}</span></dd></div>
+      <div><dt>{{ tr('settings.latest_version') }}</dt><dd id="update-latest-version">—</dd></div>
+      <div><dt data-i18n="settings.mode">{{ tr('settings.mode') }}</dt><dd data-i18n="settings.full_mode">{{ tr('settings.full_mode') }}</dd></div>
+    </dl>
+    <div class="update-panel">
+      <div class="update-notes" id="update-release-notes-wrap" hidden>
+        <div class="update-notes-head"><b>{{ tr('settings.release_notes') }}</b><a id="update-release-link" href="https://github.com/KindMich/WGTools/releases" target="_blank" rel="noopener noreferrer">{{ tr('settings.open_release') }}</a></div>
+        <pre id="update-release-notes"></pre>
+      </div>
+      <div class="update-actions">
+        <a class="btn" href="https://github.com/KindMich/WGTools" target="_blank" rel="noopener noreferrer">{{ tr('settings.project_github') }}</a>
+        <span class="update-actions-spacer"></span>
+        <button class="btn" type="button" id="check-updates-button">{{ tr('settings.check_updates') }}</button>
+        <button class="btn primary" type="button" id="apply-update-button" hidden>{{ tr('settings.update_wgtools') }}</button>
+      </div>
+      <div class="operation-status" id="update-operation-status" hidden></div>
+      <p class="hint update-safety-hint">{{ tr('settings.update_safety_hint') }}</p>
+    </div>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="audit-modal" data-refresh-seconds="{{ refresh_seconds }}" hidden>
   <div class="modal-card modal-wide audit-modal" role="dialog" aria-modal="true" aria-labelledby="audit-modal-title">
     <div class="modal-head">
       <div><h2 id="audit-modal-title">{{ tr('settings.audit_log') }}</h2><p>{{ tr('settings.audit_log_subtitle') }}</p></div>
@@ -171,12 +294,32 @@
       <div class="modal-body">
         <div class="setup-grid user-form-grid">
           <label><span>{{ tr('auth.username') }}</span><input id="new-user-name" maxlength="64" autocomplete="off" required></label>
+          <label><span>{{ tr('auth.email') }}</span><input id="new-user-email" type="email" maxlength="254" autocomplete="off"><small>{{ tr('settings.user_email_help') }}</small></label>
           <label><span>{{ tr('auth.password') }}</span><input id="new-user-password" type="password" minlength="8" maxlength="256" autocomplete="new-password" required></label>
           <label><span>{{ tr('auth.password_repeat') }}</span><input id="new-user-password-repeat" type="password" minlength="8" maxlength="256" autocomplete="new-password" required></label>
         </div>
         <div class="operation-status" id="user-form-status" hidden></div>
       </div>
       <div class="modal-actions"><button type="button" class="btn" data-modal-close="user-modal">{{ tr('common.cancel') }}</button><button type="submit" class="btn primary">{{ tr('common.save') }}</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="email-modal" hidden>
+  <div class="modal-card user-modal" role="dialog" aria-modal="true" aria-labelledby="email-modal-title">
+    <div class="modal-head">
+      <div><h2 id="email-modal-title">{{ tr('settings.change_email') }}</h2><p id="email-user-name"></p></div>
+      <button class="icon-btn" type="button" data-modal-close="email-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
+    </div>
+    <form id="email-form">
+      <div class="modal-body">
+        <input type="hidden" id="email-user-id">
+        <div class="setup-grid user-form-grid">
+          <label><span>{{ tr('auth.email') }}</span><input id="email-new" type="email" maxlength="254" autocomplete="off"><small>{{ tr('settings.user_email_help') }}</small></label>
+        </div>
+        <div class="operation-status" id="email-form-status" hidden></div>
+      </div>
+      <div class="modal-actions"><button type="button" class="btn" data-modal-close="email-modal">{{ tr('common.cancel') }}</button><button type="submit" class="btn primary">{{ tr('common.save') }}</button></div>
     </form>
   </div>
 </div>

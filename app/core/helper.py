@@ -27,7 +27,7 @@ ALLOWED_ACTIONS = {
     "create_client",
     "update_client",
     "delete_client",
-    "rotate_psk",
+    "rotate_client_credentials",
     "client_config",
     "group_create",
     "group_update",
@@ -47,6 +47,12 @@ ALLOWED_ACTIONS = {
     "update_notice",
     "update_status",
     "update_schedule",
+    "traffic_reset",
+    "https_status",
+    "https_ports",
+    "https_issue",
+    "https_enable",
+    "https_disable",
 }
 
 
@@ -61,7 +67,7 @@ def run_helper(action: str, payload: dict[str, Any] | None = None, *, interface:
         timeout = 60
     elif action in {"wireguard_start", "wireguard_stop", "wireguard_restart", "interface_delete"}:
         timeout = 45
-    elif action in {"create_client", "update_client", "delete_client", "rotate_psk", "group_create", "group_update", "group_delete"}:
+    elif action in {"create_client", "update_client", "delete_client", "rotate_client_credentials", "group_create", "group_update", "group_delete"}:
         # Group policy reconciliation may rebuild many WGTools-managed firewall
         # rules on installations with a large peer count.  Give the privileged
         # helper enough time to finish its transactional rollback/commit path
@@ -81,6 +87,10 @@ def run_helper(action: str, payload: dict[str, Any] | None = None, *, interface:
         timeout = 10
     elif action == "update_schedule":
         timeout = 30
+    elif action == "https_issue":
+        timeout = 260
+    elif action in {"https_enable", "https_disable"}:
+        timeout = 40
 
     iface = (interface or WG_INTERFACE).strip()
     cmd = [HELPER_PATH, action, iface]
