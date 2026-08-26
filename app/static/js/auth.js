@@ -53,16 +53,54 @@
   $('login-form')?.addEventListener('submit', async event => {
     event.preventDefault();
     error('');
-    const button = event.currentTarget.querySelector('button[type="submit"]');
+    const form = event.currentTarget;
+    const button = form.querySelector('button[type="submit"]');
     button.disabled = true;
     try {
-      await submit('/api/auth/login', {username: $('auth-username').value.trim(), password: $('auth-password').value});
+      const data = await submit('/api/auth/login', {username: $('auth-username').value.trim(), password: $('auth-password').value});
+      if (data.mfa_required) {
+        form.hidden = true;
+        $('mfa-login-form').hidden = false;
+        $('auth-mfa-code').value = '';
+        button.disabled = false;
+        setTimeout(() => $('auth-mfa-code')?.focus(), 30);
+        return;
+      }
       const next = new URLSearchParams(location.search).get('next');
       location.replace(appUrl(next && next.startsWith('/') && !next.startsWith('//') ? next : '/'));
     } catch (e) {
       error(document.documentElement.lang === 'ru' && e.message === 'Invalid username or password' ? 'Неверный логин или пароль.' : e.message);
       button.disabled = false;
     }
+  });
+
+  $('mfa-login-form')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    status('mfa-auth-error', '');
+    const button = event.currentTarget.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try {
+      await submit('/api/auth/mfa', {code: $('auth-mfa-code').value.trim()});
+      const next = new URLSearchParams(location.search).get('next');
+      location.replace(appUrl(next && next.startsWith('/') && !next.startsWith('//') ? next : '/'));
+    } catch (e) {
+      let text = e.message;
+      if (document.documentElement.lang === 'ru') {
+        if (text === 'Invalid authentication code') text = 'Неверный код аутентификации.';
+        if (text === 'MFA challenge expired. Sign in again.') text = 'Время проверки MFA истекло. Войдите заново.';
+        if (text === 'Too many invalid MFA attempts. Sign in again.') text = 'Слишком много неверных кодов MFA. Войдите заново.';
+      }
+      status('mfa-auth-error', text, 'error');
+      button.disabled = false;
+    }
+  });
+
+  $('mfa-login-back')?.addEventListener('click', () => {
+    $('mfa-login-form').hidden = true;
+    $('login-form').hidden = false;
+    status('mfa-auth-error', '');
+    $('auth-mfa-code').value = '';
+    setTimeout(() => $('auth-password')?.focus(), 30);
   });
 
   $('password-reset-request-form')?.addEventListener('submit', async event => {

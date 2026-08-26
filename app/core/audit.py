@@ -28,6 +28,12 @@ SECRET_KEYS = {
     "key_passphrase",
     "reset_code",
     "verification_code",
+    "mfa_secret",
+    "mfa_code",
+    "totp_secret",
+    "totp_code",
+    "recovery_code",
+    "recovery_codes",
 }
 
 
@@ -35,7 +41,7 @@ SECRET_TEXT_PATTERNS = (
     re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])"),
     re.compile(
-        r"(?i)(password|bot[_ -]?token|private[_ -]?key|preshared[_ -]?key|psk|control[_ -]?token|ssh[_ -]?password|key[_ -]?passphrase|reset[_ -]?code|verification[_ -]?code)"
+        r"(?i)(password|bot[_ -]?token|private[_ -]?key|preshared[_ -]?key|psk|control[_ -]?token|ssh[_ -]?password|key[_ -]?passphrase|reset[_ -]?code|verification[_ -]?code|mfa[_ -]?(?:secret|code)|totp[_ -]?(?:secret|code)|recovery[_ -]?codes?)"
         r"(\s*[:=]\s*)([^\s,;]+)"
     ),
 )

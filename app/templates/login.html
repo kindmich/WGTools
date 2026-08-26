@@ -17,5 +17,15 @@
     <div id="auth-error" class="operation-status error" hidden></div>
     <button type="submit" class="btn primary auth-submit">{{ tr('auth.sign_in') }}</button>
   </form>
+  <form id="mfa-login-form" class="auth-form" hidden>
+    <div class="auth-mfa-intro">
+      <b>{{ tr('auth.mfa_title') }}</b>
+      <p>{{ tr('auth.mfa_login_help') }}</p>
+    </div>
+    <label><span>{{ tr('auth.mfa_code') }}</span><input id="auth-mfa-code" name="code" autocomplete="one-time-code" maxlength="32" autocapitalize="characters" spellcheck="false" required></label>
+    <div id="mfa-auth-error" class="operation-status error" hidden></div>
+    <button type="submit" class="btn primary auth-submit">{{ tr('auth.mfa_verify') }}</button>
+    <button type="button" class="btn auth-submit" id="mfa-login-back">{{ tr('auth.mfa_back') }}</button>
+  </form>
 </section>
 {% endblock %}

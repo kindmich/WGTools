@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.40.0
+
+Major feature release focused on stronger administrator authentication and practical network-path diagnostics for VPS and remote WireGuard deployments.
+
+### MFA and account security
+
+- Added optional per-user TOTP multi-factor authentication compatible with **Google Authenticator**, 2FAS, Aegis and other standard authenticator apps.
+- MFA enrollment uses a QR code with a manual setup-key fallback and generates one-time recovery codes for emergency access.
+- Recovery codes are stored only as hashes; regenerating or disabling MFA invalidates the previous recovery set.
+- Enabling/disabling MFA invalidates older web sessions for that account, and the MFA challenge is rate/attempt limited.
+- Added root CLI emergency recovery: `wgtools disable-mfa [username]` disables MFA for a selected user if the authenticator device and recovery codes are lost.
+- MFA-related Audit events never record TOTP secrets, authentication codes or recovery codes.
+
+### Traceroute, ping and interactive route map
+
+- Added a dedicated **Server → Route** tab for IPv4 network-path diagnostics to a VPS/server by IP address or hostname.
+- Added four-packet ping summary, hop-by-hop traceroute, average RTT, hop-to-hop RTT delta and real partial response-loss information.
+- Added an optional interactive OpenStreetMap route map with drag/pan, mouse-wheel and `+`/`−` zoom, automatic route fitting, numbered hops and clickable hop details.
+- Public responding hop IPs are geolocated through `ipwho.is` only when map display is enabled; private/local addresses are never sent for geolocation and lookups are cached for 24 hours.
+- Route segments and corresponding table hops are colored by RTT growth: green for normal growth, amber for increased latency and red for sharp jumps.
+- Unanswered traceroute probes now use a neutral **No reply** state instead of misleading `100% loss`; unanswered trailing hops after the last responding router are hidden from the table.
+- If the destination still answers normal ping while final traceroute hops are filtered, WGTools reports that neutrally instead of implying the target is unreachable.
+- Increased traceroute probe depth to 30 hops while keeping the visible result compact.
+
+### UI and reliability
+
+- Static CSS/JavaScript/image assets now include a per-process revision so browsers cannot keep stale assets after a same-version redeploy/service restart.
+- Fixed the MFA login transition after asynchronous password validation.
+- Fixed the compact-sidebar update indicator dimensions so it no longer jumps when sidebar collapse is toggled quickly.
+- Shortened the pre-update Audit action to **Pre-update backup** / **Резервная копия перед обновлением** because the result column already reports creation status.
+- Installer runtime packages now include `iputils-ping` and `traceroute` for the network-path diagnostic.
+
 ## v0.30.0
 
 Public release focused on a complete self-hosted WireGuard management workflow and safer day-to-day administration.

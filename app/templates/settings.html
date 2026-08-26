@@ -220,8 +220,8 @@
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>{{ tr('settings.user_name') }}</th><th>{{ tr('settings.user_email') }}</th><th>{{ tr('settings.user_created') }}</th><th>{{ tr('settings.user_last_login') }}</th><th>{{ tr('settings.user_actions') }}</th></tr></thead>
-        <tbody id="users-table-body"><tr><td colspan="5" class="empty">{{ tr('common.loading') }}</td></tr></tbody>
+        <thead><tr><th>{{ tr('settings.user_name') }}</th><th>{{ tr('settings.user_email') }}</th><th>{{ tr('settings.user_mfa') }}</th><th>{{ tr('settings.user_created') }}</th><th>{{ tr('settings.user_last_login') }}</th><th>{{ tr('settings.user_actions') }}</th></tr></thead>
+        <tbody id="users-table-body"><tr><td colspan="6" class="empty">{{ tr('common.loading') }}</td></tr></tbody>
       </table>
     </div>
   </section>
@@ -302,6 +302,55 @@
       </div>
       <div class="modal-actions"><button type="button" class="btn" data-modal-close="user-modal">{{ tr('common.cancel') }}</button><button type="submit" class="btn primary">{{ tr('common.save') }}</button></div>
     </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="mfa-modal" hidden>
+  <div class="modal-card user-modal mfa-modal" role="dialog" aria-modal="true" aria-labelledby="mfa-modal-title">
+    <div class="modal-head">
+      <div><h2 id="mfa-modal-title">{{ tr('settings.mfa_title') }}</h2><p id="mfa-user-name"></p></div>
+      <button class="icon-btn" type="button" data-modal-close="mfa-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="mfa-disabled-panel">
+        <p class="hint">{{ tr('settings.mfa_google_help') }}</p>
+        <div class="setup-grid user-form-grid">
+          <label><span>{{ tr('settings.current_password') }}</span><input id="mfa-setup-password" type="password" maxlength="256" autocomplete="current-password"></label>
+        </div>
+        <div class="mfa-inline-actions"><button class="btn primary" type="button" id="mfa-start-button">{{ tr('settings.mfa_start') }}</button></div>
+        <div id="mfa-setup-details" class="mfa-setup-details" hidden>
+          <div class="mfa-qr-wrap"><img id="mfa-qr-image" alt="Google Authenticator QR"></div>
+          <div class="mfa-secret-wrap"><span>{{ tr('settings.mfa_secret') }}</span><code id="mfa-secret"></code></div>
+          <p class="hint">{{ tr('settings.mfa_scan_help') }}</p>
+          <div class="setup-grid user-form-grid">
+            <label><span>{{ tr('settings.mfa_code') }}</span><input id="mfa-confirm-code" maxlength="6" inputmode="numeric" autocomplete="one-time-code"></label>
+          </div>
+          <div class="mfa-inline-actions"><button class="btn primary" type="button" id="mfa-confirm-button">{{ tr('settings.mfa_enable') }}</button></div>
+        </div>
+      </div>
+
+      <div id="mfa-enabled-panel" hidden>
+        <div class="mfa-status-row"><span class="badge success">{{ tr('settings.mfa_enabled') }}</span><span id="mfa-recovery-remaining" class="subtle"></span></div>
+        <p class="hint">{{ tr('settings.mfa_manage_help') }}</p>
+        <div class="setup-grid user-form-grid">
+          <label><span>{{ tr('settings.current_password') }}</span><input id="mfa-manage-password" type="password" maxlength="256" autocomplete="current-password"></label>
+          <label><span>{{ tr('settings.mfa_code_or_recovery') }}</span><input id="mfa-manage-code" maxlength="32" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false"></label>
+        </div>
+        <div class="mfa-manage-actions">
+          <button class="btn" type="button" id="mfa-regenerate-button">{{ tr('settings.mfa_regenerate') }}</button>
+          <button class="btn danger" type="button" id="mfa-disable-button">{{ tr('settings.mfa_disable') }}</button>
+        </div>
+      </div>
+
+      <div id="mfa-recovery-panel" class="mfa-recovery-panel" hidden>
+        <h3>{{ tr('settings.mfa_recovery_title') }}</h3>
+        <p class="hint">{{ tr('settings.mfa_recovery_help') }}</p>
+        <pre id="mfa-recovery-codes"></pre>
+        <div class="mfa-inline-actions"><button class="btn" type="button" id="mfa-copy-recovery-button">{{ tr('common.copy') }}</button></div>
+      </div>
+      <div class="operation-status" id="mfa-form-status" hidden></div>
+    </div>
+    <div class="modal-actions"><button type="button" class="btn" data-modal-close="mfa-modal">{{ tr('common.close') }}</button></div>
   </div>
 </div>
 

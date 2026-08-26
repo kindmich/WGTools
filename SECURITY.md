@@ -34,7 +34,7 @@ Do **not** expose the default HTTP listener on `8341` directly to the public Int
 
 WGTools application accounts are stored in `/var/lib/wgtools/wgtools.db`.
 
-Passwords are not stored in plaintext. They use PBKDF2-HMAC-SHA256 with a per-user random salt. Password-reset codes are also stored only as salted PBKDF2 hashes, expire after 15 minutes and have request/attempt limits. Session signing uses `/var/lib/wgtools/session.key` with root-only file permissions; password changes/reset invalidate older sessions for that user.
+Passwords are not stored in plaintext. They use PBKDF2-HMAC-SHA256 with a per-user random salt. Password-reset codes are also stored only as salted PBKDF2 hashes, expire after 15 minutes and have request/attempt limits. Optional per-user MFA uses standard TOTP compatible with Google Authenticator and similar apps. TOTP secrets are stored in the root-protected WGTools database; recovery codes are stored only as SHA-256 hashes and are shown in plaintext only when a new set is created. Session signing uses `/var/lib/wgtools/session.key` with root-only file permissions; password changes/reset and MFA enable/disable invalidate older sessions for that user. The root `wgtools` CLI can emergency-disable MFA for a selected account if the authenticator and recovery codes are lost.
 
 All WGTools users currently have the same administrative permissions. Optional account e-mail addresses are used only for password recovery when Mail is enabled. Public reset requests use a generic response so they do not disclose whether an account exists.
 

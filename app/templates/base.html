@@ -28,14 +28,14 @@
     })();
   </script>
   <title>{{ app_name }}</title>
-  <link rel="icon" type="image/png" sizes="32x32" href="{{ base_path }}/static/img/favicon.png?v={{ version }}">
-  <link rel="apple-touch-icon" href="{{ base_path }}/static/img/wgtools-logo.png?v={{ version }}">
-  <link rel="stylesheet" href="{{ base_path }}/static/css/app.css?v={{ version }}">
+  <link rel="icon" type="image/png" sizes="32x32" href="{{ base_path }}/static/img/favicon.png?v={{ version }}&r={{ asset_rev }}">
+  <link rel="apple-touch-icon" href="{{ base_path }}/static/img/wgtools-logo.png?v={{ version }}&r={{ asset_rev }}">
+  <link rel="stylesheet" href="{{ base_path }}/static/css/app.css?v={{ version }}&r={{ asset_rev }}">
 </head>
 <body data-base-path="{{ base_path }}" data-page="{{ page }}" data-interface="{{ interface }}" data-refresh="{{ refresh_seconds }}" data-online-threshold="{{ online_threshold }}">
   <header class="topbar">
     <div class="brand">
-      <img class="brand-mark brand-logo" src="{{ base_path }}/static/img/wgtools-logo.png?v={{ version }}" alt="WGTools">
+      <img class="brand-mark brand-logo" src="{{ base_path }}/static/img/wgtools-logo.png?v={{ version }}&r={{ asset_rev }}" alt="WGTools">
       <div>
         <div class="brand-title">WGTools</div>
         <div class="brand-subtitle">WireGuard Server Manager · v{{ version }}</div>
@@ -83,7 +83,7 @@
           <span class="sidebar-update-copy"><strong>{{ tr('settings.update_sidebar') }}</strong><small id="sidebar-update-version"></small></span>
         </a>
         <a class="sidebar-project-link" href="https://github.com/KindMich/WGTools" target="_blank" rel="noopener noreferrer" data-tooltip="{{ tr('nav.project_github') }}">
-          <img class="sidebar-project-logo" src="{{ base_path }}/static/img/wgtools-logo.png?v={{ version }}" alt="">
+          <img class="sidebar-project-logo" src="{{ base_path }}/static/img/wgtools-logo.png?v={{ version }}&r={{ asset_rev }}" alt="">
           <span class="sidebar-project-copy">WGTools - v{{ version }}</span>
         </a>
       </div>
@@ -150,7 +150,7 @@
   <script>
     window.WGTOOLS_I18N = {language: {{ language|tojson }}, messages: {{ messages_json|safe }}};
   </script>
-  <script src="{{ base_path }}/static/js/i18n.js?v={{ version }}"></script>
-  <script src="{{ base_path }}/static/js/app.js?v={{ version }}"></script>
+  <script src="{{ base_path }}/static/js/i18n.js?v={{ version }}&r={{ asset_rev }}"></script>
+  <script src="{{ base_path }}/static/js/app.js?v={{ version }}&r={{ asset_rev }}"></script>
 </body>
 </html>

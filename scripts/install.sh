@@ -18,7 +18,7 @@ fi
 
 echo "[1/8] Installing WGTools runtime packages..."
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip iproute2 curl openssh-client sshpass openssl
+DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip iproute2 iputils-ping traceroute curl openssh-client sshpass openssl
 
 echo "[2/8] Preparing directories..."
 install -d -o root -g root -m 0755 /var/lib/wgtools /etc/wgtools /usr/local/libexec /usr/local/bin

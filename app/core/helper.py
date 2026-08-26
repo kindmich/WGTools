@@ -19,6 +19,7 @@ ALLOWED_ACTIONS = {
     "metrics_sample",
     "metrics_history",
     "diagnostics",
+    "network_trace",
     "wireguard_start",
     "wireguard_stop",
     "wireguard_restart",
@@ -65,6 +66,8 @@ def run_helper(action: str, payload: dict[str, Any] | None = None, *, interface:
         timeout = 430
     elif action == "create_server":
         timeout = 60
+    elif action == "network_trace":
+        timeout = 85
     elif action in {"wireguard_start", "wireguard_stop", "wireguard_restart", "interface_delete"}:
         timeout = 45
     elif action in {"create_client", "update_client", "delete_client", "rotate_client_credentials", "group_create", "group_update", "group_delete"}:

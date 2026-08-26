@@ -18,13 +18,15 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-ALLOWED_ACTIONS = {"snapshot", "interfaces_list", "interface_meta_set", "interface_delete", "metrics_sample", "metrics_history", "diagnostics", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "rotate_client_credentials", "expire_clients", "client_config", "group_create", "group_update", "group_delete", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore", "update_check", "update_notice", "update_status", "update_schedule", "update_apply", "traffic_reset", "https_status", "https_ports", "https_issue", "https_enable", "https_disable", "https_switch_commit"}
+ALLOWED_ACTIONS = {"snapshot", "interfaces_list", "interface_meta_set", "interface_delete", "metrics_sample", "metrics_history", "diagnostics", "network_trace", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "rotate_client_credentials", "expire_clients", "client_config", "group_create", "group_update", "group_delete", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore", "update_check", "update_notice", "update_status", "update_schedule", "update_apply", "traffic_reset", "https_status", "https_ports", "https_issue", "https_enable", "https_disable", "https_switch_commit"}
 ALLOWED_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 INTERNAL_INTERFACE_PREFIXES = ("wgrly", "wgnode")
 LOCK_PATH = Path("/run/wgtools.lock")
@@ -40,6 +42,8 @@ METRICS_HISTORY_STAMP = Path("/run/wgtools-metrics-history.stamp")
 METRICS_HISTORY_LOCK = Path("/run/wgtools-metrics-history.lock")
 METRICS_HISTORY_SECONDS = 24 * 60 * 60
 METRICS_HISTORY_SAMPLE_SECONDS = 60
+TRACE_GEO_CACHE_PATH = Path("/run/wgtools-trace-geo.json")
+TRACE_GEO_CACHE_TTL = 24 * 60 * 60
 EXPORT_DIR = DATA_DIR / "exports"
 MIGRATION_SAFETY_DIR = DATA_DIR / "migration-backups"
 SYSCTL_FILE = Path("/etc/sysctl.d/99-wgtools-wireguard.conf")
@@ -1694,6 +1698,256 @@ def build_diagnostics(iface: str) -> dict[str, Any]:
     if parse_error:
         items.insert(2, {"label": "Configuration parse", "ok": False, "detail": parse_error})
     return {"ok": True, "interface": iface, "diagnostics": items}
+
+def _trace_target_host(raw: Any) -> str:
+    value = str(raw or "").strip()
+    if not value or len(value) > 320:
+        raise ValueError("Enter an IPv4 address or hostname")
+    # Accept a pasted URL as a convenience, but trace only its host.
+    try:
+        parsed = urllib.parse.urlsplit(value if "://" in value else f"//{value}")
+        host = (parsed.hostname or "").strip().rstrip(".")
+    except Exception:
+        host = ""
+    if not host:
+        host = value.strip("[]").rstrip(".")
+    if len(host) > 253 or any(ch.isspace() for ch in host):
+        raise ValueError("Invalid trace target")
+    return host
+
+
+def _resolve_trace_ipv4(host: str) -> str:
+    try:
+        literal = ipaddress.ip_address(host)
+        if literal.version != 4:
+            raise ValueError("IPv6 traceroute is not enabled yet")
+        return str(literal)
+    except ValueError as exc:
+        if "IPv6 traceroute" in str(exc):
+            raise
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve {host}") from exc
+    addresses = []
+    for info in infos:
+        address = str(info[4][0])
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise ValueError(f"No IPv4 address found for {host}")
+    return addresses[0]
+
+
+def _parse_ping_output(text: str) -> dict[str, Any]:
+    result: dict[str, Any] = {"sent": 0, "received": 0, "loss_percent": 100.0, "min_ms": None, "avg_ms": None, "max_ms": None}
+    summary = re.search(r"(\d+) packets transmitted, (\d+) received,.*?([0-9.]+)% packet loss", text)
+    if summary:
+        result["sent"] = int(summary.group(1))
+        result["received"] = int(summary.group(2))
+        result["loss_percent"] = float(summary.group(3))
+    rtt = re.search(r"(?:rtt|round-trip) min/avg/max/(?:mdev|stddev) = ([0-9.]+)/([0-9.]+)/([0-9.]+)/", text)
+    if rtt:
+        result["min_ms"] = round(float(rtt.group(1)), 2)
+        result["avg_ms"] = round(float(rtt.group(2)), 2)
+        result["max_ms"] = round(float(rtt.group(3)), 2)
+    return result
+
+
+def _parse_traceroute_output(text: str, target_ip: str) -> list[dict[str, Any]]:
+    hops: list[dict[str, Any]] = []
+    previous_avg: float | None = None
+    ip_re = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        match = re.match(r"^(\d+)\s+(.*)$", line)
+        if not match:
+            continue
+        hop_no = int(match.group(1))
+        body = match.group(2)
+        addresses = []
+        for token in ip_re.findall(body):
+            try:
+                parsed_ip = str(ipaddress.ip_address(token))
+            except ValueError:
+                continue
+            if parsed_ip not in addresses:
+                addresses.append(parsed_ip)
+        probe_values = [round(float(v), 2) for v in re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*ms", body)]
+        avg = round(sum(probe_values) / len(probe_values), 2) if probe_values else None
+        # A completely silent hop is not evidence of 100% user-traffic loss; many routers simply
+        # do not answer traceroute probes. Keep loss unknown in that case and report a percentage
+        # only when at least one probe received a response.
+        loss = round(max(0, 2 - len(probe_values)) * 50.0, 1) if probe_values else None
+        delta = round(avg - previous_avg, 2) if avg is not None and previous_avg is not None else None
+        if avg is not None:
+            previous_avg = avg
+        hop_ip = addresses[0] if addresses else None
+        hops.append({
+            "hop": hop_no,
+            "ip": hop_ip,
+            "addresses": addresses,
+            "samples_ms": probe_values,
+            "avg_ms": avg,
+            "min_ms": min(probe_values) if probe_values else None,
+            "max_ms": max(probe_values) if probe_values else None,
+            "delta_ms": delta,
+            "loss_percent": loss,
+            "reached": bool(target_ip in addresses),
+        })
+    return hops
+
+
+def _load_trace_geo_cache() -> dict[str, Any]:
+    try:
+        data = json.loads(TRACE_GEO_CACHE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_trace_geo_cache(cache: dict[str, Any]) -> None:
+    try:
+        now = int(time.time())
+        cleaned = {
+            ip: item for ip, item in cache.items()
+            if isinstance(item, dict) and now - int(item.get("cached_at") or 0) <= TRACE_GEO_CACHE_TTL
+        }
+        if len(cleaned) > 500:
+            cleaned = dict(sorted(cleaned.items(), key=lambda pair: int(pair[1].get("cached_at") or 0), reverse=True)[:500])
+        TRACE_GEO_CACHE_PATH.write_text(json.dumps(cleaned, ensure_ascii=False), encoding="utf-8")
+        TRACE_GEO_CACHE_PATH.chmod(0o600)
+    except Exception:
+        pass
+
+
+def _trace_geo_lookup(ip: str, language: str = "en") -> dict[str, Any] | None:
+    try:
+        address = ipaddress.ip_address(ip)
+        if not address.is_global:
+            return None
+    except ValueError:
+        return None
+    lang = "ru" if str(language).lower() == "ru" else "en"
+    fields = "success,ip,continent,country,country_code,region,city,latitude,longitude,connection"
+    url = f"https://ipwho.is/{urllib.parse.quote(ip, safe='')}?fields={urllib.parse.quote(fields)}&lang={lang}"
+    req = urllib.request.Request(url, headers={"User-Agent": "WGTools/0.40.0 network-trace"})
+    try:
+        with urllib.request.urlopen(req, timeout=3.5) as response:
+            payload = json.loads(response.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or not payload.get("success", False):
+        return None
+    try:
+        latitude = float(payload.get("latitude"))
+        longitude = float(payload.get("longitude"))
+    except (TypeError, ValueError):
+        return None
+    connection = payload.get("connection") if isinstance(payload.get("connection"), dict) else {}
+    return {
+        "latitude": latitude,
+        "longitude": longitude,
+        "city": str(payload.get("city") or ""),
+        "region": str(payload.get("region") or ""),
+        "country": str(payload.get("country") or ""),
+        "country_code": str(payload.get("country_code") or ""),
+        "asn": str(connection.get("asn") or ""),
+        "org": str(connection.get("org") or connection.get("isp") or ""),
+    }
+
+
+def _trace_geolocate(hops: list[dict[str, Any]], language: str, extra_ips: list[str] | None = None) -> tuple[dict[str, dict[str, Any]], bool]:
+    ips = []
+    for hop in hops:
+        ip = str(hop.get("ip") or "")
+        try:
+            if ip and ipaddress.ip_address(ip).is_global and ip not in ips:
+                ips.append(ip)
+        except ValueError:
+            pass
+    for candidate in extra_ips or []:
+        try:
+            if ipaddress.ip_address(candidate).is_global and candidate not in ips:
+                ips.append(candidate)
+        except ValueError:
+            pass
+    if not ips:
+        return {}, False
+    cache = _load_trace_geo_cache()
+    now = int(time.time())
+    result: dict[str, dict[str, Any]] = {}
+    missing = []
+    for ip in ips:
+        cached = cache.get(ip)
+        if isinstance(cached, dict) and now - int(cached.get("cached_at") or 0) <= TRACE_GEO_CACHE_TTL:
+            result[ip] = {k: v for k, v in cached.items() if k != "cached_at"}
+        else:
+            missing.append(ip)
+    lookup_failed = False
+    if missing:
+        with ThreadPoolExecutor(max_workers=min(6, len(missing))) as pool:
+            futures = {pool.submit(_trace_geo_lookup, ip, language): ip for ip in missing}
+            for future in as_completed(futures):
+                ip = futures[future]
+                try:
+                    geo = future.result()
+                except Exception:
+                    geo = None
+                if geo:
+                    result[ip] = geo
+                    cache[ip] = {**geo, "cached_at": now}
+                else:
+                    lookup_failed = True
+        _save_trace_geo_cache(cache)
+    return result, lookup_failed
+
+
+def network_trace(payload: dict[str, Any]) -> dict[str, Any]:
+    host = _trace_target_host(payload.get("target"))
+    target_ip = _resolve_trace_ipv4(host)
+    ping_path = shutil.which("ping")
+    trace_path = shutil.which("traceroute")
+    if not ping_path:
+        raise RuntimeError("ping is not installed (install iputils-ping)")
+    if not trace_path:
+        raise RuntimeError("traceroute is not installed")
+
+    ping_rc, ping_out, ping_err = run([ping_path, "-n", "-c", "4", "-W", "2", target_ip], timeout=12)
+    ping = _parse_ping_output("\n".join(part for part in (ping_out, ping_err) if part))
+    ping["reachable"] = bool(ping.get("received", 0))
+    ping["return_code"] = ping_rc
+
+    started = time.monotonic()
+    trace_rc, trace_out, trace_err = run([trace_path, "-n", "-q", "2", "-w", "1", "-m", "30", target_ip], timeout=68)
+    trace_seconds = round(time.monotonic() - started, 2)
+    hops = _parse_traceroute_output("\n".join(part for part in (trace_out, trace_err) if part), target_ip)
+    if not hops and trace_rc not in (0, 1):
+        raise RuntimeError(trace_err or trace_out or "Traceroute failed")
+
+    geo: dict[str, dict[str, Any]] = {}
+    geo_partial = False
+    if bool(payload.get("geolocate", True)):
+        geo, geo_partial = _trace_geolocate(hops, str(payload.get("language") or "en"), [target_ip])
+    for hop in hops:
+        ip = str(hop.get("ip") or "")
+        hop["geo"] = geo.get(ip)
+
+    reached = any(bool(hop.get("reached")) for hop in hops)
+    return {
+        "ok": True,
+        "target": host,
+        "target_ip": target_ip,
+        "ping": ping,
+        "hops": hops,
+        "hop_count": len(hops),
+        "reached": reached,
+        "trace_seconds": trace_seconds,
+        "geolocate": bool(payload.get("geolocate", True)),
+        "geo_partial": geo_partial,
+        "target_geo": geo.get(target_ip),
+    }
+
 
 def is_internal_interface(iface: str) -> bool:
     value = str(iface or "").strip().lower()
@@ -6266,6 +6520,9 @@ def main() -> int:
             result = locked_call(lambda: reset_wireguard_traffic(iface))
         elif action == "diagnostics":
             result = build_diagnostics(iface)
+        elif action == "network_trace":
+            payload = read_json_stdin()
+            result = network_trace(payload)
         elif action == "wireguard_start":
             result = locked_call(lambda: wireguard_service_action(iface, "start"))
         elif action == "wireguard_stop":

@@ -335,7 +335,7 @@
 
   function activateServerTab(name){
     if(page!=='server')return;
-    const allowed=['interface','routing','nodes','vps','config'];
+    const allowed=['interface','routing','nodes','vps','trace','config'];
     activeServerTab=allowed.includes(name)?name:'interface';
     document.querySelectorAll('[data-server-tab]').forEach(button=>{
       const active=button.dataset.serverTab===activeServerTab;
@@ -348,6 +348,7 @@
     updateServerTabActions();
     if(activeServerTab==='vps')loadVpsList();
     if(activeServerTab==='nodes')loadNodes();
+    if(activeServerTab==='trace')window.requestAnimationFrame(()=>renderTraceSlippyMap());
   }
 
   function bindServerTabs(){
@@ -1413,6 +1414,234 @@
     document.querySelectorAll('[data-modal-close]').forEach(b=>b.addEventListener('click',()=>modalShow(b.dataset.modalClose,false)));document.querySelectorAll('.modal-backdrop').forEach(m=>m.addEventListener('click',e=>{if(e.target===m)modalShow(m.id,false);}));document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.modal-backdrop:not([hidden])').forEach(m=>modalShow(m.id,false));});$('download-config-button')?.addEventListener('click',downloadClientConfig);$('copy-config-button')?.addEventListener('click',copyClientConfig);
   }
 
+  function traceMs(value){
+    if(value===null||value===undefined||value==='')return '—';
+    const n=Number(value); if(!Number.isFinite(n))return '—';
+    return `${n<10?n.toFixed(1):n.toFixed(0)} ${t('trace.ms','ms')}`;
+  }
+  function tracePrivateIpv4(ip){
+    const parts=String(ip||'').split('.').map(Number); if(parts.length!==4||parts.some(x=>!Number.isInteger(x)||x<0||x>255))return false;
+    return parts[0]===10||parts[0]===127||(parts[0]===192&&parts[1]===168)||(parts[0]===172&&parts[1]>=16&&parts[1]<=31)||(parts[0]===169&&parts[1]===254);
+  }
+  function traceLocation(hop){
+    if(!hop?.ip)return t('trace.no_reply','No reply');
+    const g=hop.geo;
+    if(g){
+      const place=[g.city,g.region,g.country].filter(Boolean).filter((v,i,a)=>a.indexOf(v)===i).join(', ');
+      const net=[g.asn,g.org].filter(Boolean).join(' · ');
+      return [place,net].filter(Boolean).join(' — ')||t('trace.unknown','Unknown');
+    }
+    if(tracePrivateIpv4(hop.ip))return t('trace.private','Private network');
+    return t('trace.unknown','Unknown');
+  }
+  function traceRttClass(value){
+    if(value===null||value===undefined||value==='')return '';
+    const n=Number(value); if(!Number.isFinite(n))return '';
+    if(n>=120)return 'trace-rtt-bad'; if(n>=50)return 'trace-rtt-warn'; return '';
+  }
+  function traceDeltaLevel(value){
+    if(value===null||value===undefined||value==='')return 'unknown';
+    const n=Number(value); if(!Number.isFinite(n))return 'unknown';
+    if(n>20)return 'bad'; if(n>5)return 'warn'; return 'ok';
+  }
+  function traceDeltaClass(value){
+    const level=traceDeltaLevel(value);
+    return level==='bad'?'trace-delta-bad':level==='warn'?'trace-delta-warn':level==='ok'?'trace-delta-ok':'';
+  }
+  function traceHopRowClass(hop){
+    const level=traceDeltaLevel(hop?.delta_ms);
+    return level==='bad'?'trace-hop-latency-bad':level==='warn'?'trace-hop-latency-warn':'';
+  }
+  function traceSegmentClass(hop){
+    const level=traceDeltaLevel(hop?.delta_ms);
+    return level==='bad'?'latency-bad':level==='warn'?'latency-warn':level==='ok'?'latency-ok':'latency-unknown';
+  }
+  const traceMapState={
+    center:{lon:30,lat:35},zoom:2,minZoom:2,maxZoom:12,points:[],fitted:false,
+    drag:null,resizeObserver:null,popupIndex:null
+  };
+  function traceGeoPoint(geo){
+    const lon=Number(geo?.longitude),lat=Number(geo?.latitude);
+    if(!Number.isFinite(lon)||!Number.isFinite(lat))return null;
+    return {lon:Math.max(-180,Math.min(180,lon)),lat:Math.max(-85.0511,Math.min(85.0511,lat))};
+  }
+  function traceWorldPoint(lon,lat,zoom){
+    const size=256*Math.pow(2,zoom),x=(lon+180)/360*size;
+    const clamped=Math.max(-85.0511,Math.min(85.0511,lat));
+    const sin=Math.sin(clamped*Math.PI/180);
+    const y=(0.5-Math.log((1+sin)/(1-sin))/(4*Math.PI))*size;
+    return {x,y,size};
+  }
+  function traceWorldToLonLat(x,y,zoom){
+    const size=256*Math.pow(2,zoom);
+    x=((x%size)+size)%size;y=Math.max(0,Math.min(size,y));
+    const lon=x/size*360-180;
+    const n=Math.PI-2*Math.PI*y/size;
+    const lat=180/Math.PI*Math.atan(Math.sinh(n));
+    return {lon,lat};
+  }
+  function traceMapViewport(){return $('network-trace-map');}
+  function traceMapScreenPoint(point,width,height){
+    const z=traceMapState.zoom,center=traceWorldPoint(traceMapState.center.lon,traceMapState.center.lat,z),p=traceWorldPoint(point.lon,point.lat,z);
+    let dx=p.x-center.x;if(dx>p.size/2)dx-=p.size;if(dx<-p.size/2)dx+=p.size;
+    return {x:width/2+dx,y:height/2+(p.y-center.y)};
+  }
+  function traceMapClosePopup(){const pop=$('network-trace-map-popup');if(pop)pop.hidden=true;traceMapState.popupIndex=null;}
+  function traceMapShowPopup(index,screen){
+    const item=traceMapState.points[index],pop=$('network-trace-map-popup'),map=traceMapViewport();if(!item||!pop||!map)return;
+    const h=item.hop||{},location=traceLocation(h),hasReply=!!h.ip&&Array.isArray(h.samples_ms)&&h.samples_ms.length>0;
+    const loss=hasReply&&Number.isFinite(Number(h.loss_percent))?`${Number(h.loss_percent).toFixed(0)}%`:t('trace.no_reply','No reply');
+    const delta=h.delta_ms===null||h.delta_ms===undefined?null:Number(h.delta_ms);
+    const deltaText=delta!==null&&Number.isFinite(delta)?`${delta>=0?'+':''}${delta.toFixed(Math.abs(delta)<10?1:0)} ${t('trace.ms','ms')}`:'—';
+    pop.innerHTML=`<b>#${esc(h.hop)} · <span class="mono">${esc(h.ip||'')}</span></b><span>${esc(location)}</span><span>RTT: <strong>${esc(traceMs(h.avg_ms))}</strong> · Δ RTT: <strong class="${traceDeltaClass(delta)}">${esc(deltaText)}</strong> · ${esc(t('trace.loss','Loss'))}: <strong>${esc(loss)}</strong></span>`;
+    pop.hidden=false;traceMapState.popupIndex=index;
+    const mw=map.clientWidth,mh=map.clientHeight,pw=pop.offsetWidth,ph=pop.offsetHeight;
+    pop.style.left=`${Math.max(8,Math.min(mw-pw-8,screen.x+14))}px`;
+    pop.style.top=`${Math.max(8,Math.min(mh-ph-8,screen.y-ph/2))}px`;
+  }
+  function traceMapFitRoute(){
+    const map=traceMapViewport(),points=traceMapState.points;if(!map||!points.length)return;
+    const w=map.clientWidth||900,h=map.clientHeight||420,pad=88;
+    let chosen=traceMapState.minZoom,center={lon:points[0].p.lon,lat:points[0].p.lat};
+    for(let z=traceMapState.maxZoom;z>=traceMapState.minZoom;z--){
+      const ps=points.map(x=>traceWorldPoint(x.p.lon,x.p.lat,z));
+      let xs=ps.map(x=>x.x),ys=ps.map(x=>x.y),size=ps[0].size;
+      // unwrap around first point so routes close to the date line still fit correctly
+      const anchor=xs[0];xs=xs.map(x=>{while(x-anchor>size/2)x-=size;while(x-anchor<-size/2)x+=size;return x;});
+      const minX=Math.min(...xs),maxX=Math.max(...xs),minY=Math.min(...ys),maxY=Math.max(...ys);
+      if(maxX-minX<=Math.max(60,w-pad*2)&&maxY-minY<=Math.max(60,h-pad*2)){
+        chosen=z;center=traceWorldToLonLat((minX+maxX)/2,(minY+maxY)/2,z);break;
+      }
+    }
+    traceMapState.zoom=chosen;traceMapState.center=center;traceMapState.fitted=true;traceMapClosePopup();renderTraceSlippyMap();
+  }
+  function traceMapSetZoom(next,anchorX,anchorY){
+    const map=traceMapViewport();if(!map)return;
+    next=Math.max(traceMapState.minZoom,Math.min(traceMapState.maxZoom,next));if(next===traceMapState.zoom)return;
+    const w=map.clientWidth,h=map.clientHeight,ax=Number.isFinite(anchorX)?anchorX:w/2,ay=Number.isFinite(anchorY)?anchorY:h/2;
+    const old=traceWorldPoint(traceMapState.center.lon,traceMapState.center.lat,traceMapState.zoom);
+    const geo=traceWorldToLonLat(old.x+(ax-w/2),old.y+(ay-h/2),traceMapState.zoom);
+    const gp=traceWorldPoint(geo.lon,geo.lat,next);
+    const newCenter=traceWorldToLonLat(gp.x-(ax-w/2),gp.y-(ay-h/2),next);
+    traceMapState.zoom=next;traceMapState.center=newCenter;traceMapClosePopup();renderTraceSlippyMap();
+  }
+  function renderTraceSlippyMap(){
+    const map=traceMapViewport(),tiles=$('network-trace-map-tiles'),svg=$('network-trace-map-svg');if(!map||!tiles||!svg||map.hidden||!map.offsetParent)return;
+    const w=map.clientWidth,h=map.clientHeight,z=traceMapState.zoom,center=traceWorldPoint(traceMapState.center.lon,traceMapState.center.lat,z),size=center.size;
+    const left=center.x-w/2,top=center.y-h/2,tileSize=256,n=Math.pow(2,z);
+    const minTX=Math.floor(left/tileSize),maxTX=Math.floor((left+w)/tileSize),minTY=Math.max(0,Math.floor(top/tileSize)),maxTY=Math.min(n-1,Math.floor((top+h)/tileSize));
+    const tileHtml=[];
+    for(let ty=minTY;ty<=maxTY;ty++)for(let tx=minTX;tx<=maxTX;tx++){
+      const wrap=((tx%n)+n)%n,x=tx*tileSize-left,y=ty*tileSize-top;
+      tileHtml.push(`<img draggable="false" alt="" src="https://tile.openstreetmap.org/${z}/${wrap}/${ty}.png" style="left:${x}px;top:${y}px">`);
+    }
+    tiles.innerHTML=tileHtml.join('');svg.setAttribute('viewBox',`0 0 ${w} ${h}`);svg.setAttribute('width',w);svg.setAttribute('height',h);
+    const screen=traceMapState.points.map((item,index)=>({item,index,...traceMapScreenPoint(item.p,w,h)}));
+    // Fan out hops that geolocate to the same city so they remain individually clickable.
+    const buckets=new Map();screen.forEach(p=>{const key=`${Math.round(p.x/5)}:${Math.round(p.y/5)}`;(buckets.get(key)||buckets.set(key,[]).get(key)).push(p);});
+    buckets.forEach(group=>{if(group.length<2)return;group.forEach((p,i)=>{const a=Math.PI*2*i/group.length,r=Math.min(58,16+group.length*2.2);p.x+=Math.cos(a)*r;p.y+=Math.sin(a)*r;});});
+    const chunks=[];
+    for(let i=1;i<screen.length;i++){
+      const a=screen[i-1],b=screen[i],estimated=b.item.synthetic?'estimated':'',latency=b.item.synthetic?'latency-unknown':traceSegmentClass(b.item.hop);
+      // A dark halo below the route keeps the path readable on both light and dark map tiles.
+      chunks.push(`<line class="trace-route-line-halo ${estimated}" x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}"></line>`);
+      chunks.push(`<line class="trace-route-line ${estimated} ${latency}" x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}"></line>`);
+    }
+    screen.forEach(p=>{const h=p.item.hop||{},label=String(h.hop),latency=p.item.synthetic?'latency-unknown':traceSegmentClass(h);chunks.push(`<g class="trace-route-marker ${latency}" data-trace-point="${p.index}" transform="translate(${p.x.toFixed(1)} ${p.y.toFixed(1)})"><circle class="trace-route-dot ${h.reached?'target':''}" r="14"></circle><text class="trace-route-label" y="1">${esc(label)}</text></g>`);});
+    svg.innerHTML=chunks.join('');
+    if(traceMapState.popupIndex!==null){const p=screen.find(x=>x.index===traceMapState.popupIndex);if(p)traceMapShowPopup(p.index,p);}
+  }
+  function renderNetworkTraceMap(hops,targetGeo,targetIp){
+    const panel=$('network-trace-map-panel'),summary=$('network-trace-map-route-summary');if(!panel)return;
+    const points=(hops||[]).map(h=>({hop:h,p:traceGeoPoint(h.geo)})).filter(x=>x.p);
+    const hasTarget=points.some(x=>x.hop?.reached||String(x.hop?.ip||'')===String(targetIp||''));
+    if(!hasTarget&&targetGeo){const p=traceGeoPoint(targetGeo);if(p)points.push({hop:{hop:'T',ip:targetIp,avg_ms:null,reached:true,geo:targetGeo},p,synthetic:true});}
+    panel.hidden=!points.length;traceMapState.points=points;traceMapState.fitted=false;traceMapClosePopup();
+    if(summary){
+      const labels=[];
+      points.forEach(({hop})=>{
+        const g=hop?.geo||{};
+        const label=[g.city,g.country].filter(Boolean).filter((v,i,a)=>a.indexOf(v)===i).join(', ')||String(hop?.ip||'');
+        if(label&&labels[labels.length-1]!==label)labels.push(label);
+      });
+      summary.innerHTML=labels.length?`<b>${esc(t('trace.route_path','Route'))}:</b> ${labels.map(esc).join(' <span aria-hidden="true">→</span> ')}`:'';
+      summary.hidden=!labels.length;
+    }
+    if(points.length){
+      // Wait until the newly-unhidden tab and map have a real layout size before fitting.
+      window.requestAnimationFrame(()=>window.requestAnimationFrame(traceMapFitRoute));
+    }else{
+      $('network-trace-map-tiles')?.replaceChildren();$('network-trace-map-svg')?.replaceChildren();
+    }
+  }
+  function bindTraceMap(){
+    const map=traceMapViewport(),svg=$('network-trace-map-svg');if(!map||map.dataset.traceBound==='1')return;map.dataset.traceBound='1';
+    $('network-trace-map-zoom-in')?.addEventListener('click',()=>traceMapSetZoom(traceMapState.zoom+1));
+    $('network-trace-map-zoom-out')?.addEventListener('click',()=>traceMapSetZoom(traceMapState.zoom-1));
+    $('network-trace-map-fit')?.addEventListener('click',traceMapFitRoute);
+    map.addEventListener('wheel',e=>{e.preventDefault();const r=map.getBoundingClientRect();traceMapSetZoom(traceMapState.zoom+(e.deltaY<0?1:-1),e.clientX-r.left,e.clientY-r.top);},{passive:false});
+    map.addEventListener('pointerdown',e=>{if(e.button!==0||e.target.closest('.trace-map-control,.trace-route-marker,.trace-map-popup,a'))return;map.setPointerCapture?.(e.pointerId);const c=traceWorldPoint(traceMapState.center.lon,traceMapState.center.lat,traceMapState.zoom);traceMapState.drag={x:e.clientX,y:e.clientY,cx:c.x,cy:c.y,moved:false};map.classList.add('dragging');traceMapClosePopup();});
+    map.addEventListener('pointermove',e=>{const d=traceMapState.drag;if(!d)return;const dx=e.clientX-d.x,dy=e.clientY-d.y;if(Math.abs(dx)+Math.abs(dy)>3)d.moved=true;traceMapState.center=traceWorldToLonLat(d.cx-dx,d.cy-dy,traceMapState.zoom);renderTraceSlippyMap();});
+    const endDrag=()=>{traceMapState.drag=null;map.classList.remove('dragging');};map.addEventListener('pointerup',endDrag);map.addEventListener('pointercancel',endDrag);
+    svg?.addEventListener('click',e=>{const marker=e.target.closest?.('.trace-route-marker');if(!marker)return;e.stopPropagation();const index=Number(marker.dataset.tracePoint),r=map.getBoundingClientRect(),m=marker.getCTM(),pt=svg.createSVGPoint();pt.x=0;pt.y=0;const screen=pt.matrixTransform(m);traceMapShowPopup(index,{x:screen.x,y:screen.y});});
+    map.addEventListener('click',e=>{if(!e.target.closest?.('.trace-route-marker,.trace-map-popup,.trace-map-control,a')&&!traceMapState.drag?.moved)traceMapClosePopup();});
+    if(window.ResizeObserver){traceMapState.resizeObserver=new ResizeObserver(()=>renderTraceSlippyMap());traceMapState.resizeObserver.observe(map);}
+  }
+  function renderNetworkTrace(data){
+    const results=$('network-trace-results'),summary=$('network-trace-summary'),body=$('network-trace-body');
+    if(!results||!summary||!body)return;
+    results.hidden=false;
+    const ping=data.ping||{};
+    const pingText=ping.avg_ms!==null&&ping.avg_ms!==undefined&&Number.isFinite(Number(ping.avg_ms))?traceMs(ping.avg_ms):t('trace.no_reply','No reply');
+    const loss=Number.isFinite(Number(ping.loss_percent))?`${Number(ping.loss_percent).toFixed(Number(ping.loss_percent)%1?1:0)}%`:'—';
+    summary.innerHTML=[
+      [t('trace.summary_target','Target'),data.target_ip||data.target||'—',data.target&&data.target!==data.target_ip?data.target:''],
+      [t('trace.summary_ping','Average ping'),pingText,data.reached?t('trace.reached','Target reached'):(ping.reachable?t('trace.ping_ok_trace_filtered','Target responds to ping; final traceroute hops do not reply.'):t('trace.not_reached','Target was not reached by traceroute.'))],
+      [t('trace.summary_loss','Ping loss'),loss,`${Number(ping.received||0)}/${Number(ping.sent||0)}`],
+      [t('trace.summary_hops','Hops'),String(data.hop_count||0),`${Number(data.trace_seconds||0).toFixed(1)} s`]
+    ].map(([label,value,small])=>`<div class="trace-summary-item"><span>${esc(label)}</span><b>${esc(value)}</b>${small?`<small>${esc(small)}</small>`:''}</div>`).join('');
+    const hops=data.hops||[];
+    // Keep unanswered hops only when they are inside the observed route. Once the
+    // last responding router has been passed, the remaining probe ceiling adds no
+    // useful information and only stretches the table.
+    let lastReplyIndex=-1;
+    for(let i=hops.length-1;i>=0;i--){
+      const h=hops[i];
+      if(h?.ip&&Array.isArray(h.samples_ms)&&h.samples_ms.length>0){lastReplyIndex=i;break;}
+    }
+    const visibleHops=lastReplyIndex>=0?hops.slice(0,lastReplyIndex+1):[];
+    const lastVisibleHop=visibleHops.length?Number(visibleHops[visibleHops.length-1].hop)||visibleHops.length:0;
+    const hopSummary=summary.querySelector('.trace-summary-item:last-child b');
+    if(hopSummary)hopSummary.textContent=String(lastVisibleHop||0);
+    body.innerHTML=visibleHops.length?visibleHops.map(h=>{
+      const hasReply=!!h.ip&&Array.isArray(h.samples_ms)&&h.samples_ms.length>0;
+      const ip=h.ip||'*'; const location=traceLocation(h); const delta=h.delta_ms===null||h.delta_ms===undefined?null:Number(h.delta_ms);
+      const deltaText=delta!==null&&Number.isFinite(delta)?`${delta>=0?'+':''}${delta.toFixed(Math.abs(delta)<10?1:0)} ${t('trace.ms','ms')}`:'—';
+      const loss=hasReply&&Number.isFinite(Number(h.loss_percent))?`${Number(h.loss_percent).toFixed(0)}%`:t('trace.no_reply','No reply');
+      const lossClass=!hasReply?'trace-loss-none':Number(h.loss_percent)>=50?'trace-loss-bad':Number(h.loss_percent)>0?'trace-loss-warn':'';
+      const rowClass=traceHopRowClass(h);
+      return `<tr class="${rowClass}"><td>${h.hop}</td><td><div class="trace-hop-main ${h.reached?'trace-hop-target':''}"><span class="mono">${esc(ip)}</span>${h.reached?' ✓':''}</div></td><td class="trace-location" title="${esc(location)}">${esc(location)}</td><td class="${traceRttClass(h.avg_ms)}">${esc(traceMs(h.avg_ms))}</td><td class="${traceDeltaClass(delta)}">${esc(deltaText)}</td><td class="${lossClass}">${esc(loss)}</td></tr>`;
+    }).join(''):`<tr><td colspan="6" class="empty">${esc(t('trace.no_reply','No reply'))}</td></tr>`;
+    renderNetworkTraceMap(visibleHops,data.target_geo,data.target_ip);
+  }
+  async function runNetworkTrace(event){
+    event?.preventDefault();
+    const button=$('network-trace-button'),target=$('network-trace-target'),geo=$('network-trace-geolocate');
+    if(!target||!button)return;
+    const value=String(target.value||'').trim(); if(!value)return;
+    button.disabled=true;
+    $('network-trace-results')?.setAttribute('hidden','');
+    operationStatus('network-trace-status',t('trace.running','Running ping and traceroute… This can take up to a minute.'),'working');
+    try{
+      const r=await fetch('/api/network/trace',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:value,geolocate:!!geo?.checked,language:window.WGToolsI18n?.getLanguage?.()||'en'})});
+      const d=await r.json(); if(!r.ok)throw new Error(d.error||t('trace.failed','Network trace failed'));
+      renderNetworkTrace(d);
+      let message=t('trace.done','Network trace completed.'); if(d.geo_partial)message+=` ${t('trace.partial_geo','Some public hops could not be geolocated.')}`;
+      operationStatus('network-trace-status',message,(d.reached||d.ping?.reachable)?'success':'info');
+    }catch(e){operationStatus('network-trace-status',e.message||t('trace.failed','Network trace failed'),'error');}
+    finally{button.disabled=false;}
+  }
+
   async function diagnostics(){
     const b=$('diagnostics-button'); if(b)b.disabled=true;
     try{const r=await fetch('/api/diagnostics',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');renderDiagnostics(d.diagnostics||[]);toast(t('server.diagnostics_done','Diagnostics completed'));}
@@ -1551,11 +1780,15 @@
       const users=d.users||[]; const current=Number(d.current_user_id||0); const mailConfigured=Boolean(d.mail_configured);
       body.innerHTML=users.map(u=>{
         const email=String(u.email||'');
+        const isCurrent=Number(u.id)===current;
+        const mfaEnabled=Boolean(u.mfa_enabled);
         const resetDisabled=!mailConfigured||!email;
         const resetTitle=!mailConfigured?t('settings.user_reset_mail_not_configured','Configure and enable mail first.'):(!email?t('settings.user_reset_email_missing','Add an email address first.'):'');
-        return `<tr><td><div class="peer-name">${esc(u.username)}</div>${Number(u.id)===current?`<div class="subtle">${esc(t('settings.current_user','Current user'))}</div>`:''}</td><td>${email?esc(email):'<span class="subtle">—</span>'}</td><td>${esc(formatDate(u.created_at))}</td><td>${esc(formatDate(u.last_login))}</td><td><div class="action-row"><button class="btn small" data-user-action="email" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" data-user-email="${esc(email)}">${esc(t('settings.change_email','E-mail'))}</button><button class="btn small" data-user-action="password" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}">${esc(t('settings.change_password','Change password'))}</button><button class="btn small" data-user-action="reset" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" data-user-email="${esc(email)}" ${resetDisabled?'disabled':''} title="${esc(resetTitle)}">${esc(t('settings.send_password_reset','Send reset'))}</button><button class="btn small danger" data-user-action="delete" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" ${Number(u.id)===current?'disabled':''}>${esc(t('settings.delete_user','Delete'))}</button></div></td></tr>`;
-      }).join('') || `<tr><td colspan="5" class="empty">—</td></tr>`;
-    }catch(e){body.innerHTML=`<tr><td colspan="5" class="empty">${esc(e.message)}</td></tr>`;}
+        const mfaBadge=mfaEnabled?`<span class="badge success">${esc(t('settings.mfa_enabled','Enabled'))}</span>`:`<span class="badge">${esc(t('settings.mfa_disabled','Disabled'))}</span>`;
+        const mfaButton=isCurrent?`<button class="btn small" data-user-action="mfa" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" data-mfa-enabled="${mfaEnabled?'1':'0'}" data-mfa-recovery="${Number(u.mfa_recovery_remaining||0)}">${esc(t('settings.mfa_button','MFA'))}</button>`:'';
+        return `<tr><td><div class="peer-name">${esc(u.username)}</div>${isCurrent?`<div class="subtle">${esc(t('settings.current_user','Current user'))}</div>`:''}</td><td>${email?esc(email):'<span class="subtle">—</span>'}</td><td>${mfaBadge}</td><td>${esc(formatDate(u.created_at))}</td><td>${esc(formatDate(u.last_login))}</td><td><div class="action-row">${mfaButton}<button class="btn small" data-user-action="email" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" data-user-email="${esc(email)}">${esc(t('settings.change_email','E-mail'))}</button><button class="btn small" data-user-action="password" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}">${esc(t('settings.change_password','Change password'))}</button><button class="btn small" data-user-action="reset" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" data-user-email="${esc(email)}" ${resetDisabled?'disabled':''} title="${esc(resetTitle)}">${esc(t('settings.send_password_reset','Send reset'))}</button><button class="btn small danger" data-user-action="delete" data-user-id="${Number(u.id)}" data-user-name="${esc(u.username)}" ${isCurrent?'disabled':''}>${esc(t('settings.delete_user','Delete'))}</button></div></td></tr>`;
+      }).join('') || `<tr><td colspan="6" class="empty">—</td></tr>`;
+    }catch(e){body.innerHTML=`<tr><td colspan="6" class="empty">${esc(e.message)}</td></tr>`;}
   }
 
   function openAddUser(){
@@ -1613,13 +1846,110 @@
     try{const r=await fetch(`/api/users/${id}`,{method:'DELETE'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');toast(t('settings.user_deleted','User deleted.'));await loadUsers();}catch(e){toast(e.message);}
   }
 
+  function mfaErrorText(message){
+    const value=String(message||'');
+    const map={
+      'Invalid current password':t('settings.mfa_error_password','Invalid current password.'),
+      'Invalid authentication code':t('settings.mfa_error_code','Invalid authentication code.'),
+      'MFA is already enabled':t('settings.mfa_error_already_enabled','MFA is already enabled.'),
+      'MFA is not enabled':t('settings.mfa_error_not_enabled','MFA is not enabled.'),
+      'MFA setup has not been started':t('settings.mfa_error_not_started','Start MFA setup again.'),
+    };
+    return map[value]||value;
+  }
+
+  function setMfaMode(enabled,recoveryRemaining=0){
+    const disabled=$('mfa-disabled-panel'), active=$('mfa-enabled-panel');
+    if(disabled)disabled.hidden=Boolean(enabled);
+    if(active)active.hidden=!enabled;
+    const remain=$('mfa-recovery-remaining');
+    if(remain)remain.textContent=t('settings.mfa_recovery_remaining','Recovery codes remaining: {count}').replace('{count}',String(Number(recoveryRemaining||0)));
+  }
+
+  function showMfaRecoveryCodes(codes){
+    const list=Array.isArray(codes)?codes:[];
+    const panel=$('mfa-recovery-panel'), pre=$('mfa-recovery-codes');
+    if(pre)pre.textContent=list.join('\n');
+    if(panel)panel.hidden=list.length===0;
+  }
+
+  function openMfaUser(id,name,enabled,recoveryRemaining){
+    $('mfa-user-name').textContent=name;
+    $('mfa-modal').dataset.userId=String(id);
+    $('mfa-setup-password').value=''; $('mfa-confirm-code').value='';
+    $('mfa-manage-password').value=''; $('mfa-manage-code').value='';
+    $('mfa-start-button').hidden=false; $('mfa-qr-image').removeAttribute('src'); $('mfa-secret').textContent='';
+    $('mfa-setup-details').hidden=true; showMfaRecoveryCodes([]);
+    operationStatus('mfa-form-status',''); setMfaMode(enabled,recoveryRemaining);
+    modalShow('mfa-modal',true);
+    setTimeout(()=>$(enabled?'mfa-manage-password':'mfa-setup-password')?.focus(),30);
+  }
+
+  async function startMfaSetup(){
+    const button=$('mfa-start-button'); if(button)button.disabled=true; operationStatus('mfa-form-status','');
+    try{
+      const r=await fetch('/api/users/mfa/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('mfa-setup-password').value})});
+      const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
+      $('mfa-qr-image').src=d.qr||''; $('mfa-secret').textContent=d.secret||''; $('mfa-setup-details').hidden=false;
+      $('mfa-start-button').hidden=true; setTimeout(()=>$('mfa-confirm-code')?.focus(),30);
+    }catch(e){operationStatus('mfa-form-status',mfaErrorText(e.message),'error');}finally{if(button)button.disabled=false;}
+  }
+
+  async function confirmMfaSetup(){
+    const button=$('mfa-confirm-button'); if(button)button.disabled=true; operationStatus('mfa-form-status','');
+    try{
+      const r=await fetch('/api/users/mfa/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:$('mfa-confirm-code').value.trim()})});
+      const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
+      setMfaMode(true,(d.recovery_codes||[]).length); showMfaRecoveryCodes(d.recovery_codes||[]);
+      $('mfa-setup-details').hidden=true; $('mfa-start-button').hidden=false;
+      toast(t('settings.mfa_enabled_ok','MFA enabled.')); await loadUsers();
+    }catch(e){operationStatus('mfa-form-status',mfaErrorText(e.message),'error');}finally{if(button)button.disabled=false;}
+  }
+
+  function mfaManagePayload(){return {password:$('mfa-manage-password').value,code:$('mfa-manage-code').value.trim()};}
+
+  async function disableMfa(){
+    if(!confirm(t('settings.mfa_disable_confirm','Disable two-factor authentication for this account?')))return;
+    const button=$('mfa-disable-button'); if(button)button.disabled=true; operationStatus('mfa-form-status','');
+    try{
+      const r=await fetch('/api/users/mfa/disable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(mfaManagePayload())});
+      const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
+      setMfaMode(false,0); showMfaRecoveryCodes([]); $('mfa-start-button').hidden=false; $('mfa-setup-password').value='';
+      toast(t('settings.mfa_disabled_ok','MFA disabled.')); await loadUsers();
+    }catch(e){operationStatus('mfa-form-status',mfaErrorText(e.message),'error');}finally{if(button)button.disabled=false;}
+  }
+
+  async function regenerateMfaRecovery(){
+    if(!confirm(t('settings.mfa_regenerate_confirm','Replace all existing recovery codes?')))return;
+    const button=$('mfa-regenerate-button'); if(button)button.disabled=true; operationStatus('mfa-form-status','');
+    try{
+      const r=await fetch('/api/users/mfa/recovery-codes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(mfaManagePayload())});
+      const d=await r.json(); if(!r.ok)throw new Error(d.error||'Failed');
+      showMfaRecoveryCodes(d.recovery_codes||[]); setMfaMode(true,(d.recovery_codes||[]).length);
+      $('mfa-manage-code').value=''; toast(t('settings.mfa_recovery_regenerated','New recovery codes created.')); await loadUsers();
+    }catch(e){operationStatus('mfa-form-status',mfaErrorText(e.message),'error');}finally{if(button)button.disabled=false;}
+  }
+
+  async function copyMfaRecovery(){
+    const text=$('mfa-recovery-codes')?.textContent||''; if(!text)return;
+    try{
+      if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(text);
+      else throw new Error('clipboard unavailable');
+      toast(t('common.copied','Copied.')); return;
+    }catch(_){
+      try{const area=document.createElement('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';document.body.appendChild(area);area.focus();area.select();const ok=document.execCommand('copy');area.remove();if(!ok)throw new Error('copy failed');toast(t('common.copied','Copied.'));return;}catch(__){}
+    }
+    toast(t('common.copy_failed','Copy failed.'));
+  }
+
   async function logout(){
     try{await fetch('/api/auth/logout',{method:'POST'});}finally{location.replace(appUrl('/login'));}
   }
 
   function bindUserManagement(){
     $('add-user-button')?.addEventListener('click',openAddUser); $('user-form')?.addEventListener('submit',createUser); $('password-form')?.addEventListener('submit',saveUserPassword); $('email-form')?.addEventListener('submit',saveUserEmail); $('logout-button')?.addEventListener('click',logout);
-    $('users-table-body')?.addEventListener('click',e=>{const b=e.target.closest('[data-user-action]');if(!b||b.disabled)return;const id=Number(b.dataset.userId),name=b.dataset.userName||'',email=b.dataset.userEmail||'';if(b.dataset.userAction==='password')openPasswordUser(id,name);else if(b.dataset.userAction==='email')openEmailUser(id,name,email);else if(b.dataset.userAction==='reset')sendUserPasswordReset(id,name,email);else if(b.dataset.userAction==='delete')deleteUser(id,name);});
+    $('mfa-start-button')?.addEventListener('click',startMfaSetup); $('mfa-confirm-button')?.addEventListener('click',confirmMfaSetup); $('mfa-disable-button')?.addEventListener('click',disableMfa); $('mfa-regenerate-button')?.addEventListener('click',regenerateMfaRecovery); $('mfa-copy-recovery-button')?.addEventListener('click',copyMfaRecovery);
+    $('users-table-body')?.addEventListener('click',e=>{const b=e.target.closest('[data-user-action]');if(!b||b.disabled)return;const id=Number(b.dataset.userId),name=b.dataset.userName||'',email=b.dataset.userEmail||'';if(b.dataset.userAction==='mfa')openMfaUser(id,name,b.dataset.mfaEnabled==='1',Number(b.dataset.mfaRecovery||0));else if(b.dataset.userAction==='password')openPasswordUser(id,name);else if(b.dataset.userAction==='email')openEmailUser(id,name,email);else if(b.dataset.userAction==='reset')sendUserPasswordReset(id,name,email);else if(b.dataset.userAction==='delete')deleteUser(id,name);});
     if(page==='settings')loadUsers();
   }
 
@@ -2508,6 +2838,7 @@
     dashboardSearchClear?.addEventListener('click',()=>{if(!dashboardSearch)return;dashboardSearch.value='';syncDashboardSearchClear();dashboardSearch.focus();if(snapshot)renderDashboard(snapshot);});
     syncDashboardSearchClear();
     $('diagnostics-button')?.addEventListener('click',diagnostics);
+    $('network-trace-form')?.addEventListener('submit',runNetworkTrace);bindTraceMap();
     await Promise.all([fetchInterfaces(true),fetchSnapshot()]);
     if(snapshot)renderHeader(snapshot);
     refreshUpdateNotice();

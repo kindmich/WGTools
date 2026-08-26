@@ -126,6 +126,7 @@
     <button type="button" class="server-editor-tab" data-server-tab="routing" role="tab" aria-selected="false">{{ tr('server.tab_routing') }}</button>
     <button type="button" class="server-editor-tab" data-server-tab="nodes" role="tab" aria-selected="false">{{ tr('server.tab_nodes') }}</button>
     <button type="button" class="server-editor-tab" data-server-tab="vps" role="tab" aria-selected="false">{{ tr('server.tab_vps') }}</button>
+    <button type="button" class="server-editor-tab" data-server-tab="trace" role="tab" aria-selected="false">{{ tr('server.tab_trace') }}</button>
     <button type="button" class="server-editor-tab" data-server-tab="config" role="tab" aria-selected="false">{{ tr('server.tab_config') }}</button>
   </div>
 
@@ -151,6 +152,76 @@
         <button class="btn" id="diagnostics-button" data-i18n="server.run_diagnostics">{{ tr('server.run_diagnostics') }}</button>
       </div>
       <div id="diagnostics-list" class="diagnostics-list"></div>
+    </section>
+
+
+  </div>
+
+  <div class="server-tab-panel" data-server-tab-panel="trace" hidden>
+<section class="card network-trace-card">
+      <div class="card-head">
+        <div>
+          <h2>{{ tr('trace.title') }}</h2>
+          <p>{{ tr('trace.subtitle') }}</p>
+        </div>
+      </div>
+      <form id="network-trace-form" class="trace-toolbar">
+        <label class="trace-target-field">
+          <span>{{ tr('trace.target') }}</span>
+          <input id="network-trace-target" class="mono" maxlength="320" placeholder="vpn.example.com / 203.0.113.10" required>
+        </label>
+        <label class="check-label trace-geo-toggle">
+          <input id="network-trace-geolocate" type="checkbox" checked>
+          <span>{{ tr('trace.show_map') }}</span>
+        </label>
+        <button type="submit" class="btn primary" id="network-trace-button">{{ tr('trace.run') }}</button>
+      </form>
+      <div class="trace-privacy-note">{{ tr('trace.geo_note') }}<br>{{ tr('trace.latency_note') }}</div>
+      <div class="operation-status trace-operation-status" id="network-trace-status" hidden></div>
+
+      <div id="network-trace-results" hidden>
+        <div class="trace-summary-grid" id="network-trace-summary"></div>
+
+        <div class="trace-map-panel" id="network-trace-map-panel" hidden>
+          <div class="trace-map-head">
+            <b>{{ tr('trace.map') }}</b>
+            <span>{{ tr('trace.map_hint') }}</span>
+          </div>
+          <div class="trace-map-route-summary" id="network-trace-map-route-summary" hidden></div>
+          <div class="trace-latency-legend" aria-label="{{ tr('trace.latency_legend') }}">
+            <span><i class="trace-legend-dot trace-legend-ok"></i>{{ tr('trace.latency_ok') }}</span>
+            <span><i class="trace-legend-dot trace-legend-warn"></i>{{ tr('trace.latency_warn') }}</span>
+            <span><i class="trace-legend-dot trace-legend-bad"></i>{{ tr('trace.latency_bad') }}</span>
+          </div>
+          <div class="trace-map" id="network-trace-map">
+            <div class="trace-map-stage" id="network-trace-map-stage">
+              <div class="trace-map-tiles" id="network-trace-map-tiles" aria-hidden="true"></div>
+              <svg id="network-trace-map-svg" aria-label="{{ tr('trace.map') }}"></svg>
+            </div>
+            <div class="trace-map-controls" aria-label="{{ tr('trace.map_controls') }}">
+              <button type="button" class="trace-map-control" id="network-trace-map-zoom-in" title="{{ tr('trace.zoom_in') }}">+</button>
+              <button type="button" class="trace-map-control" id="network-trace-map-zoom-out" title="{{ tr('trace.zoom_out') }}">−</button>
+              <button type="button" class="trace-map-control trace-map-fit" id="network-trace-map-fit" title="{{ tr('trace.fit_route') }}">{{ tr('trace.fit') }}</button>
+            </div>
+            <div class="trace-map-popup" id="network-trace-map-popup" hidden></div>
+            <div class="trace-map-attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors</div>
+          </div>
+        </div>
+
+        <div class="table-wrap trace-table-wrap">
+          <table class="trace-table">
+            <thead><tr>
+              <th>#</th>
+              <th>{{ tr('trace.hop') }}</th>
+              <th>{{ tr('trace.location') }}</th>
+              <th>{{ tr('trace.avg_rtt') }}</th>
+              <th>{{ tr('trace.delta') }}</th>
+              <th>{{ tr('trace.loss') }}</th>
+            </tr></thead>
+            <tbody id="network-trace-body"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
   </div>
 

@@ -2,7 +2,7 @@
 
 **WGTools** is an open-source, self-hosted **WireGuard web UI and server management panel** for **Debian and Ubuntu**. It provides a browser-based WireGuard GUI for day-to-day administration without manually editing `wg-quick` configuration files for routine tasks.
 
-WGTools combines WireGuard installation and multi-interface management, clients and Site-to-Site peers, routing/NAT/firewall policy, VPS Relay, multi-server Nodes, monitoring, backups, scheduled access, HTTPS, Telegram administration and safe application updates in one UI.
+WGTools combines WireGuard installation and multi-interface management, clients and Site-to-Site peers, routing/NAT/firewall policy, VPS Relay, multi-server Nodes, monitoring, TOTP MFA, traceroute/ping route diagnostics, backups, scheduled access, HTTPS, Telegram administration and safe application updates in one UI.
 
 > **Security note:** WGTools performs privileged network administration and its services run as `root`. The bundled web service starts on HTTP port `8341` by default. For Internet-facing installations, enable **Settings → HTTPS** to obtain a Let’s Encrypt certificate and move WGTools directly to a selected HTTPS port and a private access path, or place `8341` behind your own reverse proxy. Do not expose plain HTTP `8341` directly to the public Internet.
 
@@ -152,10 +152,11 @@ WGTools installations can be linked through a hidden `wgnode0` Hub-and-Spoke Wir
 - CPU, memory and network-rate metrics.
 - Rolling 24-hour graphs with minimum/average/maximum summaries.
 - Search/filtering for peer lists.
+- Dedicated **Server → Trace** diagnostics with ping + traceroute, per-hop RTT/loss, latency-jump highlighting and an interactive OpenStreetMap route view with pan/zoom and clickable hops.
 
 ### Terminal console
 
-Run `wgtools` as root to open the local boxed management menu. It shows the current panel URL/private HTTPS path plus WGTools, WireGuard, Nodes, Telegram, timers and local Relay Agent status, and provides panel controls, WireGuard status/start/stop/restart actions, logs, HTTP rescue and two clearly separated removal paths: a soft uninstall that preserves WireGuard/reusable data and a destructive FULL CLEANUP.
+Run `wgtools` as root to open the local boxed management menu. It shows the current panel URL/private HTTPS path plus WGTools, WireGuard, Nodes, Telegram, timers and local Relay Agent status, and provides panel controls, WireGuard status/start/stop/restart actions, logs, HTTP rescue, emergency MFA disable for a selected user, and two clearly separated removal paths: a soft uninstall that preserves WireGuard/reusable data and a destructive FULL CLEANUP.
 
 ### HTTPS
 
@@ -171,6 +172,7 @@ Run `wgtools` as root to open the local boxed management menu. It shows the curr
 ### Authentication, mail and Telegram
 
 - First-run admin creation and local WGTools user management with optional per-user e-mail addresses.
+- Optional per-user TOTP MFA compatible with **Google Authenticator**, 2FAS, Aegis and other standard authenticator apps. Enrollment uses a QR code (with a manual setup key fallback), and WGTools generates one-time recovery codes. Root can emergency-disable MFA from the local `wgtools` CLI if the authenticator device and recovery codes are lost.
 - Optional SMTP password recovery with STARTTLS/TLS/plain SMTP support, a one-time 6-digit code valid for 15 minutes, request/attempt limits, and identical public responses that do not reveal whether an account exists. Password changes invalidate older sessions for that user.
 - Administrators can send a reset code directly from Settings → Users; SMTP configuration and test delivery live under Settings → Mail.
 - Passwords stored as salted PBKDF2-HMAC-SHA256 hashes.
@@ -251,7 +253,7 @@ sudo ./scripts/install.sh
 To install a specific public release:
 
 ```bash
-git checkout v0.30.0
+git checkout v0.40.0
 sudo ./scripts/install.sh
 ```
 

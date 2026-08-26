@@ -551,6 +551,87 @@ disable_https_rescue() {
   fi
 }
 
+mfa_enabled_users() {
+  python3 - "$DATABASE_PATH" <<'PYMFAUSERS' 2>/dev/null || true
+import sqlite3, sys
+path=sys.argv[1]
+try:
+    conn=sqlite3.connect(path)
+    cols={row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    if "mfa_enabled" not in cols:
+        raise SystemExit(0)
+    for row in conn.execute("SELECT username FROM users WHERE mfa_enabled=1 ORDER BY username COLLATE NOCASE"):
+        print(str(row[0]))
+except Exception:
+    pass
+PYMFAUSERS
+}
+
+disable_mfa_cli() {
+  local requested="${1:-}" selected answer i
+  mapfile -t _mfa_users < <(mfa_enabled_users)
+  if [[ ${#_mfa_users[@]} -eq 0 ]]; then
+    echo "MFA is not enabled for any WGTools user."
+    return 0
+  fi
+
+  if [[ -n "$requested" ]]; then
+    selected=''
+    for i in "${_mfa_users[@]}"; do
+      if [[ "${i,,}" == "${requested,,}" ]]; then selected="$i"; break; fi
+    done
+    if [[ -z "$selected" ]]; then
+      echo "MFA-enabled user not found: $requested" >&2
+      return 1
+    fi
+  elif [[ ${#_mfa_users[@]} -eq 1 ]]; then
+    selected="${_mfa_users[0]}"
+  else
+    echo "MFA-enabled users:"
+    for i in "${!_mfa_users[@]}"; do printf '  %d. %s\n' "$((i+1))" "${_mfa_users[$i]}"; done
+    printf 'Select user [1-%d]: ' "${#_mfa_users[@]}"
+    read -r answer
+    [[ "$answer" =~ ^[0-9]+$ ]] || { echo "Cancelled."; return 0; }
+    (( answer >= 1 && answer <= ${#_mfa_users[@]} )) || { echo "Cancelled."; return 0; }
+    selected="${_mfa_users[$((answer-1))]}"
+  fi
+
+  printf 'Disable MFA for %b%s%b? This invalidates existing sessions. [y/N] ' "$BOLD" "$selected" "$RESET"
+  read -r answer
+  [[ "$answer" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
+
+  python3 - "$DATABASE_PATH" "$selected" <<'PYMFADISABLE'
+import json, sqlite3, sys, time
+path, username = sys.argv[1], sys.argv[2]
+conn=sqlite3.connect(path)
+try:
+    cols={row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    required={"mfa_enabled","mfa_secret","mfa_recovery_codes","mfa_confirmed_at","session_version"}
+    if not required.issubset(cols):
+        raise SystemExit("This WGTools database does not support MFA.")
+    row=conn.execute("SELECT id,mfa_enabled FROM users WHERE username=? COLLATE NOCASE",(username,)).fetchone()
+    if not row:
+        raise SystemExit("User not found.")
+    if not int(row[1] or 0):
+        print("MFA is already disabled.")
+        raise SystemExit(0)
+    conn.execute(
+        "UPDATE users SET mfa_enabled=0,mfa_secret='',mfa_recovery_codes='[]',mfa_confirmed_at=0,session_version=session_version+1 WHERE id=?",
+        (int(row[0]),),
+    )
+    audit_exists=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_log'").fetchone()
+    if audit_exists:
+        conn.execute(
+            "INSERT INTO audit_log(created_at,username,action,object,result,details) VALUES(?,?,?,?,?,?)",
+            (int(time.time()),"root-cli","user.mfa_disabled_cli",username,"disabled",json.dumps({"reason":"root CLI rescue"},separators=(",",":"))),
+        )
+    conn.commit()
+    print(f"MFA disabled for {username}. Existing web sessions were invalidated.")
+finally:
+    conn.close()
+PYMFADISABLE
+}
+
 show_logs() {
   echo "Press Ctrl+C to return."
   journalctl -u wgtools.service -f --no-pager
@@ -625,6 +706,7 @@ run_action() {
     logs) journalctl -u wgtools.service -n 80 --no-pager ;;
     bot-logs) journalctl -u wgtools-telegram.service -n 80 --no-pager ;;
     http-rescue) disable_https_rescue ;;
+    disable-mfa) disable_mfa_cli "${2:-}" ;;
     uninstall) uninstall_wgtools ;;
     full-clean) full_cleanup ;;
     *) return 2 ;;
@@ -635,7 +717,7 @@ if [[ $# -gt 0 ]]; then
   run_action "$@" || {
     rc=$?
     if [[ $rc -eq 2 ]]; then
-      echo "Usage: wgtools [status|start|stop|restart|status-wg [interface]|start-wg [interface]|stop-wg [interface]|restart-wg [interface]|logs|bot-logs|http-rescue|uninstall|full-clean]" >&2
+      echo "Usage: wgtools [status|start|stop|restart|status-wg [interface]|start-wg [interface]|stop-wg [interface]|restart-wg [interface]|logs|bot-logs|http-rescue|disable-mfa [username]|uninstall|full-clean]" >&2
     fi
     exit "$rc"
   }
@@ -669,13 +751,16 @@ while true; do
   printf '│ %-63s │\n' '10. Telegram logs'
   printf '│ %-63s │\n' '11. Restore HTTP access (disable built-in HTTPS)'
   printf '├─────────────────────────────────────────────────────────────────┤\n'
+  printf '│ %b%-63s%b │\n' "$HEADER_RED$BOLD" 'Security' "$RESET"
+  printf '│ %-63s │\n' '12. Disable user MFA (emergency rescue)'
+  printf '├─────────────────────────────────────────────────────────────────┤\n'
   printf '│ %b%-63s%b │\n' "$HEADER_RED$BOLD" 'Removal' "$RESET"
-  printf '│ %-63s │\n' '12. Uninstall WGTools (keep WireGuard + reusable data)'
-  printf '│ %-63s │\n' '13. FULL CLEANUP (WGTools + WireGuard + Relay + all data)'
+  printf '│ %-63s │\n' '13. Uninstall WGTools (keep WireGuard + reusable data)'
+  printf '│ %-63s │\n' '14. FULL CLEANUP (WGTools + WireGuard + Relay + all data)'
   printf '├─────────────────────────────────────────────────────────────────┤\n'
   printf '│ %-63s │\n' ' 0. Exit'
   printf '└─────────────────────────────────────────────────────────────────┘\n'
-  printf '\nSelect [0-13]: '
+  printf '\nSelect [0-14]: '
   read -r choice || exit 0
   case "$choice" in
     1) ;;
@@ -689,8 +774,9 @@ while true; do
     9) show_logs || true ;;
     10) show_bot_logs || true ;;
     11) disable_https_rescue || true; printf '\nPress Enter to continue...'; read -r _ ;;
-    12) uninstall_wgtools || true; printf '\nPress Enter to continue...'; read -r _ ;;
-    13) full_cleanup || true; printf '\nPress Enter to continue...'; read -r _ ;;
+    12) disable_mfa_cli || true; printf '\nPress Enter to continue...'; read -r _ ;;
+    13) uninstall_wgtools || true; printf '\nPress Enter to continue...'; read -r _ ;;
+    14) full_cleanup || true; printf '\nPress Enter to continue...'; read -r _ ;;
     0) exit 0 ;;
     *) printf 'Unknown selection.\n'; sleep 1 ;;
   esac

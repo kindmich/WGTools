@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -20,8 +21,10 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 
 from app.core.auth import (
-    authenticate, create_user, delete_user, get_user, init_database, list_users,
-    load_session_secret, set_password, update_user_email, user_count,
+    authenticate, begin_mfa_setup, confirm_mfa_setup, create_user, delete_user, disable_mfa,
+    get_user, init_database, list_users, load_session_secret, record_login_success,
+    regenerate_mfa_recovery_codes, set_password, update_user_email, user_count,
+    verify_password, verify_user_mfa,
 )
 from app.core.audit import init_audit_database, list_audit, merge_wireguard_last_seen, record_wireguard_connections, write_audit
 from app.core.helper import HelperError, run_helper
@@ -54,6 +57,8 @@ LOCALE_DIR = BASE_DIR / "locales"
 SUPPORTED_LANGUAGES = {"en", "ru"}
 DEFAULT_LANGUAGE = "en"
 PROCESS_INSTANCE = secrets.token_urlsafe(12)
+MFA_CHALLENGE_MAX_AGE_SECONDS = 5 * 60
+MFA_CHALLENGE_MAX_ATTEMPTS = 8
 
 
 def _load_locales() -> dict[str, dict[str, str]]:
@@ -375,6 +380,19 @@ class UserEmailRequest(BaseModel):
     email: str = Field(default="", max_length=254)
 
 
+class MfaCodeRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=32)
+
+
+class MfaPasswordRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+
+
+class MfaManageRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+    code: str = Field(min_length=6, max_length=32)
+
+
 class MailSettingsRequest(BaseModel):
     enabled: bool = False
     smtp_host: str = Field(default="", max_length=253)
@@ -428,6 +446,12 @@ class AppSettingsRequest(BaseModel):
     refresh_seconds: int = Field(default=5, ge=2, le=60)
     online_threshold_seconds: int = Field(default=180, ge=30, le=3600)
     backup_retention: int = Field(default=20, ge=1, le=200)
+
+
+class NetworkTraceRequest(BaseModel):
+    target: str = Field(min_length=1, max_length=320)
+    geolocate: bool = True
+    language: str = Field(default="en", max_length=8)
 
 
 class PasswordRequest(BaseModel):
@@ -504,6 +528,7 @@ def render(request: Request, template: str, page: str, title_key: str) -> HTMLRe
         context={
             "app_name": APP_NAME,
             "version": VERSION,
+            "asset_rev": PROCESS_INSTANCE,
             "page": page,
             "base_path": request_base_path(request),
             "title_key": title_key,
@@ -534,6 +559,7 @@ def render_auth(request: Request, template: str, page: str, error: str = "") -> 
         context={
             "app_name": APP_NAME,
             "version": VERSION,
+            "asset_rev": PROCESS_INSTANCE,
             "page": page,
             "base_path": request_base_path(request),
             "language": language,
@@ -569,7 +595,7 @@ def audit_action(request: Request | None, action: str, *, object: str = "", resu
 PUBLIC_PREFIXES = ("/static/",)
 PUBLIC_PATHS = {
     "/healthz", "/robots.txt", "/login", "/setup", "/forgot-password",
-    "/api/auth/login", "/api/auth/setup",
+    "/api/auth/login", "/api/auth/setup", "/api/auth/mfa",
     "/api/auth/password-reset/request", "/api/auth/password-reset/confirm",
 }
 
@@ -681,7 +707,7 @@ def api_auth_setup(request: Request, payload: AuthRequest):
 
 @app.post("/api/auth/login")
 def api_auth_login(request: Request, payload: AuthRequest):
-    user = authenticate(payload.username, payload.password)
+    user = authenticate(payload.username, payload.password, record_login=False)
     if not user:
         try:
             ip = request_ip(request)
@@ -690,6 +716,16 @@ def api_auth_login(request: Request, payload: AuthRequest):
         except Exception:
             pass
         return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid username or password"})
+
+    if bool(user.get("mfa_enabled")):
+        request.session.clear()
+        request.session["mfa_user_id"] = int(user["id"])
+        request.session["mfa_session_version"] = int(user.get("session_version") or 1)
+        request.session["mfa_started_at"] = int(time.time())
+        request.session["mfa_attempts"] = 0
+        return {"ok": True, "mfa_required": True}
+
+    user = record_login_success(int(user["id"]))
     request.session.clear()
     request.session["user_id"] = int(user["id"])
     request.session["session_version"] = int(user.get("session_version") or 1)
@@ -697,7 +733,50 @@ def api_auth_login(request: Request, payload: AuthRequest):
         write_audit(str(user["username"]), "auth.login", object=user["username"], result="ok")
     except Exception:
         pass
-    return {"ok": True, "user": user}
+    return {"ok": True, "user": user, "mfa_required": False}
+
+
+@app.post("/api/auth/mfa")
+def api_auth_mfa(request: Request, payload: MfaCodeRequest):
+    user_id = int(request.session.get("mfa_user_id") or 0)
+    started_at = int(request.session.get("mfa_started_at") or 0)
+    expected_version = int(request.session.get("mfa_session_version") or 0)
+    now = int(time.time())
+    attempts = int(request.session.get("mfa_attempts") or 0)
+    user = get_user(user_id) if user_id else None
+    if (not user or not bool(user.get("mfa_enabled")) or not started_at
+            or now - started_at > MFA_CHALLENGE_MAX_AGE_SECONDS
+            or attempts >= MFA_CHALLENGE_MAX_ATTEMPTS
+            or expected_version != int(user.get("session_version") or 1)):
+        request.session.clear()
+        return JSONResponse(status_code=401, content={"ok": False, "error": "MFA challenge expired. Sign in again."})
+
+    result = verify_user_mfa(user_id, payload.code, consume_recovery=True)
+    if not result.get("ok"):
+        attempts += 1
+        request.session["mfa_attempts"] = attempts
+        try:
+            ip = request_ip(request)
+            obj = f"MFA · IP {ip}" if ip else "MFA"
+            write_audit(str(user["username"]), "auth.mfa_failed", object=obj, result="invalid code")
+        except Exception:
+            pass
+        if attempts >= MFA_CHALLENGE_MAX_ATTEMPTS:
+            request.session.clear()
+            return JSONResponse(status_code=401, content={"ok": False, "error": "Too many invalid MFA attempts. Sign in again."})
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid authentication code"})
+
+    user = record_login_success(user_id)
+    request.session.clear()
+    request.session["user_id"] = user_id
+    request.session["session_version"] = int(user.get("session_version") or 1)
+    try:
+        write_audit(str(user["username"]), "auth.login", object=user["username"], result="ok", details={"mfa": result.get("method")})
+        if result.get("method") == "recovery":
+            write_audit(str(user["username"]), "auth.mfa_recovery_used", object=user["username"], result="used", details={"remaining": result.get("recovery_remaining")})
+    except Exception:
+        pass
+    return {"ok": True, "user": user, "mfa_method": result.get("method")}
 
 
 def _deliver_public_password_reset(identifier: str, ip: str, language: str) -> None:
@@ -1076,6 +1155,82 @@ def api_users_delete(request: Request, user_id: int):
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
+@app.get("/api/users/mfa/status")
+def api_users_mfa_status(request: Request):
+    user_id = int(request.session.get("user_id") or 0)
+    user = get_user(user_id)
+    if not user:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "User not found"})
+    return {
+        "ok": True,
+        "enabled": bool(user.get("mfa_enabled")),
+        "recovery_remaining": int(user.get("mfa_recovery_remaining") or 0),
+    }
+
+
+@app.post("/api/users/mfa/setup")
+def api_users_mfa_setup(payload: MfaPasswordRequest, request: Request):
+    user_id = int(request.session.get("user_id") or 0)
+    if not verify_password(user_id, payload.password):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid current password"})
+    try:
+        setup = begin_mfa_setup(user_id)
+        image = qrcode.make(setup["uri"], box_size=7, border=2)
+        output = io.BytesIO()
+        image.save(output, format="PNG")
+        qr_data = "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+        audit_action(request, "user.mfa_setup_started", object=str(setup.get("username") or user_id), result="started")
+        return {"ok": True, "secret": setup["secret"], "qr": qr_data}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/users/mfa/confirm")
+def api_users_mfa_confirm(payload: MfaCodeRequest, request: Request):
+    user_id = int(request.session.get("user_id") or 0)
+    try:
+        result = confirm_mfa_setup(user_id, payload.code)
+        request.session["session_version"] = int(result["session_version"])
+        user = get_user(user_id)
+        audit_action(request, "user.mfa_enabled", object=str((user or {}).get("username") or user_id), result="enabled")
+        return {"ok": True, "recovery_codes": result["recovery_codes"]}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/users/mfa/disable")
+def api_users_mfa_disable(payload: MfaManageRequest, request: Request):
+    user_id = int(request.session.get("user_id") or 0)
+    user = get_user(user_id)
+    if not user or not bool(user.get("mfa_enabled")):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "MFA is not enabled"})
+    if not verify_password(user_id, payload.password):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid current password"})
+    verified = verify_user_mfa(user_id, payload.code, consume_recovery=False)
+    if not verified.get("ok"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid authentication code"})
+    result = disable_mfa(user_id)
+    request.session["session_version"] = int(result["session_version"])
+    audit_action(request, "user.mfa_disabled", object=str(user.get("username") or user_id), result="disabled")
+    return {"ok": True}
+
+
+@app.post("/api/users/mfa/recovery-codes")
+def api_users_mfa_recovery_codes(payload: MfaManageRequest, request: Request):
+    user_id = int(request.session.get("user_id") or 0)
+    user = get_user(user_id)
+    if not user or not bool(user.get("mfa_enabled")):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "MFA is not enabled"})
+    if not verify_password(user_id, payload.password):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid current password"})
+    verified = verify_user_mfa(user_id, payload.code, consume_recovery=False)
+    if not verified.get("ok"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid authentication code"})
+    result = regenerate_mfa_recovery_codes(user_id)
+    audit_action(request, "user.mfa_recovery_regenerated", object=str(user.get("username") or user_id), result="created")
+    return {"ok": True, "recovery_codes": result["recovery_codes"]}
+
+
 @app.get("/api/audit")
 def api_audit_log(limit: int = 500):
     return {"ok": True, "items": list_audit(limit)}
@@ -1370,6 +1525,16 @@ def api_diagnostics(request: Request):
         return run_helper("diagnostics", interface=request_interface(request))
     except HelperError as exc:
         return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/network/trace")
+def api_network_trace(payload: NetworkTraceRequest, request: Request):
+    try:
+        data = payload.model_dump()
+        data["language"] = request_language(request)
+        return run_helper("network_trace", data, interface=request_interface(request))
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 @app.post("/api/traffic/reset")
