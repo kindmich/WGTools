@@ -48,8 +48,36 @@
   function statusHtml(peer){
     if(peer?.expired_disabled)return `<span class="status-cell offline"><span class="status-dot peer-status-dot offline"></span>${esc(t('clients.expired_disabled_status','Expired'))}</span>`;
     if(peer?.schedule_disabled)return `<span class="status-cell offline"><span class="status-dot peer-status-dot offline"></span>${esc(t('clients.schedule_blocked_status','Blocked by schedule'))}</span>`;
-    const is=online(peer); return `<span class="status-cell ${is?'online':'offline'}"><span class="status-dot peer-status-dot ${is?'online':'offline'}"></span>${is?t('common.online','Online'):t('common.offline','Offline')}</span>`;
+    const is=online(peer);
+    // Offline status is never animated. The table renderer reuses this DOM node
+    // during normal polling, so the online CSS animation never restarts.
+    return `<span class="status-cell ${is?'online':'offline'}"><span class="status-dot peer-status-dot ${is?'online':'offline'}"></span>${esc(is?t('common.online','Online'):t('common.offline','Offline'))}</span>`;
   }
+  // Update only changed cells. Keeping the existing status cell when its state
+  // is unchanged preserves the CSS animation clock, even at 2-second polling.
+  // Peer keys and row order must match; otherwise safely rebuild the table.
+  function renderPeerTable(body, html, statusColumn){
+    if(!body)return;
+    const staged=document.createElement('tbody');
+    staged.innerHTML=html;
+    const incoming=Array.from(staged.rows), current=Array.from(body.rows);
+    const reusable=incoming.length===current.length && incoming.every((row,i)=>
+      Boolean(row.dataset.peerKey) && current[i].dataset.peerKey===row.dataset.peerKey &&
+      row.cells.length===current[i].cells.length);
+    if(!reusable){body.replaceChildren(...incoming);return;}
+    for(let i=0;i<incoming.length;i++){
+      const from=incoming[i],to=current[i];
+      for(let j=0;j<from.cells.length;j++){
+        const next=from.cells[j],old=to.cells[j];
+        if(j===statusColumn){
+          const a=old.querySelector('.status-cell'),b=next.querySelector('.status-cell');
+          if(a&&b&&a.className===b.className&&a.textContent===b.textContent)continue;
+        }
+        if(old.innerHTML!==next.innerHTML)old.innerHTML=next.innerHTML;
+      }
+    }
+  }
+  function peerRowKey(peer){return esc(peer.public_key||peer.vpn_address||peer.name||'');}
   function typeOf(peer){ return (peer.remote_networks||[]).length ? t('clients.site_to_site','Site-to-site') : t('clients.client','Client'); }
   function toast(msg,duration=3200){ const el=$('toast'); if(!el)return; el.textContent=msg; el.classList.add('show'); setTimeout(()=>el.classList.remove('show'),duration); }
   function healthClass(ok){ return ok ? 'health-ok' : 'health-bad'; }
@@ -223,7 +251,7 @@
       const haystack=[p?.name,p?.vpn_address,typeOf(p),p?.endpoint,status].map(v=>String(v||'').toLocaleLowerCase()).join(' ');
       return haystack.includes(search);
     }):peers;
-    if(!peers.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('clients.no_peers','No peers found'))}</td></tr>`;} else if(!visiblePeers.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('dashboard.quick_search_empty','No peers match the search'))}</td></tr>`;} else body.innerHTML=visiblePeers.map(p=>`<tr><td><div class="peer-name">${esc(p.name||'Unnamed')}</div>${online(p)&&p.endpoint?`<div class="subtle mono">Endpoint: ${esc(p.endpoint)}</div>`:''}</td><td class="mono">${esc(p.vpn_address||'—')}</td><td>${esc(typeOf(p))}</td><td>${statusHtml(p)}</td><td>${esc(ago(p.latest_handshake))}</td><td>${fmtBytes(p.rx_bytes)}</td><td>${fmtBytes(p.tx_bytes)}</td></tr>`).join('');
+    if(!peers.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('clients.no_peers','No peers found'))}</td></tr>`;} else if(!visiblePeers.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('dashboard.quick_search_empty','No peers match the search'))}</td></tr>`;} else renderPeerTable(body,visiblePeers.map(p=>`<tr data-peer-key="${peerRowKey(p)}"><td><div class="peer-name">${esc(p.name||'Unnamed')}</div>${online(p)&&p.endpoint?`<div class="subtle mono">Endpoint: ${esc(p.endpoint)}</div>`:''}</td><td class="mono">${esc(p.vpn_address||'—')}</td><td>${esc(typeOf(p))}</td><td>${statusHtml(p)}</td><td>${esc(ago(p.latest_handshake))}</td><td>${fmtBytes(p.rx_bytes)}</td><td>${fmtBytes(p.tx_bytes)}</td></tr>`).join(''),3);
     $('last-update').textContent=new Date().toLocaleTimeString();
     if(Array.isArray(d.diagnostics)) renderDashboardDiagnostics(d.diagnostics);
   }
@@ -1071,11 +1099,11 @@
     if(!peers.length){body.innerHTML=`<tr><td colspan="9" class="empty">${esc(t('clients.no_peers','No peers found'))}</td></tr>`;return;}
     const visible=peers.map((p,index)=>({p,index})).filter(item=>clientMatchesQuickSearch(item.p));
     if(!visible.length){body.innerHTML=`<tr><td colspan="9" class="empty">${esc(t('clients.quick_search_empty','No clients match the search'))}</td></tr>`;return;}
-    body.innerHTML=visible.map(({p,index})=>{
+    const rowsHtml=visible.map(({p,index})=>{
       const grouped=Boolean(p.group_id&&p.group_name); const groupCell=grouped?`<span class="group-badge">${esc(p.group_name)}</span>${p.group_config_differs?`<span class="group-config-warning" data-tooltip="${esc(t('groups.config_differs_short','Client config differs from group defaults'))}">⚠</span>`:''}`:'—';
       const metaBits=[]; if(p.preshared_key_enabled)metaBits.push(t('clients.psk_short','PSK')); if(p.connection_mode==='relay'){const relay=relayItems().find(item=>item.id===p.relay_vps_id);metaBits.push(`${t('clients.relay_short','Relay')}: ${relay?.name||t('clients.relay_unknown','unavailable')}`);} if(p.expired_disabled)metaBits.push(t('clients.expired_disabled_short','Expired · disabled')); else if(Number(p.expires_at||0)>0)metaBits.push(expiryShort(Number(p.expires_at))); if(p.access_schedule_enabled)metaBits.push(p.schedule_disabled?t('clients.schedule_blocked_short','Schedule · blocked'):t('clients.schedule_short','Schedule'));
       const metaSuffix=metaBits.length?` · ${metaBits.map(esc).join(' · ')}`:'';
-      return `<tr>
+      return `<tr data-peer-key="${peerRowKey(p)}">
       <td><div class="peer-name">${esc(p.name||'Unnamed')}</div><div class="subtle">${esc(typeOf(p))} · ${p.managed?esc(t('clients.managed','WGTools managed')):esc(t('clients.existing','Existing peer'))}${metaSuffix}</div></td>
       <td>${(p.remote_networks||[]).length?'—':groupCell}</td>
       <td class="mono">${esc(p.vpn_address||'—')}</td>
@@ -1083,6 +1111,7 @@
       <td>${esc(p.persistent_keepalive||'—')}</td><td>${statusHtml(p)}</td><td>${esc(ago(p.latest_handshake))}</td><td>${fmtBytes(p.rx_bytes)} / ${fmtBytes(p.tx_bytes)}</td>
       <td><div class="action-row"><button class="btn small icon-action-btn" data-client-action="duplicate" data-client-index="${index}" data-tooltip="${esc(t('clients.duplicate','Duplicate'))}" aria-label="${esc(t('clients.duplicate','Duplicate'))}">＋</button>${p.managed?`<button class="btn small" data-client-action="config" data-client-index="${index}">${esc(t('common.config','Config'))}</button>`:''}<button class="btn small" data-client-action="edit" data-client-index="${index}">${esc(t('common.edit','Edit'))}</button><button class="btn small danger icon-action-btn client-delete-compact" data-client-action="delete" data-client-index="${index}" data-tooltip="${esc(t('common.delete','Delete'))}" aria-label="${esc(t('common.delete','Delete'))}">−</button></div></td>
     </tr>`}).join('');
+    renderPeerTable(body,rowsHtml,5);
   }
 
   function splitList(value){ return String(value||'').split(/[\n,]+/).map(x=>x.trim()).filter(Boolean); }
@@ -2582,7 +2611,7 @@
   function rememberUpdateNotice(data){
     try{
       if(data?.update_available&&data?.latest_version)localStorage.setItem(updateNoticeStorageKey,JSON.stringify({update_available:true,latest_version:data.latest_version,current_version:data.current_version||'',tag_name:data.tag_name||'',checked_at:data.checked_at||Math.floor(Date.now()/1000)}));
-      else if(data&&data.update_available===false)localStorage.removeItem(updateNoticeStorageKey);
+      else if(data&&data.update_available===false&&data.latest_version&&!data.check_error)localStorage.removeItem(updateNoticeStorageKey);
     }catch(_){}
   }
 
@@ -2594,18 +2623,29 @@
   }
 
   function renderSidebarUpdateNotice(data){
-    const notice=$('sidebar-update-notice'); if(!notice)return;
+    const notice=$('sidebar-update-notice');
+    const header=$('topbar-update-notice');
     const available=Boolean(data?.update_available&&data?.latest_version);
-    notice.hidden=!available;
+    if(notice)notice.hidden=!available;
+    if(header)header.hidden=!available;
     if(!available)return;
     const version=$('sidebar-update-version'); if(version)version.textContent=`v${data.latest_version}`;
+    const headVersion=$('topbar-update-version'); if(headVersion)headVersion.textContent=`v${data.latest_version}`;
     const label=`${t('settings.update_sidebar','Update available')} · v${data.latest_version}`;
-    notice.setAttribute('aria-label',label);
+    if(notice)notice.setAttribute('aria-label',label);
+    if(header)header.setAttribute('aria-label',label);
   }
 
   async function refreshUpdateNotice(){
     try{
       const r=await fetch('/api/update/notice',{cache:'no-store'});const d=await r.json();if(!r.ok)return;
+      if(d?.check_error&&!d?.latest_version){
+        if(page==='settings'&&$('check-updates-button')){
+          setUpdateBadge(t('settings.update_check_failed','Check failed'),'warn');
+          operationStatus('update-operation-status',d.check_error,'error');
+        }
+        return; // Network failure must not clear a previously confirmed update.
+      }
       rememberUpdateNotice(d);
       renderSidebarUpdateNotice(d);
       if(page==='settings'&&$('check-updates-button')&&d?.latest_version)renderUpdateRelease(d);
@@ -2628,7 +2668,10 @@
     if(notes)notes.textContent=data?.release_notes||'';
     if(link&&data?.release_url)link.href=data.release_url;
     const apply=$('apply-update-button');
-    if(data?.update_available){
+    if(data?.check_error&&(!data?.latest_version||data?.stale)){
+      setUpdateBadge(t('settings.update_check_failed','Check failed'),'warn');
+      operationStatus('update-operation-status',String(data.check_error),'error');
+    }else if(data?.update_available){
       setUpdateBadge(t('settings.update_available','Update available'),'warn');
       if(apply){apply.hidden=false;apply.disabled=false;apply.textContent=`${t('settings.update_wgtools','Update WGTools')} · v${data.latest_version}`;}
       operationStatus('update-operation-status',`${t('settings.update_available','Update available')}: v${data.current_version} → v${data.latest_version}`,'working');
@@ -2733,7 +2776,17 @@
 
   function bindAppSettings(){ $('app-settings-form')?.addEventListener('submit',saveAppSettings); $('save-backup-settings-button')?.addEventListener('click',()=>$('app-settings-form')?.requestSubmit()); }
 
-  function setTheme(value){ localStorage.setItem('wgtools.theme',value); let actual=value; if(value==='system')actual=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'; document.documentElement.dataset.theme=actual; }
+  function setTheme(value){
+    localStorage.setItem('wgtools.theme',value);
+    let actual=value;
+    if(value==='system')actual=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';
+    document.documentElement.dataset.theme=actual;
+    const select=$('theme-select');if(select)select.value=value;
+    const button=$('topbar-theme-toggle');if(button){
+      const label=actual==='dark'?t('settings.theme_light','Light theme'):t('settings.theme_dark','Dark theme');
+      button.setAttribute('aria-label',label);button.setAttribute('title',label);
+    }
+  }
   function setSidebarCollapsed(collapsed,persist=true){
     const next=Boolean(collapsed);
     document.body.classList.toggle('sidebar-collapsed',next);
@@ -2744,6 +2797,8 @@
   function initSettings(){
     const theme=localStorage.getItem('wgtools.theme')||'dark';setTheme(theme);
     const s=$('theme-select');if(s){s.value=theme;s.addEventListener('change',()=>setTheme(s.value));}
+    $('topbar-theme-toggle')?.addEventListener('click',()=>setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark'));
+    try{matchMedia('(prefers-color-scheme: light)').addEventListener('change',()=>{if(localStorage.getItem('wgtools.theme')==='system')setTheme('system');});}catch(_){}
     const l=$('language-select');if(l){l.value=window.WGToolsI18n.getLanguage();l.addEventListener('change',()=>window.WGToolsI18n.setLanguage(l.value));}
     const sidebarToggle=$('sidebar-collapsed-toggle');
     if(sidebarToggle){
@@ -2842,7 +2897,7 @@
     await Promise.all([fetchInterfaces(true),fetchSnapshot()]);
     if(snapshot)renderHeader(snapshot);
     refreshUpdateNotice();
-    updateNoticeTimer=setInterval(refreshUpdateNotice,10*60*1000);
+    updateNoticeTimer=setInterval(refreshUpdateNotice,5*60*1000);
     if(page==='dashboard'){
       loadMetricsHistory();
       loadDashboardDiagnostics();

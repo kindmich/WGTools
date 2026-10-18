@@ -19,7 +19,7 @@
         const savedLanguage = localStorage.getItem('wgtools.language');
         const cookieMatch = document.cookie.match(/(?:^|;\s*)wgtools_language=([^;]+)/);
         const cookieLanguage = cookieMatch ? decodeURIComponent(cookieMatch[1]) : '';
-        if ((savedLanguage === 'en' || savedLanguage === 'ru') && savedLanguage !== cookieLanguage) {
+        if (['en','ru','de','fr','it','es','pl'].includes(savedLanguage) && savedLanguage !== cookieLanguage) {
           document.documentElement.style.visibility = 'hidden';
           document.cookie = `wgtools_language=${encodeURIComponent(savedLanguage)}; Path=/; Max-Age=31536000; SameSite=Lax`;
           location.reload();
@@ -51,6 +51,13 @@
         <div class="interface-switcher-menu" id="interface-switcher-menu" role="menu" hidden></div>
       </div>
       {% if current_user %}
+      <a class="topbar-update-link" id="topbar-update-notice" href="{{ base_path }}/settings#about" hidden aria-label="{{ tr('settings.update_sidebar') }}" title="{{ tr('settings.update_sidebar_hint') }}">↑ <span id="topbar-update-version"></span></a>
+      <button type="button" class="topbar-theme-toggle" id="topbar-theme-toggle" aria-label="{{ tr('settings.theme') }}" title="{{ tr('settings.theme') }}">
+        <span class="topbar-theme-icon" aria-hidden="true">
+          <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></svg>
+          <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.985 12.486A9 9 0 0 1 11.514 3.015 9 9 0 1 0 20.985 12.486Z"/></svg>
+        </span>
+      </button>
       <button type="button" class="topbar-help" id="help-button" title="{{ tr('help.open') }}" aria-label="{{ tr('help.open') }}">?</button>
       <div class="user-chip"><span class="user-chip-name">{{ current_user.username }}</span><button type="button" class="topbar-logout" id="logout-button">{{ tr('auth.sign_out') }}</button></div>
       {% endif %}

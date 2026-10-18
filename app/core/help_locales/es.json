@@ -1,0 +1,663 @@
+[
+  {
+    "id": "dashboard",
+    "title": "Panel principal",
+    "intro": "El panel principal responde a tres preguntas: ¿está funcionando WireGuard, quién está conectado y se encuentra bien el servidor?",
+    "topics": [
+      {
+        "title": "Primeros pasos",
+        "paragraphs": [
+          "La barra superior muestra la interfaz WireGuard seleccionada. Si hay varias, las páginas de WGTools trabajan con la interfaz activa."
+        ],
+        "bullets": [
+          "Iniciar activa WireGuard, Detener lo desactiva y Reiniciar reinicia brevemente la interfaz.",
+          "Los teléfonos y equipos suelen reconectarse automáticamente después de un reinicio.",
+          "Cuando la interfaz está detenida, sus clientes no pueden conectarse."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "wg0 · Home · 10.0.0.1/24 · UDP 51820"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "CPU, memoria, red y tiempo activo",
+        "paragraphs": [
+          "Estos indicadores describen todo el servidor Debian, no solo WireGuard."
+        ],
+        "bullets": [
+          "CPU muestra la carga actual del procesador y Memoria la RAM utilizada y total.",
+          "Red indica las velocidades actuales de recepción y envío de la interfaz externa.",
+          "El tiempo activo cuenta desde el último arranque del sistema; las gráficas de 24 horas ayudan a detectar carga anómala o tráfico sostenido."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Quién está conectado",
+        "paragraphs": [
+          "WireGuard no mantiene una sesión como una página web. WGTools considera que un cliente está en línea si su último handshake es suficientemente reciente."
+        ],
+        "bullets": [
+          "Handshake es el último intercambio de control WireGuard correcto; Endpoint representa la IP pública y el puerto del cliente.",
+          "«Nunca» indica que el servidor aún no ha visto un handshake válido de ese peer.",
+          "La búsqueda rápida filtra por nombre, dirección VPN, tipo y Endpoint."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Teléfono · 10.0.0.3/32",
+          "Endpoint: 203.0.113.25:63275",
+          "Handshake: hace 18 s"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Tráfico",
+        "paragraphs": [
+          "WGTools guarda los totales RX/TX por separado de los contadores temporales de WireGuard, por lo que las estadísticas sobreviven a reinicios de la interfaz o del servidor."
+        ],
+        "bullets": [
+          "La tarjeta Tráfico muestra el volumen acumulado de la interfaz elegida y cada cliente mantiene sus propios totales RX/TX.",
+          "Restablecer inicia un nuevo conteo desde el momento actual.",
+          "RX/TX en la tarjeta Red representa la velocidad instantánea, no los datos acumulados."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Varias interfaces WireGuard",
+        "paragraphs": [
+          "Un mismo servidor puede alojar varias VPN independientes, como la de casa y la del trabajo."
+        ],
+        "bullets": [
+          "Cambiar el selector superior no modifica la configuración: solo elige qué interfaz muestran las páginas Panel, Servidor y Clientes.",
+          "Cada interfaz tiene sus direcciones, puerto, clientes, rutas y reglas de acceso."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "wg0 · Home · 10.0.0.1/24",
+          "wg1 · Trabajo · 10.0.1.1/24"
+        ],
+        "warning": ""
+      }
+    ]
+  },
+  {
+    "id": "server",
+    "title": "Servidor",
+    "intro": "Aquí se gestiona WireGuard: interfaces, rutas, acceso a redes, conexión entre servidores mediante Nodes y acceso público con VPS Relay.",
+    "topics": [
+      {
+        "title": "Redes VPN e interfaces WireGuard",
+        "paragraphs": [
+          "Una interfaz WireGuard es como una tarjeta de red virtual con su propia subred VPN. Cada cliente recibe una dirección de esa red."
+        ],
+        "bullets": [
+          "Los nombres del sistema suelen ser wg0, wg1, etc. Un nombre visible como Home u Office solo facilita identificarlos.",
+          "ListenPort es el puerto UDP al que se conectan los clientes.",
+          "Normalmente se puede dejar MTU en Auto; solo conviene cambiarlo a mano por problemas con ciertas redes, LTE o PPPoE."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Red VPN: 10.0.0.0/24",
+          "Dirección del servidor: 10.0.0.1/24",
+          "Clientes: 10.0.0.2, 10.0.0.3, ...",
+          "Puerto: UDP 51820"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Configuración inicial y nuevas interfaces",
+        "paragraphs": [
+          "En un Debian limpio, WGTools puede instalar WireGuard y crear la primera interfaz mediante un asistente. Después puedes añadir wg1, wg2 y otras."
+        ],
+        "bullets": [
+          "WGTools sugiere una subred VPN libre, un puerto UDP y una tabla de enrutamiento por políticas.",
+          "Comprueba las subredes superpuestas y los puertos ocupados antes de crearla.",
+          "Cada interfaz obtiene sus propias claves y configuración. Al eliminarla se crea antes una copia de seguridad y se retiran los datos gestionados relacionados."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "NAT explicado de forma sencilla",
+        "paragraphs": [
+          "NAT/MASQUERADE permite que un cliente VPN acceda a la LAN o a Internet usando la dirección del servidor WireGuard como origen. Suele ser la opción más simple en casa."
+        ],
+        "bullets": [
+          "Con NAT activado, el router doméstico normalmente no necesita una ruta de retorno específica hacia la subred VPN.",
+          "Sin NAT, el enrutamiento real requiere rutas de retorno en los routers vecinos."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Teléfono 10.0.0.3 → WGTools 192.168.1.10 → Internet",
+          "El router de casa ve el origen 192.168.1.10"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Rutas y enrutamiento por políticas",
+        "paragraphs": [
+          "Una ruta indica a Linux qué interfaz o puerta de enlace utilizar para llegar a una red. El enrutamiento por políticas permite elegir otra tabla para tráfico concreto, como los clientes VPN."
+        ],
+        "bullets": [
+          "Una instalación doméstica sencilla generalmente no necesita una tabla independiente.",
+          "Es útil si los clientes deben usar una puerta de enlace determinada, otra VPN o una WAN separada.",
+          "WGTools distingue rutas del sistema, Site-to-Site y manuales. Las rutas personalizadas pueden crearse, editarse y eliminarse."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Origen: 10.0.0.0/24",
+          "Tabla: 200",
+          "Default via: 192.168.1.1 dev eth0"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Cortafuegos y acceso a la red",
+        "paragraphs": [
+          "El cortafuegos determina si el tráfico está permitido; el enrutamiento solo establece adónde enviarlo. Son funciones distintas."
+        ],
+        "bullets": [
+          "Puedes permitir o bloquear el acceso de un cliente VPN a determinadas redes.",
+          "WGTools genera automáticamente reglas de grupos y excepciones individuales.",
+          "Antes de aplicar cambios crea una copia de seguridad y restaura la anterior si WireGuard no arranca."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "10.0.0.6/32 → bloquear → 192.168.1.0/24",
+          "Los demás clientes aún pueden acceder a la LAN"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Site-to-Site: unir dos redes",
+        "paragraphs": [
+          "Site-to-Site sirve para un peer que representa una red remota completa en lugar de un teléfono o portátil."
+        ],
+        "bullets": [
+          "Indica las redes detrás del peer en Redes remotas y WGTools creará las rutas automáticamente.",
+          "Si el peer pasa a offline, esas rutas configuradas no desaparecen.",
+          "El lado remoto también debe tener una ruta de retorno por WireGuard."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Home: 192.168.1.0/24",
+          "Peer de oficina: 10.0.0.20/32",
+          "LAN de oficina: 192.168.50.0/24",
+          "Resultado: los equipos de casa pueden acceder a 192.168.50.x"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Nodes: conectar servidores WGTools",
+        "paragraphs": [
+          "Nodes conecta varias instalaciones WGTools mediante un túnel WireGuard interno dedicado. Una actúa como HUB y las demás se unen con un código de un solo uso."
+        ],
+        "bullets": [
+          "El HUB utiliza el mismo número de puerto en UDP para WireGuard y TCP para el emparejamiento inicial seguro. Después la sincronización viaja por wgnode0 sin depender de la URL del panel, el puerto HTTPS o la ruta privada.",
+          "WGTools detecta redes VPN, Site-to-Site y LAN: publica solo las necesarias. Las redes detectadas posteriormente deben añadirse expresamente; cualquier cambio genera un aviso para revisar la lista.",
+          "Las redes publicadas por diferentes Nodes no deben superponerse (por ejemplo 10.0.0.0/24 en dos ubicaciones); WGTools bloquea los conflictos.",
+          "Detalles muestra las redes y los clientes remotos en modo de solo lectura. Publicar una red la hace accesible a los nodos conectados: comparte solo lo imprescindible."
+        ],
+        "example_title": "Ejemplo: home + VPS",
+        "example_lines": [
+          "HUB: vpn.example.com:51950",
+          "Casa publica: 192.168.1.0/24",
+          "VPS publica: 10.20.0.0/24",
+          "Tras vincularlos ambos lados enrutan por wgnode0"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "VPS Relay: sin IP pública en casa",
+        "paragraphs": [
+          "VPS Relay ayuda cuando los clientes no pueden llegar directamente al servidor, por ejemplo detrás de CGNAT. Un VPS público actúa como entrada, mientras el servidor WireGuard y sus reglas permanecen en el host WGTools."
+        ],
+        "bullets": [
+          "Añade el VPS por SSH: WGTools comprueba el host y los puertos e instala Relay Agent.",
+          "Un mismo agente puede servir a varios controladores WGTools independientes con claves y conexiones aisladas.",
+          "Los clientes compatibles pueden elegir conexión directa o Relay. Quitar un VPS de WGTools desconecta el transporte local, pero deja el agente y el tenant guardados para reconectarlos después.",
+          "Relay proporciona una entrada pública a los clientes; Nodes enlaza servidores WGTools y sus redes. Son funciones diferentes."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Teléfono → VPS público → transporte Relay protegido → WGTools doméstico → red necesaria"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Diagnóstico",
+        "paragraphs": [
+          "El diagnóstico comprueba WireGuard, reenvío de IP, puertos, rutas y servicios. Es útil cuando un cliente no conecta o no alcanza una red remota."
+        ],
+        "bullets": [
+          "Comprueba primero que la interfaz está funcionando y que existe un handshake reciente. Si el handshake funciona, revisa rutas, cortafuegos y camino de retorno.",
+          "Servidor → Ruta muestra los saltos de traceroute, RTT medio y aumentos de latencia. Los saltos sin respuesta aparecen de forma neutral y no implican por sí solos una avería.",
+          "El mapa permite desplazarse y hacer zoom; al pulsar un salto aparecen IP, ubicación aproximada, ASN/proveedor y RTT.",
+          "Con el mapa activado, las IP públicas se geolocalizan mediante ipwho.is y los mapas se cargan desde OpenStreetMap; las IP privadas no se envían. Traceroute no mide el ancho de banda real en Mbit/s.",
+          "El diagnóstico por sí mismo no modifica la configuración."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Aplicar cambios de forma segura",
+        "paragraphs": [
+          "Los cambios del servidor, las rutas y el cortafuegos pueden reiniciar brevemente WireGuard."
+        ],
+        "bullets": [
+          "WGTools crea primero una copia de la configuración.",
+          "Si la nueva configuración no arranca, intenta restaurar la anterior automáticamente.",
+          "Los clientes pueden desconectarse un momento y normalmente se reconectan solos."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Pestaña Configuración",
+        "paragraphs": [
+          "Es un editor directo de /etc/wireguard/<interface>.conf para opciones que no aparecen en los formularios normales."
+        ],
+        "bullets": [
+          "Úsalo únicamente si conoces la sintaxis de WireGuard y los comandos PostUp/PostDown.",
+          "WGTools valida el archivo y crea una copia antes de aplicarlo.",
+          "Una configuración no estándar puede limitar la edición automática para proteger reglas manuales. Nunca compartas PrivateKey, PresharedKey ni otros secretos."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "[Interface]",
+          "Address = 10.0.0.1/24",
+          "ListenPuerto = 51820",
+          "",
+          "[Peer]",
+          "AllowedIPs = 10.0.0.2/32"
+        ],
+        "warning": "Nunca compartas PrivateKey, PresharedKey ni otros secretos."
+      }
+    ]
+  },
+  {
+    "id": "clients",
+    "title": "Clientes",
+    "intro": "Un cliente puede ser un teléfono, portátil, router o cualquier peer WireGuard. Aquí gestionas configuraciones, permisos, caducidades, horarios y conexiones Site-to-Site.",
+    "topics": [
+      {
+        "title": "Cliente normal",
+        "paragraphs": [
+          "Elige Cliente para teléfonos y equipos. WGTools asigna una dirección VPN libre y genera las claves."
+        ],
+        "bullets": [
+          "El nombre es solo una etiqueta en WGTools.",
+          "Endpoint en el archivo generado es la dirección que el dispositivo utiliza para encontrar el servidor WireGuard.",
+          "DNS puede establecerse por cliente o heredarse de una plantilla de grupo."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Nombre: Teléfono",
+          "Dirección VPN: 10.0.0.3/32",
+          "Endpoint: vpn.example.com:51820"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Tráfico VPN y AllowedIPs",
+        "paragraphs": [
+          "AllowedIPs en la configuración del cliente define qué destinos envía el dispositivo por el túnel. No equivale a la política de acceso del servidor."
+        ],
+        "bullets": [
+          "Todo el tráfico envía tanto Internet como redes remotas por VPN; también puedes elegir únicamente ciertas redes.",
+          "Excluir la red local conserva acceso directo a la impresora o al router mientras Internet va por la VPN.",
+          "El servidor puede bloquear un destino aunque aparezca en AllowedIPs."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "0.0.0.0/0 — todo el tráfico IPv4 por VPN",
+          "192.168.50.0/24 — solo una red remota"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Grupos de clientes",
+        "paragraphs": [
+          "Un grupo permite definir una plantilla y reglas de acceso una sola vez para varios clientes."
+        ],
+        "bullets": [
+          "Los grupos controlan acceso a Internet, LAN y excepciones de permitir/bloquear.",
+          "También pueden ofrecer rutas, DNS y Keepalive predeterminados para configuraciones nuevas.",
+          "Los cambios de reglas del servidor se aplican enseguida, pero el archivo instalado en el teléfono no cambia automáticamente. Aplica la plantilla y entrega un nuevo archivo o QR si debe modificarse el dispositivo."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Grupo «Invitados»",
+          "Internet: permitido",
+          "LAN: bloqueada",
+          "Miembros: Teléfono-1, Tablat-1"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Reglas por cliente",
+        "paragraphs": [
+          "Un cliente puede heredar las reglas del grupo o añadir excepciones propias."
+        ],
+        "bullets": [
+          "Una excepción individual de permitir o bloquear tiene prioridad sobre la excepción correspondiente del grupo.",
+          "Por ejemplo, un empleado puede acceder a un servidor prohibido para el resto de su grupo."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "El grupo bloquea 192.168.1.0/24",
+          "El cliente permite además 192.168.1.50/32"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Cliente Site-to-Site",
+        "paragraphs": [
+          "Utiliza Site-to-Site cuando un peer representa una red completa. Introduce las redes detrás de él como Redes remotas."
+        ],
+        "bullets": [
+          "WGTools añade esas rutas al servidor automáticamente.",
+          "Más adelante puedes publicarlas mediante Nodes.",
+          "Un teléfono o portátil común no necesita Site-to-Site."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Peer router: 10.0.0.20/32",
+          "Red remota: 192.168.50.0/24"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Conexión directa y VPS Relay",
+        "paragraphs": [
+          "Con VPS Relay instalado en la interfaz, los clientes compatibles pueden conectarse directamente o mediante Relay."
+        ],
+        "bullets": [
+          "La conexión directa es preferible cuando el puerto WireGuard es accesible desde Internet.",
+          "Relay ayuda detrás de CGNAT o si el UDP entrante no está disponible.",
+          "La dirección VPN y la política de acceso del cliente permanecen iguales."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "PSK, aislamiento y rotación de claves",
+        "paragraphs": [
+          "WireGuard ya utiliza claves pública/privada. Un PSK opcional añade otro secreto compartido."
+        ],
+        "bullets": [
+          "El aislamiento impide que un cliente alcance otras direcciones de la misma red VPN.",
+          "Rotar las claves crea un par nuevo y, si está habilitado, otro PSK. El archivo anterior deja de funcionar; entrega uno nuevo o un QR.",
+          "Dirección VPN, grupo, horarios e historial de tráfico se conservan."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Acceso temporal",
+        "paragraphs": [
+          "Un cliente puede caducar después de 1, 3 o 6 horas, un día o en una fecha y hora personalizada."
+        ],
+        "bullets": [
+          "Al cumplirse el plazo, un servicio en segundo plano ejecuta la acción de caducidad elegida.",
+          "Para reactivar un cliente caducado que sigue guardado, elige una nueva caducidad o Sin límite."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Horario de acceso",
+        "paragraphs": [
+          "Un horario habilita y bloquea automáticamente al cliente en días y horas seleccionados sin sustituir su configuración."
+        ],
+        "bullets": [
+          "Utiliza la hora local del servidor WireGuard.",
+          "Los intervalos pueden cruzar la medianoche, por ejemplo 22:00–06:00.",
+          "Al comenzar un nuevo período permitido, WGTools recupera el mismo peer."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Lun–Vie: 08:00–19:00"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Estado, Endpoint y tráfico",
+        "paragraphs": [
+          "La tabla muestra el último handshake, Endpoint y totales RX/TX."
+        ],
+        "bullets": [
+          "Un handshake reciente significa que el cliente se ha comunicado con el servidor hace poco.",
+          "El Endpoint de un móvil puede cambiar al pasar entre Wi-Fi y LTE; es normal.",
+          "La búsqueda rápida filtra por nombre, dirección, grupo y estado."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Configuración y código QR",
+        "paragraphs": [
+          "Un archivo .conf resulta práctico para ordenadores y routers; el QR para la aplicación móvil WireGuard."
+        ],
+        "bullets": [
+          "PrivateKey del cliente se incluye tanto en el archivo como en el QR: protégelos como una contraseña.",
+          "Al volver a emitir la configuración de un cliente gestionado se utilizan las claves almacenadas en WGTools.",
+          "Después de rotar claves entrega siempre una nueva configuración."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Editar y eliminar",
+        "paragraphs": [
+          "WGTools guarda una copia de la configuración WireGuard antes de los cambios gestionados y los aplica de manera segura."
+        ],
+        "bullets": [
+          "Eliminar un cliente gestionado quita su peer, claves guardadas y reglas relacionadas.",
+          "Un archivo que ya esté en el dispositivo no se borra a distancia, pero ya no podrá conectarse."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      }
+    ]
+  },
+  {
+    "id": "settings",
+    "title": "Ajustes",
+    "intro": "Aquí encontrarás apariencia, copias de seguridad, Telegram, correo, HTTPS, usuarios, auditoría y actualizaciones.",
+    "topics": [
+      {
+        "title": "Apariencia e idioma",
+        "paragraphs": [
+          "Selecciona tema claro, oscuro o del sistema y el idioma de la interfaz."
+        ],
+        "bullets": [
+          "Contraer la barra lateral deja visibles solo los iconos.",
+          "Su estado se guarda en el navegador y cambia de inmediato.",
+          "WGTools guarda el idioma elegido."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Actualización del estado",
+        "paragraphs": [
+          "El intervalo de actualización define cada cuánto se renuevan los estados del servidor y los clientes. El umbral online establece durante cuánto tiempo después del handshake se considera conectado un peer."
+        ],
+        "bullets": [],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Actualización: 5 s",
+          "En línea: 180 s"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Copias automáticas de configuración",
+        "paragraphs": [
+          "WGTools guarda un historial de configuraciones WireGuard antes de cambios delicados para poder revertirlos rápidamente."
+        ],
+        "bullets": [
+          "Puedes elegir cuántas copias mantener.",
+          "Este historial es distinto de la copia completa y portátil de WGTools."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Copia completa y restauración",
+        "paragraphs": [
+          "Un archivo .wgtbackup permite migrar a otro servidor o recuperar datos tras una avería."
+        ],
+        "bullets": [
+          "Contiene configuraciones WireGuard, base de usuarios y ajustes, grupos, datos de clientes, configuración Telegram/SMTP y estado necesario para restaurar VPS Relay/Nodes.",
+          "Antes de restaurar, WGTools valida el archivo y guarda una copia de seguridad del estado actual. Si falla, intenta revertir los cambios.",
+          "Tras restaurar correctamente se cierra la sesión web actual; entra con una cuenta de la base restaurada."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ".wgtbackup contiene claves privadas, PSK, hashes de contraseñas, token de Telegram y contraseña SMTP. Guárdalo como si fuera una contraseña."
+      },
+      {
+        "title": "Bot de Telegram",
+        "paragraphs": [
+          "Telegram permite consultar y administrar WireGuard sin abrir la interfaz web."
+        ],
+        "bullets": [
+          "Crea un bot con @BotFather, pega su token, actívalo y envía /start.",
+          "Si tu ID de Telegram aún no está autorizado, el bot muestra el número: añádelo a la lista permitida.",
+          "Los comandos de administración solo funcionan en chats privados: estado, clientes, creación/eliminación, nueva emisión de configuraciones/QR y controles WireGuard."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "Endpoint predeterminado: vpn.example.com",
+          "DNS: 1.1.1.1, 8.8.8.8"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Correo SMTP y recuperación de contraseña",
+        "paragraphs": [
+          "SMTP hace posible «¿Olvidaste tu contraseña?» en la pantalla de acceso."
+        ],
+        "bullets": [
+          "Admite STARTTLS, TLS/SSL y SMTP sin cifrar en una LAN de confianza. El usuario puede quedar vacío si el servidor SMTP no exige autenticación.",
+          "La contraseña se almacena localmente y nunca se devuelve al navegador. El botón de prueba envía un mensaje al destinatario indicado.",
+          "Los códigos de recuperación son de un solo uso, se almacenan como hashes, duran 15 minutos y tienen límite de intentos."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "HTTPS integrado",
+        "paragraphs": [
+          "WGTools puede servir HTTPS directamente, sin Nginx, Caddy ni otro proxy inverso."
+        ],
+        "bullets": [
+          "Introduce dominio/IP pública, correo, puerto HTTPS y ruta privada; después pulsa Obtener / renovar certificado. La acción también guarda estos ajustes HTTPS.",
+          "HTTPS solo puede activarse si ya existe un certificado adecuado. Tras emitirlo, activa la opción y pulsa Guardar; un dominio/IP diferente necesita su propio certificado.",
+          "El puerto TCP 80 debe ser accesible desde Internet para emitir y renovar. El panel usa el puerto HTTPS elegido, como 443 u 8443. La ruta privada define la URL, por ejemplo /MyWGTools/; otras rutas devuelven 404 con HTTPS integrado.",
+          "WGTools informa de puertos locales ocupados y nunca detiene servidores web ajenos; un temporizador systemd renueva el certificado automáticamente.",
+          "La ruta privada no sustituye a la autenticación. Evita exponer el panel innecesariamente y utiliza credenciales robustas."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "https://wg.example.com/MyWGTools/"
+        ],
+        "warning": "Una ruta privada no sustituye la autenticación. Evita exponer el panel sin necesidad y usa credenciales seguras."
+      },
+      {
+        "title": "Usuarios",
+        "paragraphs": [
+          "La primera cuenta se crea durante la instalación de WGTools. Puedes añadir otras desde Ajustes."
+        ],
+        "bullets": [
+          "Por ahora todos los usuarios tienen los mismos permisos. Se pueden cambiar correo y contraseña y eliminar cuentas.",
+          "Cada usuario puede activar MFA con Google Authenticator u otra aplicación TOTP y recibir una vez códigos de recuperación.",
+          "Si pierde el autenticador, root puede desactivar MFA con el comando wgtools. No se puede eliminar al usuario actual ni al último usuario existente.",
+          "Cambiar o recuperar la contraseña y activar/desactivar MFA invalidan las sesiones web anteriores de esa cuenta."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Registro de auditoría",
+        "paragraphs": [
+          "Auditoría muestra acciones importantes de administración web/Telegram e historial útil de conexiones WireGuard."
+        ],
+        "bullets": [
+          "Las acciones web registran el usuario WGTools; las de Telegram incluyen @username, si existe, y su ID numérico.",
+          "Se anotan cambios de configuración, acceso a archivos/QR, actualizaciones y fallos relevantes.",
+          "No se registran contraseñas, claves privadas, PSK, tokens ni configuraciones completas. El historial tiene retención limitada y se limpia automáticamente."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Actualizaciones WGTools",
+        "paragraphs": [
+          "WGTools comprueba periódicamente las versiones estables de GitHub, pero no instala nada sin confirmación explícita."
+        ],
+        "bullets": [
+          "Cuando existe una versión nueva aparece un aviso.",
+          "Antes de actualizar crea un .wgtbackup completo y otro archivo para restaurar la versión previa de la aplicación.",
+          "Si la versión nueva no inicia, WGTools intenta recuperar la anterior. La versión actual figura en el panel y en Acerca de."
+        ],
+        "example_title": "",
+        "example_lines": [],
+        "warning": ""
+      },
+      {
+        "title": "Comando wgtools y acceso de emergencia",
+        "paragraphs": [
+          "El comando root wgtools es útil si el panel web deja de estar disponible."
+        ],
+        "bullets": [
+          "Muestra el estado de WGTools, WireGuard, Nodes, Telegram, temporizadores y Relay Agent local, además de la URL del panel.",
+          "Puede iniciar, detener y reiniciar panel o WireGuard y mostrar registros. Si el puerto HTTPS o la ruta privada se configuran mal, permite desactivar HTTPS integrado y recuperar HTTP.",
+          "También permite a root desactivar MFA cuando se pierden el autenticador y los códigos.",
+          "Desinstalar WGTools elimina panel y servicios, pero conserva WireGuard normal y datos reutilizables. FULL CLEANUP, tras confirmar DELETE ALL, elimina WGTools, Relay local y WireGuard de este host; no toca los agentes Relay de otros VPS."
+        ],
+        "example_title": "Ejemplo",
+        "example_lines": [
+          "root@server:~# wgtools"
+        ],
+        "warning": ""
+      },
+      {
+        "title": "Dónde se guardan los datos",
+        "paragraphs": [
+          "Normalmente no hace falta editar estos archivos manualmente, pero sus rutas ayudan a solucionar problemas y planificar copias de seguridad."
+        ],
+        "bullets": [],
+        "example_title": "Rutas principales",
+        "example_lines": [
+          "/etc/wireguard/wg0.conf — configuración WireGuard",
+          "/var/lib/wgtools/wgtools.db — usuarios y ajustes",
+          "/var/lib/wgtools/clients/ — datos de clientes gestionados",
+          "/var/lib/wgtools/backups/ — historial de configuración",
+          "/var/lib/wgtools/update-backups/ — archivos de reversión de actualización"
+        ],
+        "warning": ""
+      }
+    ]
+  }
+]

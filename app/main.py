@@ -54,7 +54,7 @@ from app.core.nodes import (
 
 BASE_DIR = Path(__file__).resolve().parent
 LOCALE_DIR = BASE_DIR / "locales"
-SUPPORTED_LANGUAGES = {"en", "ru"}
+SUPPORTED_LANGUAGES = {"en", "ru", "de", "fr", "it", "es", "pl"}
 DEFAULT_LANGUAGE = "en"
 PROCESS_INSTANCE = secrets.token_urlsafe(12)
 MFA_CHALLENGE_MAX_AGE_SECONDS = 5 * 60
@@ -74,6 +74,11 @@ def _load_locales() -> dict[str, dict[str, str]]:
 
 
 LOCALES = _load_locales()
+# Sparse translation overrides are resolved against English at startup.
+# This preserves meaning for untranslated strings and newly added keys.
+for _lang, _messages in LOCALES.items():
+    if _lang != DEFAULT_LANGUAGE:
+        LOCALES[_lang] = {**LOCALES.get(DEFAULT_LANGUAGE, {}), **_messages}
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 app = FastAPI(title=APP_NAME, version=VERSION, docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
@@ -124,7 +129,7 @@ def _update_notice_loop() -> None:
             run_helper("update_notice")
         except Exception:
             pass
-        time.sleep(30 * 60)
+        time.sleep(10 * 60)
 
 
 @app.on_event("startup")
@@ -1720,9 +1725,10 @@ def api_update_client(payload: UpdateClientRequest, request: Request):
 @app.post("/api/clients/delete")
 def api_delete_client(payload: ClientKeyRequest, request: Request):
     try:
-        result = run_helper("delete_client", payload.model_dump(), interface=request_interface(request))
+        iface = request_interface(request)
+        result = run_helper("delete_client", payload.model_dump(), interface=iface)
         reconcile_node()
-        audit_action(request, "client.deleted", object=str(result.get("name") or "client"), result="deleted")
+        audit_action(request, "client.deleted", object=f"{iface} · {result.get('name') or payload.public_key[:16]}", result="deleted")
         return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})

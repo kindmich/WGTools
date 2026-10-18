@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.40.4
+
+- Added complete German, French, Italian, Spanish and Polish interface translations alongside English and Russian, with English fallback for future keys.
+- Added translated Help documentation in all five new languages, covering the four Help sections and 40 topics per language.
+- Added a quick light/dark theme toggle in the top bar, synchronized with Appearance settings.
+- Improved update detection and visibility: GitHub release metadata is refreshed every 15 minutes and available updates are surfaced in the top bar.
+- Improved Audit records for WireGuard client deletion: events now identify the deleted client and interface rather than displaying only `client`.
+- Preserved existing native-install settings during upgrades and excluded the test suite from installed runtime files.
+- Extended localization and regression checks without changing WireGuard tunnel or routing behavior.
+
 ## v0.40.0
 
 Major feature release focused on stronger administrator authentication and practical network-path diagnostics for VPS and remote WireGuard deployments.

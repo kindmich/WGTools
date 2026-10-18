@@ -117,18 +117,39 @@ html[data-theme="light"] .wg-config-editor,html[data-theme="light"] .wg-config-e
 /* v0.16.1: clearer client route policy presentation */
 .route-reference{display:flex;flex-direction:column;gap:7px;color:var(--muted);font-size:12px;margin-top:14px}.route-reference-list{min-height:38px;padding:9px 11px;border:1px solid var(--border);border-radius:5px;background:rgba(255,255,255,.018);color:#7f8a95;font-size:11px;line-height:1.55;white-space:pre-line}.route-reference small{font-size:10px;line-height:1.4;color:var(--muted)}html[data-theme="light"] .route-reference-list{background:#f3f5f7;color:#7a8490}
 
-/* v0.16.2: clearer online peer status */
+/* v0.40.3: restrained online ring; red offline stays static.
+   Polling updates preserve status DOM nodes, so animation never resets. */
 .status-cell.online{color:var(--ok);font-weight:700}
+.status-dot.peer-status-dot{
+  position:relative;display:inline-block;flex:0 0 9px;
+  width:9px;height:9px;vertical-align:middle;transform-origin:center;
+}
+.status-dot.peer-status-dot.offline{
+  animation:none!important;transform:none;box-shadow:none;
+}
 .status-dot.peer-status-dot.online{
-  animation:wgtools-peer-online-breathe 3.2s ease-in-out infinite;
-  box-shadow:0 0 0 2px rgba(105,193,125,.08),0 0 7px rgba(105,193,125,.18);
-  transform-origin:center;
+  background:#79d590;
+  box-shadow:0 0 0 1px rgba(105,193,125,.15);
+  animation:wgtools-peer-online-breathe 2.4s ease-in-out infinite;
+}
+.status-dot.peer-status-dot.online::before{
+  content:"";display:block;position:absolute;inset:-2px;
+  border-radius:50%;border:1px solid rgba(115,225,145,.70);
+  pointer-events:none;
+  animation:wgtools-peer-online-halo 2.4s ease-in-out infinite;
 }
 @keyframes wgtools-peer-online-breathe{
-  0%,100%{transform:scale(1);box-shadow:0 0 0 2px rgba(105,193,125,.08),0 0 6px rgba(105,193,125,.14)}
-  50%{transform:scale(1.16);box-shadow:0 0 0 4px rgba(105,193,125,.10),0 0 10px rgba(105,193,125,.26)}
+  0%,100%{transform:scale(1)}
+  50%{transform:scale(1.06)}
 }
-@media (prefers-reduced-motion:reduce){.status-dot.peer-status-dot.online{animation:none}}
+@keyframes wgtools-peer-online-halo{
+  0%,100%{transform:scale(.84);opacity:.30}
+  50%{transform:scale(1.10);opacity:.88}
+}
+@media (prefers-reduced-motion:reduce){
+  .status-dot.peer-status-dot.online{animation:none}
+  .status-dot.peer-status-dot.online::before{animation:none;display:none}
+}
 
 /* v0.16.3: useful 24-hour min / average / max summaries */
 .history-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0 0 7px}.history-stats>span{display:flex;align-items:baseline;justify-content:center;gap:5px;min-width:0;padding:4px 6px;border:1px solid var(--border);border-radius:4px;background:rgba(255,255,255,.018)}.history-stats small{color:var(--muted);font-size:8px;font-weight:750;text-transform:uppercase;letter-spacing:.04em}.history-stats b{min-width:0;color:var(--text);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.network-history-stats{display:flex;flex-direction:column;gap:4px}.network-stat-row{display:grid;grid-template-columns:24px repeat(3,minmax(0,1fr));gap:5px;align-items:center}.network-stat-row>strong{font-size:9px;text-align:center}.network-stat-row.rx>strong{color:#6f91d8}.network-stat-row.tx>strong{color:var(--ok)}.network-stat-row>span{display:flex;align-items:baseline;justify-content:center;gap:3px;min-width:0;padding:3px 4px;border:1px solid var(--border);border-radius:4px;background:rgba(255,255,255,.018)}.network-stat-row small{color:var(--muted);font-size:7px;font-weight:750;text-transform:uppercase}.network-stat-row b{min-width:0;font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.resource-card{min-height:270px}@media(max-width:760px){.resource-card{min-height:250px}.history-stats{gap:5px}.history-stats>span{padding:4px}.network-stat-row{grid-template-columns:22px repeat(3,minmax(0,1fr))}}
@@ -380,3 +401,17 @@ html.sidebar-pref-collapsed .sidebar-update-notice,body.sidebar-collapsed .sideb
 .trace-route-marker.latency-ok .trace-route-dot:not(.target){stroke:#59c77a}.trace-route-marker.latency-warn .trace-route-dot:not(.target){stroke:#e0aa3e}.trace-route-marker.latency-bad .trace-route-dot:not(.target){stroke:#e45b62;stroke-width:4}.trace-route-marker.latency-unknown .trace-route-dot:not(.target){stroke:#8b97a3}
 .trace-delta-ok{color:var(--ok);font-weight:700}.trace-delta-warn{color:var(--warn);font-weight:800}.trace-delta-bad{color:var(--bad);font-weight:800}.trace-loss-none{color:var(--muted)}.trace-loss-warn{color:var(--warn);font-weight:700}
 .trace-table tr.trace-hop-latency-warn td{background:rgba(224,170,62,.055)}.trace-table tr.trace-hop-latency-bad td{background:rgba(228,91,98,.075)}.trace-table tr.trace-hop-latency-warn td:first-child{box-shadow:inset 3px 0 0 #e0aa3e}.trace-table tr.trace-hop-latency-bad td:first-child{box-shadow:inset 3px 0 0 #e45b62}
+
+/* v0.40.1: visible update and instant topbar theme toggle */
+.topbar-theme-toggle{display:flex;align-items:center;justify-content:center;width:31px;height:31px;flex:0 0 31px;padding:0;line-height:0;border:1px solid rgba(255,255,255,.38);border-radius:7px;background:rgba(255,255,255,.08);color:#fff;cursor:pointer}
+.topbar-theme-icon{width:20px;height:20px;display:grid;place-items:center;line-height:0}
+.topbar-theme-icon svg{display:block;width:20px;height:20px;overflow:visible}
+.topbar-theme-icon .theme-icon-moon{display:none}
+html[data-theme="light"] .topbar-theme-icon .theme-icon-sun{display:none}
+html[data-theme="light"] .topbar-theme-icon .theme-icon-moon{display:block}
+.topbar-theme-toggle:hover{background:rgba(255,255,255,.2)}
+.topbar-theme-toggle:focus-visible,.topbar-update-link:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.topbar-update-link{display:flex;align-items:center;gap:4px;text-decoration:none;color:#ffe6a3;border:1px solid rgba(255,225,160,.55);border-radius:6px;padding:5px 7px;font-weight:800;font-size:11px;background:rgba(20,20,20,.14);white-space:nowrap}
+.topbar-update-link:hover{background:rgba(255,225,160,.12)}
+.topbar-update-link[hidden]{display:none!important}
+@media(max-width:760px){.topbar-update-link{padding:5px}.topbar-update-link span{display:none}.topbar-theme-toggle{width:29px;height:29px;flex-basis:29px}}

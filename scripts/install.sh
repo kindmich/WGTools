@@ -2,7 +2,13 @@
 set -euo pipefail
 
 APP_DIR=/opt/wgtools
-WG_INTERFACE="${WG_INTERFACE:-wg0}"
+# Keep custom settings when upgrading an existing native installation.
+# Avoid overriding environment explicitly supplied for a fresh install.
+if [[ -r /etc/wgtools/wgtools.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/wgtools/wgtools.env
+fi
+WG_INTERFACE="${WG_INTERFACE:-${WGTOOLS_INTERFACE:-wg0}}"
 WEB_PORT="${WGTOOLS_PORT:-8341}"
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -51,7 +57,7 @@ fi
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR"
 cp -a "$SOURCE_DIR"/. "$APP_DIR"/
-rm -rf "$APP_DIR/.git" "$APP_DIR/.github" "$APP_DIR/.venv"
+rm -rf "$APP_DIR/.git" "$APP_DIR/.github" "$APP_DIR/.venv" "$APP_DIR/tests"
 find "$APP_DIR" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 chown -R root:root "$APP_DIR"
 
@@ -67,7 +73,8 @@ install -o root -g root -m 0755 "$APP_DIR/scripts/wgtools-helper" /usr/local/lib
 install -o root -g root -m 0755 "$APP_DIR/scripts/wgtools-certbot-reload" /usr/local/libexec/wgtools-certbot-reload
 install -o root -g root -m 0755 "$APP_DIR/scripts/wgtools-cli" /usr/local/bin/wgtools
 
-cat > /etc/wgtools/wgtools.env <<ENV
+if [[ ! -f /etc/wgtools/wgtools.env ]]; then
+  cat > /etc/wgtools/wgtools.env <<ENV
 WGTOOLS_INTERFACE=$WG_INTERFACE
 WGTOOLS_PORT=$WEB_PORT
 WGTOOLS_HELPER=/usr/local/libexec/wgtools-helper
@@ -77,7 +84,10 @@ WGTOOLS_DATABASE=/var/lib/wgtools/wgtools.db
 WGTOOLS_SESSION_KEY_FILE=/var/lib/wgtools/session.key
 WGTOOLS_SESSION_MAX_AGE_SECONDS=2592000
 ENV
-chmod 0644 /etc/wgtools/wgtools.env
+  chmod 0644 /etc/wgtools/wgtools.env
+else
+  echo "Preserving existing /etc/wgtools/wgtools.env"
+fi
 rm -f /etc/sudoers.d/wgtools
 
 echo "[5/8] Installing systemd services (run as root)..."

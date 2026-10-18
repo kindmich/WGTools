@@ -215,7 +215,7 @@ The remote VPS filesystem itself is not copied into `.wgtbackup`; for transparen
 
 ### Updates
 
-WGTools periodically checks the latest **stable GitHub Release** metadata in the background (cached for six hours). If a newer version exists, a prominent sidebar notice appears; clicking it opens **Settings → About**.
+WGTools periodically checks the latest **stable GitHub Release** metadata in the background (cached for 15 minutes). If a newer version exists, a visible update indicator appears in the top bar; clicking it opens **Settings → About**.
 
 Installation of an update is always **opt-in**. WGTools never silently upgrades itself. When an administrator confirms an update, WGTools:
 
@@ -253,7 +253,7 @@ sudo ./scripts/install.sh
 To install a specific public release:
 
 ```bash
-git checkout v0.40.0
+git checkout v0.40.4
 sudo ./scripts/install.sh
 ```
 

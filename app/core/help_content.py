@@ -817,5 +817,25 @@ HELP = {'ru': [{'id': 'dashboard',
                      'warning': ''}]}]}
 
 
+# Larger help articles are localized separately from short UI translation keys.
+# The original Russian and English help above is retained as the reference/fallback.
+import json as _help_json
+from pathlib import Path as _HelpPath
+
+_HELP_TRANSLATION_PATH = _HelpPath(__file__).with_name('help_locales')
+for _help_lang in ('de', 'fr', 'it', 'es', 'pl'):
+    _help_file = _HELP_TRANSLATION_PATH / f'{_help_lang}.json'
+    # Missing/corrupt optional language resources must not break panel startup.
+    try:
+        _help_sections = _help_json.loads(_help_file.read_text(encoding='utf-8'))
+        if ([s['id'] for s in _help_sections] != [s['id'] for s in HELP['en']]
+                or any(len(s['topics']) != len(reference['topics'])
+                       for s, reference in zip(_help_sections, HELP['en']))):
+            raise ValueError('help sections do not match reference')
+        HELP[_help_lang] = _help_sections
+    except (OSError, ValueError, KeyError, TypeError):
+        # Keep English as a safe fallback; release tests require every file to be valid.
+        pass
+
 def get_help_sections(language: str) -> list[dict]:
     return HELP.get(language) or HELP["en"]
