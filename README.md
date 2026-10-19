@@ -177,12 +177,13 @@ Run `wgtools` as root to open the local boxed management menu. It shows the curr
 - Administrators can send a reset code directly from Settings → Users; SMTP configuration and test delivery live under Settings → Mail.
 - Passwords stored as salted PBKDF2-HMAC-SHA256 hashes.
 - Optional Telegram Bot with an allow-list of numeric Telegram user IDs.
-- Telegram status, interface selection, client creation/removal and config/QR re-issue. WireGuard Start/Restart/Stop controls are grouped under a dedicated **Server** item beside **Interface**. Navigation is step-oriented: after sending a config/QR, the refreshed client picker is placed below the files, and nested confirmations return to their parent list. Cyrillic client names receive readable transliterated `.conf` filenames instead of the generic fallback.
+- Telegram status, interface selection, client creation/removal and config/QR re-issue. WireGuard Start/Restart/Stop controls are grouped under a dedicated **Server** item beside **Interface**. Navigation appends new bot messages without overwriting earlier screens, keeping the recent history available for reuse. After sending a config/QR, the refreshed client picker appears below the files; destructive confirmations are bound to the current prompt. Cyrillic client names receive readable transliterated `.conf` filenames instead of the generic fallback.
 
 ### Audit
 
 - **Settings → Audit** opens a searchable audit journal with timestamp, actor, action, object and result.
 - Web changes record the local WGTools username. Telegram state-changing actions record `@username` when available and always include the numeric Telegram user ID.
+- The Telegram menu has a read-only **Audit** shortcut and `/audit` command; browse the latest 20 events and older/newer pages (including changes made by other WGTools administrators).
 - Telegram client create/delete, explicit config/QR re-issue and WireGuard Start/Stop/Restart actions are audited; meaningful failures and denied mutating attempts are recorded without logging ordinary menu navigation or read-only status views.
 - WireGuard client connection history records client name, time and endpoint IP when a client connects after a meaningful offline gap or its endpoint IP changes.
 - The last successful client handshake is kept as durable last-seen state, so restarting the host or WireGuard interface does not turn a previously connected client into `Never`.

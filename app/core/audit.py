@@ -174,6 +174,40 @@ def list_audit(limit: int = 500) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def list_audit_page(*, before_id: int = 0, after_id: int = 0, limit: int = 20) -> dict[str, Any]:
+    """Read-only, cursor-based history for Telegram. No unredacted details are returned."""
+    init_audit_database()
+    limit = min(max(int(limit), 1), 20)
+    before_id = max(int(before_id or 0), 0)
+    after_id = max(int(after_id or 0), 0)
+    if before_id and after_id:
+        raise ValueError("Choose one audit cursor")
+    with _connection() as conn:
+        if before_id:
+            rows = conn.execute(
+                "SELECT id,created_at,username,action,object,result FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT ?",
+                (before_id, limit),
+            ).fetchall()
+        elif after_id:
+            # Fetch the closest newer records, not the newest records overall.
+            rows = list(reversed(conn.execute(
+                "SELECT id,created_at,username,action,object,result FROM audit_log WHERE id > ? ORDER BY id ASC LIMIT ?",
+                (after_id, limit),
+            ).fetchall()))
+        else:
+            rows = conn.execute(
+                "SELECT id,created_at,username,action,object,result FROM audit_log ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        items = [dict(row) for row in rows]
+        if not items:
+            return {"items": [], "has_older": False, "has_newer": False}
+        first, last = items[0]["id"], items[-1]["id"]
+        has_older = conn.execute("SELECT 1 FROM audit_log WHERE id < ? LIMIT 1", (last,)).fetchone() is not None
+        has_newer = conn.execute("SELECT 1 FROM audit_log WHERE id > ? LIMIT 1", (first,)).fetchone() is not None
+    return {"items": items, "has_older": has_older, "has_newer": has_newer}
+
+
 def _endpoint_ip(endpoint: Any) -> str:
     text = str(endpoint or "").strip()
     if not text:

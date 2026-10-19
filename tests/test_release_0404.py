@@ -15,7 +15,7 @@ LANGS = ('en', 'ru', 'de', 'fr', 'it', 'es', 'pl')
 
 class CandidateTests(unittest.TestCase):
     def test_versions_and_locale_fallback_contract(self):
-        self.assertEqual((ROOT / 'VERSION').read_text().strip(), '0.40.4')
+        self.assertEqual((ROOT / 'VERSION').read_text().strip(), '0.40.5')
         en = json.loads((ROOT/'app/locales/en.json').read_text())
         self.assertGreaterEqual(len(en), 1098)
         for lang in LANGS:

@@ -96,7 +96,6 @@ class TelegramAuditTests(unittest.TestCase):
             run_helper=self.fake_helper,
             send_message=lambda *args, **kwargs: {"message_id": 99},
             edit_message=lambda *args, **kwargs: None,
-            edit_or_send=lambda *args, **kwargs: {"message_id": 99},
             answer_callback=lambda *args, **kwargs: None,
             clear_inline_keyboard=lambda *args, **kwargs: None,
             send_client_files=lambda *args, **kwargs: None,
@@ -110,7 +109,7 @@ class TelegramAuditTests(unittest.TestCase):
 
             telegram_bot.handle_update(callback("delete", message_id=2), self.settings, "token")
             telegram_bot.handle_update(callback(f"delpick:{PUBLIC_KEY}", message_id=3), self.settings, "token")
-            telegram_bot.handle_update(callback(f"delyes:{PUBLIC_KEY}", message_id=4), self.settings, "token")
+            telegram_bot.handle_update(callback(f"delyes:{PUBLIC_KEY}", message_id=99), self.settings, "token")
 
             # Read-only navigation must not create audit noise.
             telegram_bot.handle_update(callback("status", message_id=5), self.settings, "token")
@@ -133,9 +132,9 @@ class TelegramAuditTests(unittest.TestCase):
         with self.bot_patches():
             telegram_bot.handle_update(callback("start", message_id=20), self.settings, "token")
             telegram_bot.handle_update(callback("stop", message_id=21), self.settings, "token")
-            telegram_bot.handle_update(callback("stop_yes", message_id=22), self.settings, "token")
+            telegram_bot.handle_update(callback("stop_yes", message_id=99), self.settings, "token")
             telegram_bot.handle_update(callback("restart", message_id=23), self.settings, "token")
-            telegram_bot.handle_update(callback("restart_yes", message_id=24), self.settings, "token")
+            telegram_bot.handle_update(callback("restart_yes", message_id=99), self.settings, "token")
 
         items = list(reversed(audit.list_audit(20)))
         self.assertEqual(

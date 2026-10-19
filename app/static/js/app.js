@@ -2056,7 +2056,7 @@
   }
 
   async function loadAudit({showLoading=true}={}){
-    const body=$('audit-table-body'); if(page!=='settings'||!body)return;
+    const body=$('audit-table-body'); if(!body)return;
     if(auditLoadPromise)return auditLoadPromise;
     if(showLoading&&!auditLoaded)body.innerHTML=`<tr><td colspan="5" class="empty">${esc(t('common.loading','Loading…'))}</td></tr>`;
     auditLoadPromise=(async()=>{
@@ -2072,11 +2072,13 @@
 
   function bindAudit(){
     const search=$('audit-quick-search'), clear=$('audit-quick-search-clear');
-    $('audit-log-button')?.addEventListener('click',()=>{
+    const openAudit=()=>{
       modalShow('audit-modal');
       if(auditLoaded)renderAudit();else loadAudit();
       startAuditAutoRefresh();
-    });
+    };
+    $('audit-log-button')?.addEventListener('click',openAudit);
+    $('topbar-audit-button')?.addEventListener('click',openAudit);
     $('audit-refresh-button')?.addEventListener('click',()=>loadAudit({showLoading:false}));
     search?.addEventListener('input',renderAudit);
     clear?.addEventListener('click',()=>{if(!search)return;search.value='';syncAuditSearchClear();search.focus();renderAudit();});
@@ -2623,7 +2625,7 @@
   }
 
   function renderSidebarUpdateNotice(data){
-    const notice=$('sidebar-update-notice');
+    const notice=null; // The topbar is the sole update notification.
     const header=$('topbar-update-notice');
     const available=Boolean(data?.update_available&&data?.latest_version);
     if(notice)notice.hidden=!available;
@@ -2784,7 +2786,7 @@
     const select=$('theme-select');if(select)select.value=value;
     const button=$('topbar-theme-toggle');if(button){
       const label=actual==='dark'?t('settings.theme_light','Light theme'):t('settings.theme_dark','Dark theme');
-      button.setAttribute('aria-label',label);button.setAttribute('title',label);
+      button.setAttribute('aria-label',label);button.dataset.tooltip=label;button.removeAttribute('title');
     }
   }
   function setSidebarCollapsed(collapsed,persist=true){
@@ -2793,6 +2795,7 @@
     document.documentElement.classList.remove('sidebar-pref-collapsed');
     if(persist){try{localStorage.setItem('wgtools.sidebar.collapsed',next?'1':'0');}catch(_){}}
     const toggle=$('sidebar-collapsed-toggle');if(toggle)toggle.checked=next;
+    const button=$('sidebar-collapse-button');if(button){button.setAttribute('aria-expanded',String(!next));const label=next?t('settings.expand_sidebar','Expand sidebar'):t('settings.collapse_sidebar','Collapse sidebar');button.dataset.tooltip=label;button.setAttribute('aria-label',label);button.classList.toggle('is-collapsed',next);}
   }
   function initSettings(){
     const theme=localStorage.getItem('wgtools.theme')||'dark';setTheme(theme);
@@ -2811,6 +2814,7 @@
     let collapsed=false;
     try{collapsed=localStorage.getItem('wgtools.sidebar.collapsed')==='1';}catch(_){}
     setSidebarCollapsed(collapsed,false);
+    $('sidebar-collapse-button')?.addEventListener('click',()=>setSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed')));
   }
 
   function fillCreateInterfaceForm(){

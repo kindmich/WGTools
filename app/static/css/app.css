@@ -415,3 +415,15 @@ html[data-theme="light"] .topbar-theme-icon .theme-icon-moon{display:block}
 .topbar-update-link:hover{background:rgba(255,225,160,.12)}
 .topbar-update-link[hidden]{display:none!important}
 @media(max-width:760px){.topbar-update-link{padding:5px}.topbar-update-link span{display:none}.topbar-theme-toggle{width:29px;height:29px;flex-basis:29px}}
+
+/* v0.40.5: header audit shortcut and compact sidebar control */
+.topbar-audit-toggle{display:inline-grid;place-items:center;width:31px;height:31px;flex:0 0 31px;padding:0;border:1px solid rgba(255,255,255,.38);border-radius:7px;background:rgba(255,255,255,.08);color:#fff;cursor:pointer}
+.topbar-audit-toggle svg{width:19px;height:19px;display:block}
+.topbar-audit-toggle:hover{background:rgba(255,255,255,.2)}
+.topbar-audit-toggle:focus-visible,.sidebar-collapse-button:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.sidebar-collapse-button{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;border:1px solid rgba(255,255,255,.14);border-radius:7px;min-height:36px;background:rgba(255,255,255,.05);color:#e7ebef;cursor:pointer;font-size:11px;font-weight:700}
+.sidebar-collapse-button:hover{background:rgba(255,255,255,.13)}
+.sidebar-collapse-button svg{width:19px;height:19px;flex:0 0 19px}
+.sidebar-collapse-button.is-collapsed svg{transform:scaleX(-1)}
+html.sidebar-pref-collapsed .sidebar-collapse-caption,body.sidebar-collapsed .sidebar-collapse-caption{display:none}
+@media(max-width:760px){.sidebar-collapse-caption{display:none}.topbar-audit-toggle{width:29px;height:29px;flex-basis:29px}}

@@ -36,7 +36,7 @@ class HelpTranslationTests(unittest.TestCase):
     def test_unknown_language_defaults_to_english(self):
         self.assertEqual(get_help_sections('non-existent-language'), HELP['en'])
     def test_version(self):
-        self.assertEqual((ROOT/'VERSION').read_text().strip(),'0.40.4')
+        self.assertEqual((ROOT/'VERSION').read_text().strip(),'0.40.5')
 
 if __name__ == '__main__':
     unittest.main()

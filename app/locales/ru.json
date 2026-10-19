@@ -992,6 +992,7 @@
   "nodes.hub_endpoint": "HUB",
   "nodes.hub_endpoint_help": "Домен или IP и порт Nodes без http:// и https://, например vpn.example.com:51950.",
   "settings.collapse_sidebar": "Свернуть панель",
+  "settings.expand_sidebar": "Развернуть панель",
   "settings.https_issue_fields_required": "Укажите домен/публичный IP, e-mail Let’s Encrypt и путь доступа к панели.",
   "settings.https_issue_ok_saved": "Сертификат готов, настройки HTTPS сохранены.",
   "settings.https_enable_need_certificate": "Сначала получите сертификат.",

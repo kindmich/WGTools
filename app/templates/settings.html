@@ -255,35 +255,6 @@
   </section>
 </div>
 
-<div class="modal-backdrop" id="audit-modal" data-refresh-seconds="{{ refresh_seconds }}" hidden>
-  <div class="modal-card modal-wide audit-modal" role="dialog" aria-modal="true" aria-labelledby="audit-modal-title">
-    <div class="modal-head">
-      <div><h2 id="audit-modal-title">{{ tr('settings.audit_log') }}</h2><p>{{ tr('settings.audit_log_subtitle') }}</p></div>
-      <button class="icon-btn" type="button" data-modal-close="audit-modal" aria-label="{{ tr('common.close') }}" data-tooltip="{{ tr('common.close') }}">×</button>
-    </div>
-    <div class="modal-body audit-modal-body">
-      <div class="audit-toolbar">
-        <div class="quick-search-wrap audit-search-wrap">
-          <input id="audit-quick-search" class="quick-search-input" type="search" autocomplete="off" placeholder="{{ tr('settings.audit_search') }}" aria-label="{{ tr('settings.audit_search') }}">
-          <button class="quick-search-clear" id="audit-quick-search-clear" type="button" aria-label="{{ tr('settings.audit_search_clear') }}" data-tooltip="{{ tr('settings.audit_search_clear') }}" hidden>×</button>
-        </div>
-        <span class="audit-retention-note">{{ tr('settings.audit_retention_note') }}</span>
-      </div>
-      <div class="table-wrap audit-table-wrap">
-        <table>
-          <thead><tr><th>{{ tr('settings.audit_time') }}</th><th>{{ tr('settings.audit_user') }}</th><th>{{ tr('settings.audit_action') }}</th><th>{{ tr('settings.audit_object') }}</th><th>{{ tr('settings.audit_result') }}</th></tr></thead>
-          <tbody id="audit-table-body"><tr><td colspan="5" class="empty">{{ tr('common.loading') }}</td></tr></tbody>
-        </table>
-      </div>
-    </div>
-    <div class="modal-actions">
-      <button type="button" class="btn" data-modal-close="audit-modal">{{ tr('common.close') }}</button>
-      <button type="button" class="btn primary" id="audit-refresh-button">{{ tr('common.refresh') }}</button>
-    </div>
-  </div>
-</div>
-
-
 <div class="modal-backdrop" id="user-modal" hidden>
   <div class="modal-card user-modal" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
     <div class="modal-head">

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import io
 import json
 import mimetypes
@@ -14,7 +15,7 @@ from typing import Any
 
 import qrcode
 
-from app.core.audit import write_audit
+from app.core.audit import list_audit_page, write_audit
 from app.core.helper import HelperError, run_helper
 from app.core.settings import WG_INTERFACE
 from app.core.preferences import get_preferences
@@ -32,6 +33,13 @@ SELECTED_INTERFACES: dict[int, str] = {}
 
 BOT_TEXT = {
     "en": {
+        "audit": "🧾 Audit",
+        "audit_title": "🧾 Audit history",
+        "audit_empty": "No audit entries yet.",
+        "audit_older": "➡️",
+        "audit_newer": "⬅️",
+        "audit_footer": "Records are kept for 30 days.",
+        "audit_bad_cursor": "Audit page is unavailable. Open the latest records.",
         "interface": "🧩 Interface",
         "server": "⚙ Server",
         "server_controls": "WireGuard server · {interface}\nChoose an action:",
@@ -93,6 +101,13 @@ BOT_TEXT = {
         "managed_conf": "Client configuration",
     },
     "ru": {
+        "audit": "🧾 Аудит",
+        "audit_title": "🧾 История аудита",
+        "audit_empty": "Записей аудита пока нет.",
+        "audit_older": "➡️",
+        "audit_newer": "⬅️",
+        "audit_footer": "Срок хранения записей — 30 дней.",
+        "audit_bad_cursor": "Страница аудита недоступна. Откройте последние записи.",
         "interface": "🧩 Интерфейс",
         "server": "⚙ Сервер",
         "server_controls": "Сервер WireGuard · {interface}\nВыберите действие:",
@@ -235,7 +250,7 @@ def main_keyboard(lang: str, user_id: int = 0) -> dict[str, Any]:
             ],
             [{"text": tr(lang, "status"), "callback_data": "status"}, {"text": tr(lang, "clients"), "callback_data": "clients"}],
             [{"text": tr(lang, "create"), "callback_data": "create"}, {"text": tr(lang, "delete"), "callback_data": "delete"}],
-            [{"text": tr(lang, "configs"), "callback_data": "configs"}],
+            [{"text": tr(lang, "configs"), "callback_data": "configs"}, {"text": tr(lang, "audit"), "callback_data": "audit:latest"}],
         ]
     }
 
@@ -265,8 +280,10 @@ def back_keyboard(lang: str) -> dict[str, Any]:
     return {"inline_keyboard": [[{"text": tr(lang, "back"), "callback_data": "menu"}]]}
 
 
-def send_message(token: str, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None) -> Any:
+def send_message(token: str, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None, *, parse_mode: str | None = None) -> Any:
     payload: dict[str, Any] = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     return telegram_api_call(token, "sendMessage", payload, timeout=15)
@@ -316,14 +333,18 @@ def edit_or_send(
     text: str,
     reply_markup: dict[str, Any] | None = None,
 ) -> Any:
-    """Prefer updating the current bot screen; fall back to a new message if Telegram refuses the edit."""
-    if message_id > 0:
-        try:
-            return edit_message(token, chat_id, message_id, text, reply_markup)
-        except Exception:
-            # Make sure an obsolete confirmation keyboard cannot be pressed again.
-            clear_inline_keyboard(token, chat_id, message_id)
-    return send_message(token, chat_id, text, reply_markup)
+    """Append bot screens to chat history instead of replacing the previous screen.
+
+    Keeps the earlier status, clients and action results readable and reusable.
+    Only pending confirmation buttons are invalidated after use.
+    """
+    result = send_message(token, chat_id, text, reply_markup)
+    if isinstance(result, dict):
+        for state in PENDING.values():
+            if int(state.get("chat_id") or 0) == chat_id and int(state.get("message_id") or 0) == message_id:
+                state["message_id"] = int(result.get("message_id") or 0)
+                break
+    return result
 
 
 def pending_prompt(state: dict[str, Any]) -> tuple[int, int]:
@@ -585,6 +606,96 @@ def clients_text(lang: str, user_id: int) -> str:
     return "\n".join(lines)
 
 
+# Human-friendly event labels; unknown event types remain readable as identifiers.
+AUDIT_ACTIONS = {
+    "client.created": ("Client created", "Клиент создан"),
+    "client.deleted": ("Client deleted", "Клиент удалён"),
+    "client.updated": ("Client updated", "Клиент изменён"),
+    "client.config_viewed": ("Client configuration opened", "Конфигурация открыта"),
+    "wireguard.client_connected": ("Client connected", "Клиент подключился"),
+    "wireguard.started": ("WireGuard started", "WireGuard запущен"),
+    "wireguard.stopped": ("WireGuard stopped", "WireGuard остановлен"),
+    "wireguard.restarted": ("WireGuard restarted", "WireGuard перезапущен"),
+    "auth.login": ("User signed in", "Вход пользователя"),
+    "auth.login_failed": ("Login failed", "Ошибка входа"),
+    "telegram.action_failed": ("Telegram action failed", "Ошибка команды Telegram"),
+    "telegram.action_denied": ("Telegram action denied", "Действие Telegram запрещено"),
+}
+
+
+AUDIT_ICONS = {
+    "client.created": "➕",
+    "client.deleted": "🗑️",
+    "client.updated": "✏️",
+    "client.config_viewed": "📄",
+    "wireguard.client_connected": "🟢",
+    "wireguard.started": "🟢",
+    "wireguard.stopped": "🔴",
+    "wireguard.restarted": "🔄",
+    "auth.login": "🔓",
+    "auth.login_failed": "⚠️",
+    "telegram.action_failed": "⚠️",
+    "telegram.action_denied": "⛔",
+}
+
+
+def _audit_html(value: Any, max_length: int) -> str:
+    """Escape untrusted audit values before inserting them into Telegram HTML."""
+    clean = " ".join(str(value or "").split())[:max_length]
+    return html.escape(clean, quote=True)
+
+
+def audit_screen(lang: str, page: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Readable, safely escaped Telegram HTML for a read-only audit page."""
+    items = list(page.get("items") or [])[:20]
+    title = tr(lang, "audit_title").removeprefix("🧾 ").strip()
+    heading = f"🧾 <b>{_audit_html(title, 65)}</b>"
+    footer = f"<i>{_audit_html(tr(lang, 'audit_footer'), 120)}</i>"
+    variants = []
+    for item in items:
+        date = time.strftime("%d.%m %H:%M", time.localtime(int(item.get("created_at") or 0)))
+        event = str(item.get("action") or "event")
+        label = AUDIT_ACTIONS.get(event, (event.replace(".", " / "), event.replace(".", " / ")))[0 if lang == "en" else 1]
+        actor = _audit_html(item.get("username") or "system", 40)
+        target = _audit_html(item.get("object"), 56)
+        outcome_raw = " ".join(str(item.get("result") or "").split())
+        routine = {"ok", "created", "deleted", "started", "stopped", "restarted", "shown", "success", "connected", "updated"}
+        outcome = "" if outcome_raw.casefold() in routine else _audit_html(outcome_raw, 36)
+        icon = AUDIT_ICONS.get(event, "▫️")
+        stamp = f"<code>{date}</code>"
+        action = f"{icon} <b>{_audit_html(label, 50)}</b>"
+        detail = (f" · <code>{target}</code>" if target else "") + (f" · <code>{outcome}</code>" if outcome else "")
+        full = f"{stamp} · <b>{actor}</b>\n{action}{detail}"
+        compact = f"{stamp} · <b>{_audit_html(item.get('username') or 'system', 22)}</b>\n{action}"
+        minimal = f"{stamp}\n{icon} <b>{_audit_html(label, 30)}</b>"
+        variants.append((full, compact, minimal))
+
+    if not items:
+        body = _audit_html(tr(lang, "audit_empty"), 140)
+    else:
+        selected = [variants[i][0] for i in range(len(variants))]
+        def render() -> str:
+            return "\n\n".join([heading, *selected, footer])
+        # Keep all 20 records, reducing optional metadata as needed. Never slice HTML tags.
+        for level in (1, 2):
+            for i in range(len(selected) - 1, -1, -1):
+                if len(render()) <= 3900:
+                    break
+                selected[i] = variants[i][level]
+        body = "\n\n".join(selected)
+    text = "\n\n".join([heading, body, footer])
+
+    buttons = []
+    if items:
+        if page.get("has_newer"):
+            buttons.append({"text": tr(lang, "audit_newer"), "callback_data": f"audit:after:{items[0]['id']}"})
+        if page.get("has_older"):
+            buttons.append({"text": tr(lang, "audit_older"), "callback_data": f"audit:before:{items[-1]['id']}"})
+    rows = [buttons] if buttons else []
+    rows.append([{"text": tr(lang, "back"), "callback_data": "menu"}])
+    return text, {"inline_keyboard": rows}
+
+
 def delete_keyboard(lang: str, peers: list[dict[str, Any]]) -> dict[str, Any]:
     rows: list[list[dict[str, str]]] = []
     for p in peers[:40]:
@@ -658,6 +769,15 @@ def handle_message(update: dict[str, Any], settings: dict[str, Any], token: str,
             prompt_chat, prompt_message = pending_prompt(state)
             clear_inline_keyboard(token, prompt_chat or chat_id, prompt_message)
         send_message(token, chat_id, tr(lang, "welcome"), main_keyboard(lang, user_id))
+        return
+
+    if text == "/audit":
+        state = PENDING.pop(user_id, None)
+        if state:
+            prompt_chat, prompt_message = pending_prompt(state)
+            clear_inline_keyboard(token, prompt_chat or chat_id, prompt_message)
+        screen, keyboard = audit_screen(lang, list_audit_page(limit=20))
+        send_message(token, chat_id, screen, keyboard, parse_mode="HTML")
         return
 
     if text == "/cancel":
@@ -849,6 +969,24 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
     iface = selected_interface(user_id)
     answer_callback(token, callback_id)
 
+    if data.startswith("audit:"):
+        PENDING.pop(user_id, None)
+        parts = data.split(":")
+        try:
+            if data == "audit:latest":
+                page_data = list_audit_page(limit=20)
+            elif len(parts) == 3 and parts[1] in {"before", "after"} and parts[2].isdigit() and int(parts[2]) > 0:
+                anchor = int(parts[2])
+                page_data = list_audit_page(**{("before_id" if parts[1] == "before" else "after_id"): anchor}, limit=20)
+            else:
+                raise ValueError("Invalid audit cursor")
+        except (ValueError, OverflowError):
+            send_message(token, chat_id, tr(lang, "audit_bad_cursor"), main_keyboard(lang, user_id))
+            return
+        text, keyboard = audit_screen(lang, page_data)
+        send_message(token, chat_id, text, keyboard, parse_mode="HTML")
+        return
+
     if data == "menu":
         PENDING.pop(user_id, None)
         edit_or_send(token, chat_id, message_id, tr(lang, "welcome"), main_keyboard(lang, user_id))
@@ -907,7 +1045,7 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
 
     if data.startswith("creategroup:"):
         state = PENDING.get(user_id) or {}
-        if state.get("step") != "group":
+        if state.get("step") != "group" or int(state.get("message_id") or 0) != message_id:
             PENDING.pop(user_id, None)
             edit_or_send(token, chat_id, message_id, tr(lang, "cancelled"), main_keyboard(lang, user_id))
             return
@@ -1026,7 +1164,7 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
         state = PENDING.get(user_id) or {}
         peers = current_peers(iface)
         peer = next((p for p in peers if p.get("public_key") == public_key), None)
-        if state.get("step") != "confirm_delete" or str(state.get("public_key") or "") != public_key:
+        if state.get("step") != "confirm_delete" or str(state.get("public_key") or "") != public_key or int(state.get("message_id") or 0) != message_id:
             # A queued second tap after a successful delete is harmless. A stale confirmation
             # after navigation is never allowed to delete a still-existing peer. Return to
             # the parent delete picker instead of unexpectedly jumping to the main menu.
@@ -1102,7 +1240,7 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
 
     if data == "stop_yes":
         state = PENDING.get(user_id) or {}
-        if state.get("step") != "confirm_stop":
+        if state.get("step") != "confirm_stop" or int(state.get("message_id") or 0) != message_id:
             text, keyboard = server_controls_screen(lang, user_id, tr(lang, "cancelled"))
             edit_or_send(token, chat_id, message_id, text, keyboard)
             return
@@ -1124,7 +1262,7 @@ def handle_callback(update: dict[str, Any], settings: dict[str, Any], token: str
 
     if data == "restart_yes":
         state = PENDING.get(user_id) or {}
-        if state.get("step") != "confirm_restart":
+        if state.get("step") != "confirm_restart" or int(state.get("message_id") or 0) != message_id:
             text, keyboard = server_controls_screen(lang, user_id, tr(lang, "cancelled"))
             edit_or_send(token, chat_id, message_id, text, keyboard)
             return

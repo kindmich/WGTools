@@ -992,6 +992,7 @@
   "nodes.hub_endpoint": "HUB",
   "nodes.hub_endpoint_help": "Domena/IP i port Nodes bez http:// lub https://, np. vpn.example.com:51950.",
   "settings.collapse_sidebar": "Zwiń pasek boczny",
+  "settings.expand_sidebar": "Rozwiń panel boczny",
   "settings.https_issue_fields_required": "Podaj domenę/publiczny IP, e-mail Let’s Encrypt i ścieżkę panelu.",
   "settings.https_issue_ok_saved": "Certyfikat gotowy i ustawienia HTTPS zapisane.",
   "settings.https_enable_need_certificate": "Najpierw uzyskaj certyfikat.",

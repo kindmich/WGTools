@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.40.5
+
+- Added an Audit shortcut to the top bar; the audit dialog can now open on any page.
+- Replaced the redundant sidebar branding with a persistent expand/collapse control, synchronized with Settings.
+- Removed the duplicate sidebar update alert while retaining the top-bar update badge.
+- Removed the duplicate native/browser theme tooltip.
+- Telegram bot now appends navigation and action messages to the chat history rather than overwriting them.
+- Added read-only Telegram Audit pages of 20 records with newer/older navigation and a quick `/audit` command.
+- Restricted action confirmations to their own prompt to prevent stale-button replay.
+
 ## v0.40.4
 
 - Added complete German, French, Italian, Spanish and Polish interface translations alongside English and Russian, with English fallback for future keys.

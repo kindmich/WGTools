@@ -15,7 +15,7 @@ class PublicInstallerSmokeTest(unittest.TestCase):
     def test_latest_release_resolves_and_runs_tagged_installer(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
-            src = base / 'WGTools-0.40.4'
+            src = base / 'WGTools-0.40.5'
             installer = src / 'scripts' / 'install.sh'
             installer.parent.mkdir(parents=True)
             # This stub is executed *instead* of the privileged installer.
@@ -23,7 +23,7 @@ class PublicInstallerSmokeTest(unittest.TestCase):
             installer.chmod(0o755)
             archive = base / 'source.tar.gz'
             with tarfile.open(archive, 'w:gz') as f:
-                f.add(src, arcname='WGTools-0.40.4')
+                f.add(src, arcname='WGTools-0.40.5')
 
             fake_bin = base / 'bin'
             fake_bin.mkdir()
@@ -33,9 +33,9 @@ import os, pathlib, shutil, sys
 args=sys.argv[1:]
 url=next(a for a in args if a.startswith("https://"))
 if url.endswith('/releases/latest'):
-    print('https://github.com/KindMich/WGTools/releases/tag/v0.40.4')
+    print('https://github.com/KindMich/WGTools/releases/tag/v0.40.5')
 else:
-    if not url.endswith('/archive/refs/tags/v0.40.4.tar.gz'):
+    if not url.endswith('/archive/refs/tags/v0.40.5.tar.gz'):
         sys.exit('Unexpected download URL: '+url)
     shutil.copyfile(os.environ['INSTALL_SMOKE_ARCHIVE'], args[args.index('-o') + 1])
 ''')
@@ -52,7 +52,7 @@ else:
             completed = subprocess.run(['bash',str(bootstrap)],capture_output=True,text=True,env=env,timeout=15)
             self.assertEqual(completed.returncode,0,completed.stdout+'\n'+completed.stderr)
             self.assertEqual(marker.read_text(),'ok')
-            self.assertIn('Downloading WGTools source: v0.40.4',completed.stdout)
+            self.assertIn('Downloading WGTools source: v0.40.5',completed.stdout)
 
 
 if __name__ == '__main__':
