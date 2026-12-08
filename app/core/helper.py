@@ -54,6 +54,12 @@ ALLOWED_ACTIONS = {
     "https_issue",
     "https_enable",
     "https_disable",
+    "port_forward_list",
+    "port_forward_uplink_ips",
+    "port_forward_create",
+    "port_forward_toggle",
+    "port_forward_delete",
+    "port_forward_reconcile",
 }
 
 
@@ -78,6 +84,8 @@ def run_helper(action: str, payload: dict[str, Any] | None = None, *, interface:
         timeout = 120
     elif action in {"raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete"}:
         timeout = 90
+    elif action.startswith("port_forward_"):
+        timeout = 45
     elif action == "migration_backup_create":
         timeout = 45
     elif action == "migration_restore":

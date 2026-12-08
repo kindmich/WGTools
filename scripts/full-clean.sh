@@ -21,6 +21,7 @@ echo "[1/7] Stopping WGTools and Relay services..."
 for unit in \
   wgtools.service wgtools-telegram.service \
   wgtools-expiry.timer wgtools-expiry.service \
+  wgtools-port-forward.timer wgtools-port-forward.service \
   wgtools-certbot-renew.timer wgtools-certbot-renew.service \
   wg-quick@wgnode0.service
 do
@@ -95,6 +96,8 @@ rm -f \
   /etc/systemd/system/wgtools-telegram.service \
   /etc/systemd/system/wgtools-expiry.service \
   /etc/systemd/system/wgtools-expiry.timer \
+  /etc/systemd/system/wgtools-port-forward.service \
+  /etc/systemd/system/wgtools-port-forward.timer \
   /etc/systemd/system/wgtools-certbot-renew.service \
   /etc/systemd/system/wgtools-certbot-renew.timer \
   /etc/systemd/system/wgtools-relay-agent.service \

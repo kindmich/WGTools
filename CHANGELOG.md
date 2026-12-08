@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.40.6
+
+Adds explicit inbound TCP and UDP port forwarding from a WGTools server with its **own public IPv4 uplink** to a WireGuard client, including routed targets behind a Site-to-Site peer.
+
+
+- Added inbound TCP/UDP port forwarding to WireGuard client addresses and routed Site-to-Site destinations on hosts with their own public IPv4 uplink.
+- Added server UI management, IP/uplink validation, safe peer identity checks and explicit managed iptables DNAT/FORWARD/SNAT chains.
+- Added SQLite-backed persistence and automatic rule reconciliation via systemd timer.
+- Corrected RC7 Site-to-Site destination hint and WireGuard `PersistentKeepalive=off` parser behavior.
+- Real-world TCP HTTP and UDP request/reply forwarding confirmed with 5/5 UDP packets.
+- Made port-forward Audit actions show protocol, public endpoint and WireGuard destination instead of internal rule IDs; the Object column now displays complete routes compactly.
+- Styled port-forward Enabled/Disabled/Client missing states with consistent green/gray/red indicators and added full-route hover hints.
+- 52 automated regression tests pass, including dedicated Audit/UI checks.
+
 ## v0.40.5
 
 - Added an Audit shortcut to the top bar; the audit dialog can now open on any page.

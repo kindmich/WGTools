@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep WGTools-managed port forwards synchronized
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=10s
+Unit=wgtools-port-forward.service
+
+[Install]
+WantedBy=timers.target

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import io
+import ipaddress
 import json
 import os
 import re
@@ -369,6 +370,25 @@ class UpdateAccessRuleRequest(AccessRuleRequest):
 
 class AccessRuleKeyRequest(BaseModel):
     original_command: str = Field(min_length=3, max_length=2048)
+
+
+class PortForwardRequest(BaseModel):
+    uplink: str = Field(min_length=1, max_length=15)
+    public_ip: str = Field(min_length=7, max_length=15)
+    protocol: str = Field(default="tcp", max_length=8)
+    external_port: int = Field(ge=1024, le=65535)
+    peer_ip: str = Field(min_length=7, max_length=15)
+    target_type: str = Field(default='client', max_length=16)
+    target_ip: str = Field(default='', max_length=15)
+    target_port: int = Field(ge=1, le=65535)
+
+
+class PortForwardIdRequest(BaseModel):
+    id: str = Field(min_length=16, max_length=64)
+
+
+class PortForwardToggleRequest(PortForwardIdRequest):
+    enabled: bool
 
 
 class RawConfigRequest(BaseModel):
@@ -1675,6 +1695,147 @@ def api_access_rule_delete(payload: AccessRuleKeyRequest, request: Request):
     try:
         result = run_helper("access_rule_delete", payload.model_dump(), interface=request_interface(request))
         audit_action(request, "access_rule.deleted", object="access rule", result="deleted")
+        return result
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+def _port_forward_selector_peers(snapshot: dict) -> list[dict[str, object]]:
+    """Public labels and ranges for the selected WireGuard interface only.
+
+    For Site-to-Site peers prefer the configured AllowedIPs. The lightweight
+    peer snapshot might not contain enriched client metadata, and no key or
+    client configuration is ever sent to the browser.
+    """
+    import re
+
+    config = snapshot.get("config") or {}
+    peers = (config.get("peers") or snapshot.get("peers") or [])
+    address = (config.get("interface") or {}).get("address") or ""
+    vpn_networks = []
+    for raw in str(address).split(","):
+        try:
+            addr = ipaddress.ip_interface(raw.strip())
+            if addr.version == 4:
+                vpn_networks.append(addr.network)
+        except ValueError:
+            continue
+    output = []
+    for peer in peers:
+        if not isinstance(peer, dict):
+            continue
+        raw_allowed = peer.get("allowed_ips") or []
+        if isinstance(raw_allowed, str):
+            raw_allowed = raw_allowed.split(",")
+        prefixes = []
+        for raw in raw_allowed:
+            try:
+                network = ipaddress.ip_network(str(raw).strip(), strict=False)
+                if network.version == 4:
+                    prefixes.append(network)
+            except (TypeError, ValueError):
+                continue
+        vpn_address = str(peer.get("vpn_address") or "").strip()
+        if not vpn_address:
+            for net in prefixes:
+                if net.prefixlen == 32 and (not vpn_networks or any(net.subnet_of(pool) for pool in vpn_networks)):
+                    vpn_address = str(net)
+                    break
+        try:
+            ip_net = ipaddress.ip_network(vpn_address, strict=False)
+        except (ValueError, TypeError):
+            continue
+        if ip_net.version != 4 or ip_net.prefixlen != 32 or (vpn_networks and not any(
+            ip_net.subnet_of(pool) for pool in vpn_networks
+        )):
+            continue
+        # Derive remote ranges from actual AllowedIPs when snapshot metadata is
+        # missing; skip generic default routes, the local VPN /32 and IPv6.
+        remote = []
+        raw_remote = peer.get("remote_networks") or []
+        if isinstance(raw_remote, str):
+            raw_remote = raw_remote.split(",")
+        for candidate in list(raw_remote) + [str(x) for x in prefixes]:
+            try:
+                net = ipaddress.ip_network(str(candidate).strip(), strict=False)
+                if (net.version != 4 or net.prefixlen == 0 or net == ip_net
+                        or any(net.subnet_of(pool) for pool in vpn_networks)):
+                    continue
+                value = str(net)
+                if value not in remote:
+                    remote.append(value)
+            except (TypeError, ValueError):
+                continue
+        output.append({"name": str(peer.get("name") or "").strip() or str(ip_net),
+                       "vpn_address": str(ip_net), "remote_networks": remote})
+    return output
+
+
+@app.get("/api/server/port-forwards")
+def api_port_forwards(request: Request):
+    try:
+        iface = request_interface(request)
+        result = run_helper("port_forward_list", interface=iface)
+        snapshot = run_helper("snapshot", {"view": "peers"}, interface=iface)
+        result["peers"] = _port_forward_selector_peers(snapshot)
+        return result
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/server/port-forwards/uplink-addresses")
+def api_port_forward_uplink_addresses(request: Request, uplink: str = ''):
+    try:
+        return run_helper("port_forward_uplink_ips", {"uplink": uplink},
+                          interface=request_interface(request))
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+def _port_forward_audit_object(interface: str, rule: dict) -> str:
+    """A full but non-secret port-forward endpoint for the audit log."""
+    public_ip = rule.get("public_ip") or "?"
+    public_port = rule.get("external_port") or "?"
+    target_ip = rule.get("target_ip") or rule.get("peer_ip") or "?"
+    target_port = rule.get("target_port") or "?"
+    protocol = str(rule.get("protocol") or "?").upper()
+    return f"{interface} · {protocol} · {public_ip}:{public_port} → {target_ip}:{target_port}"
+
+
+@app.post("/api/server/port-forwards/create")
+def api_port_forward_create(payload: PortForwardRequest, request: Request):
+    try:
+        iface = request_interface(request)
+        result = run_helper("port_forward_create", payload.model_dump(), interface=iface)
+        audit_action(request, "port_forward.created",
+                     object=_port_forward_audit_object(iface, result["audit_rule"]),
+                     result="created")
+        return result
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/port-forwards/toggle")
+def api_port_forward_toggle(payload: PortForwardToggleRequest, request: Request):
+    try:
+        iface = request_interface(request)
+        result = run_helper("port_forward_toggle", payload.model_dump(), interface=iface)
+        audit_action(request, "port_forward.enabled" if payload.enabled else "port_forward.disabled",
+                     object=_port_forward_audit_object(iface, result["audit_rule"]),
+                     result="updated")
+        return result
+    except HelperError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/server/port-forwards/delete")
+def api_port_forward_delete(payload: PortForwardIdRequest, request: Request):
+    try:
+        iface = request_interface(request)
+        result = run_helper("port_forward_delete", payload.model_dump(), interface=iface)
+        audit_action(request, "port_forward.deleted",
+                     object=_port_forward_audit_object(iface, result["audit_rule"]),
+                     result="deleted")
         return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})

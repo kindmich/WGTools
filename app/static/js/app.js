@@ -375,6 +375,7 @@
     try{sessionStorage.setItem('wgtools.server.tab',activeServerTab);}catch(_){}
     updateServerTabActions();
     if(activeServerTab==='vps')loadVpsList();
+    if(activeServerTab==='routing')loadPortForwards();
     if(activeServerTab==='nodes')loadNodes();
     if(activeServerTab==='trace')window.requestAnimationFrame(()=>renderTraceSlippyMap());
   }
@@ -837,11 +838,134 @@
       $('routing-kv').innerHTML=[[t('server.vpn_network','VPN network'),x.vpn_network],[t('server.policy_table','Policy table'),x.policy_table],[t('server.uplink','Uplink interface'),x.uplink_interface||d.system?.default_uplink],[t('server.gateway','Gateway'),x.gateway||d.system?.default_gateway],[t('server.local_network','Local network'),x.local_network||d.system?.local_network],[t('server.ip_forwarding','IPv4 forwarding'),d.system?.ip_forwarding?t('common.enabled','Enabled'):t('common.disabled','Disabled')]].map(([a,b])=>`<div><dt>${esc(a)}</dt><dd>${esc(b||'—')}</dd></div>`).join('');
       renderRoutes(d);
       renderFirewall(d);
+      if(activeServerTab==='routing')loadPortForwards();
     }
     if(Array.isArray(d.diagnostics)) renderDiagnostics(d.diagnostics);
     updateServerTabActions();
   }
 
+
+
+  // Native VPS port forwards. Separate from wg-quick configuration and VPS Relay.
+  let portForwards=[];
+  let portForwardPeers=[];
+  // Only an example: never auto-select a destination host behind a Site-to-Site peer.
+  function portForwardExampleIp(networks){
+    for(const cidr of networks||[]){
+      const parts=String(cidr).match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
+      if(!parts)continue;
+      const octets=parts.slice(1,5).map(Number),prefix=Number(parts[5]);
+      if(octets.some(x=>x>255)||prefix>32)continue;
+      const ip=(((octets[0]<<24)|(octets[1]<<16)|(octets[2]<<8)|octets[3]))>>>0;
+      const mask=prefix===0?0:(0xffffffff<<(32-prefix))>>>0;
+      const first=(ip&mask)>>>0,last=(first|(~mask>>>0))>>>0;
+      // For ordinary IPv4 subnets, avoid network and broadcast addresses.
+      const low=first+(last-first>=2?1:0),high=last-(last-first>=2?1:0);
+      const example=(low+Math.floor(Math.random()*(high-low+1)))>>>0;
+      return [(example>>>24)&255,(example>>>16)&255,(example>>>8)&255,example&255].join('.');
+    }
+    return '';
+  }
+  function renderPortForwardPeers(){
+    const select=$('pf-peer'),type=$('pf-target-type')?.value||'client';
+    if(!select)return;
+    const isSite=type==='site_to_site',previous=select.value;
+    const matches=portForwardPeers.filter(p=>Boolean((p.remote_networks||[]).length)===isSite);
+    const ipOf=p=>String(p.vpn_address||'').split('/')[0];
+    const help=$('pf-peer-help'),label=$('pf-peer-label');
+    if(label)label.textContent=isSite?t('pf.type_site_to_site','Site-to-Site'):t('pf.client','WireGuard client');
+    const emptyText=isSite?t('pf.no_site_peers','No Site-to-Site peers with routed IPv4 networks on this interface.'):t('pf.no_client_peers','No regular WireGuard clients on this interface.');
+    select.innerHTML='<option value="">'+esc(matches.length?'—':emptyText)+'</option>'+
+      matches.map(p=>`<option value="${esc(ipOf(p))}">${esc(p.name||p.vpn_address)} · ${esc(p.vpn_address)}</option>`).join('');
+    if(matches.some(p=>ipOf(p)===previous))select.value=previous;
+    if(help)help.textContent=matches.length?'':emptyText;
+    const field=$('pf-target-ip-field'),input=$('pf-target-ip'),note=$('pf-target-networks');
+    if(field)field.hidden=!isSite;
+    if(input){input.required=isSite;if(!isSite)input.value='';}
+    const selected=matches.find(p=>ipOf(p)===select.value);
+    if(note)note.textContent=selected?(selected.remote_networks||[]).join(', '):'';
+    // The placeholder is illustrative, not a detected device or a saved destination.
+    if(input)input.placeholder=selected?portForwardExampleIp(selected.remote_networks):'192.168.50.100';
+  }
+  async function loadPortForwards(){
+    if(page!=='server'||!$('pf-body')||!snapshot?.wireguard?.config_exists)return;
+    const uplink=$('pf-uplink');if(uplink&&!uplink.dataset.touched)uplink.value=snapshot.config?.detected?.uplink_interface||snapshot.system?.default_uplink||'';
+    try{
+      const response=await fetch('/api/server/port-forwards',{cache:'no-store'}),data=await response.json();
+      if(!response.ok)throw new Error(data.error||'Unable to load port forwards');
+      portForwardPeers=(data.peers||[]).filter(p=>/^\d{1,3}(\.\d{1,3}){3}\/32$/.test(p.vpn_address||''));
+      renderPortForwardPeers();
+      portForwards=data.items||[];renderPortForwards();
+      operationStatus('pf-status','');
+    }catch(e){
+      portForwardPeers=[];renderPortForwardPeers();
+      operationStatus('pf-status',e.message,'error');
+    }
+  }
+  function renderPortForwards(){
+    const body=$('pf-body');if(!body)return;
+    if(!portForwards.length){body.innerHTML=`<tr><td class="empty" colspan="4">${esc(t('pf.empty','No port forwards configured'))}</td></tr>`;return;}
+    body.innerHTML=portForwards.map(item=>{
+      const destination=`${item.target_ip||item.peer_ip}:${item.target_port}`;
+      const via=item.target_type==='site_to_site'?`<div class="subtle">${esc(t('pf.type_site_to_site','Site-to-Site'))} · ${esc(item.peer_ip)}</div>`:'';
+      const available=Boolean(item.valid_peer);
+      const status=!item.enabled?t('pf.disabled','Disabled'):available?t('pf.enabled','Enabled'):t('pf.orphan','Client missing');
+      const stateClass=!item.enabled?'disabled':available?'enabled':'missing';
+      const fullRoute=`${item.protocol.toUpperCase()} · ${item.public_ip}:${item.external_port} → ${destination} (${item.uplink}, ${item.target_type==='site_to_site'?'Site-to-Site':'client'})`;
+      return `<tr><td class="mono" title="${esc(fullRoute)}">${esc(item.public_ip)}:${item.external_port}<div class="subtle">${esc(item.protocol.toUpperCase())} · ${esc(item.uplink)}</div></td><td class="mono" title="${esc(fullRoute)}">${esc(destination)}${via}</td><td><span class="tag pf-state-tag pf-state-${stateClass}">${esc(status)}</span></td><td><div class="action-row"><button class="btn small" data-pf-id="${esc(item.id)}" data-pf-toggle="${item.enabled?'0':'1'}">${esc(item.enabled?t('pf.disable','Disable'):t('pf.enable','Enable'))}</button><button class="btn small danger" data-pf-delete="${esc(item.id)}">${esc(t('common.delete','Delete'))}</button></div></td></tr>`;
+    }).join('');
+  }
+  async function pfAction(url,payload,message){
+    operationStatus('pf-status',t('common.loading','Working…'),'working');
+    try{
+      const response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),data=await response.json();
+      if(!response.ok)throw new Error(data.error||'Port forwarding failed');
+      operationStatus('pf-status',message,'success');await loadPortForwards();
+    }catch(e){operationStatus('pf-status',e.message,'error');}
+  }
+  function bindPortForwards(){
+    if(page!=='server')return;
+    $('pf-uplink')?.addEventListener('input',event=>{event.target.dataset.touched='1';});
+    $('pf-detect-ip')?.addEventListener('click',async()=>{
+      const uplink=$('pf-uplink').value.trim(),button=$('pf-detect-ip'),picker=$('pf-public-ip-picker');
+      button.disabled=true;
+      if(picker)picker.hidden=true;
+      try{
+        const response=await fetch(`/api/server/port-forwards/uplink-addresses?uplink=${encodeURIComponent(uplink)}`,{cache:'no-store'});
+        const data=await response.json();
+        if(!response.ok)throw new Error(data.error||t('pf.ip_detection_error','Unable to detect public IPv4'));
+        const ips=data.addresses||[];
+        if(!ips.length){operationStatus('pf-status',t('pf.no_public_ip','No public IPv4 is assigned to this interface.'),'error');return;}
+        if(ips.length===1){$('pf-public-ip').value=ips[0];operationStatus('pf-status','');return;}
+        if(picker){
+          picker.innerHTML=`<option value="">${esc(t('pf.choose_ip','Select a public IPv4 address'))}</option>`+
+            ips.map(ip=>`<option value="${esc(ip)}">${esc(ip)}</option>`).join('');
+          picker.hidden=false;picker.focus();
+        }
+      }catch(e){operationStatus('pf-status',e.message,'error');}
+      finally{button.disabled=false;}
+    });
+    $('pf-public-ip-picker')?.addEventListener('change',event=>{
+      if(event.target.value){$('pf-public-ip').value=event.target.value;event.target.hidden=true;operationStatus('pf-status','');}
+    });
+    $('pf-target-type')?.addEventListener('change',()=>{if($('pf-target-ip'))$('pf-target-ip').value='';renderPortForwardPeers();});
+    $('pf-peer')?.addEventListener('change',()=>{if($('pf-target-ip'))$('pf-target-ip').value='';renderPortForwardPeers();});
+    $('port-forward-form')?.addEventListener('submit',event=>{
+      event.preventDefault();const peer=$('pf-peer').value,port=Number($('pf-external').value),target=Number($('pf-target').value);
+      if(!peer)return;
+      const targetType=$('pf-target-type').value;
+      const destination=targetType==='site_to_site'?$('pf-target-ip').value.trim():peer;
+      const payload={uplink:$('pf-uplink').value.trim(),public_ip:$('pf-public-ip').value.trim(),protocol:$('pf-protocol').value,external_port:port,peer_ip:peer,target_type:targetType,target_ip:destination,target_port:target};
+      const prompt=t('pf.confirm','Publish {public}:{port} to {peer}:{target}? Anyone on the Internet may reach this service.').replace('{public}',payload.public_ip).replace('{port}',port).replace('{peer}',destination).replace('{target}',target);
+      if(!confirm(prompt))return;
+      pfAction('/api/server/port-forwards/create',payload,t('pf.saved','Rule applied.'));
+    });
+    $('pf-body')?.addEventListener('click',event=>{
+      const del=event.target.closest('[data-pf-delete]'),toggle=event.target.closest('[data-pf-toggle]');
+      if(del){if(confirm(t('pf.delete_confirm','Remove this public port forward?')))pfAction('/api/server/port-forwards/delete',{id:del.dataset.pfDelete},t('pf.deleted','Rule removed.'));}
+      if(toggle){pfAction('/api/server/port-forwards/toggle',{id:toggle.dataset.pfId,enabled:toggle.dataset.pfToggle==='1'},t('pf.saved','Rule applied.'));}
+    });
+  }
 
   function routeTypeText(category){
     if(category==='server')return t('server.route_managed_server','Server setting');
@@ -2038,6 +2162,19 @@
     if(clear)clear.hidden=!String($('audit-quick-search')?.value||'').length;
   }
 
+  function renderAuditObject(item){
+    const value=String(item.object||'—');
+    // New records have stable, complete routing metadata. Show them on three
+    // compact lines so the audit's fixed-width table does not grow sideways.
+    if(String(item.action||'').startsWith('port_forward.')){
+      const parts=value.match(/^(\S+) · (TCP|UDP|BOTH) · (\d{1,3}(?:\.\d{1,3}){3}:\d+) → (\d{1,3}(?:\.\d{1,3}){3}:\d+)$/);
+      if(parts){
+        return `<span class="audit-pf-object" title="${esc(value)}"><span class="audit-pf-heading">${esc(parts[1])} · ${esc(parts[2])}</span><span class="audit-pf-endpoint">${esc(parts[3])}</span><span class="audit-pf-endpoint">→ ${esc(parts[4])}</span></span>`;
+      }
+    }
+    return `<span title="${esc(value)}">${esc(value)}</span>`;
+  }
+
   function renderAudit(){
     const body=$('audit-table-body'); if(!body)return;
     const query=String($('audit-quick-search')?.value||'').trim().toLocaleLowerCase();
@@ -2051,7 +2188,7 @@
     body.innerHTML=items.map(item=>{
       const tone=auditTone(item);
       const rawUsername=item.username||'system', username=compactAuditUsername(rawUsername), userClass=rawUsername==='system'?'system':'user';
-      return `<tr class="audit-row audit-tone-${tone}"><td>${esc(formatDate(item.created_at))}</td><td><span class="audit-user-badge audit-user-${userClass}" title="${esc(rawUsername)}">${esc(username)}</span></td><td><span class="audit-action-badge">${esc(auditActionLabel(item.action))}</span></td><td>${esc(item.object||'—')}</td><td><span class="audit-result-badge">${esc(auditResultLabel(item.result))}</span></td></tr>`;
+      return `<tr class="audit-row audit-tone-${tone}"><td>${esc(formatDate(item.created_at))}</td><td><span class="audit-user-badge audit-user-${userClass}" title="${esc(rawUsername)}">${esc(username)}</span></td><td><span class="audit-action-badge">${esc(auditActionLabel(item.action))}</span></td><td>${renderAuditObject(item)}</td><td><span class="audit-result-badge">${esc(auditResultLabel(item.result))}</span></td></tr>`;
     }).join('');
   }
 
@@ -2887,7 +3024,7 @@
   }
 
   async function boot(){
-    setTheme(localStorage.getItem('wgtools.theme')||'dark'); initSettings(); initSidebar(); bindDelayedTooltips(); bindHelp(); bindInterfaceSwitcher(); bindInterfaceManager(); bindServerTabs(); bindSettingsTabs(); bindNodes(); bindVps(); bindAppSettings(); bindUpdates(); bindMigrationBackup(); bindTelegramSettings(); bindMailSettings(); bindHttpsSettings(); bindWireGuardControls(); bindProvisioning(); bindServerEditor(); bindServerRules(); bindClientManagement(); bindRawConfigEditor(); bindUserManagement(); bindAudit();
+    setTheme(localStorage.getItem('wgtools.theme')||'dark'); initSettings(); initSidebar(); bindDelayedTooltips(); bindHelp(); bindInterfaceSwitcher(); bindInterfaceManager(); bindServerTabs(); bindSettingsTabs(); bindNodes(); bindVps(); bindAppSettings(); bindUpdates(); bindMigrationBackup(); bindTelegramSettings(); bindMailSettings(); bindHttpsSettings(); bindWireGuardControls(); bindProvisioning(); bindServerEditor(); bindServerRules(); bindPortForwards(); bindClientManagement(); bindRawConfigEditor(); bindUserManagement(); bindAudit();
     restoreUpdateNotice();
     $('refresh-button')?.addEventListener('click',()=>fetchSnapshot(true));
     $('traffic-reset-button')?.addEventListener('click',resetTraffic);

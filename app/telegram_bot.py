@@ -608,6 +608,10 @@ def clients_text(lang: str, user_id: int) -> str:
 
 # Human-friendly event labels; unknown event types remain readable as identifiers.
 AUDIT_ACTIONS = {
+    "port_forward.created": ("Port forward created", "Создан проброс порта"),
+    "port_forward.enabled": ("Port forward enabled", "Проброс порта включён"),
+    "port_forward.disabled": ("Port forward disabled", "Проброс порта выключен"),
+    "port_forward.deleted": ("Port forward deleted", "Проброс порта удалён"),
     "client.created": ("Client created", "Клиент создан"),
     "client.deleted": ("Client deleted", "Клиент удалён"),
     "client.updated": ("Client updated", "Клиент изменён"),
@@ -624,6 +628,10 @@ AUDIT_ACTIONS = {
 
 
 AUDIT_ICONS = {
+    "port_forward.created": "🔀",
+    "port_forward.enabled": "✅",
+    "port_forward.disabled": "⏸️",
+    "port_forward.deleted": "🗑️",
     "client.created": "➕",
     "client.deleted": "🗑️",
     "client.updated": "✏️",

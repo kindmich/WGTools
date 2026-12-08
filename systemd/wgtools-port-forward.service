@@ -1,0 +1,8 @@
+[Unit]
+Description=WGTools managed IPv4 port forward reconciliation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/wgtools-helper port_forward_reconcile wg0

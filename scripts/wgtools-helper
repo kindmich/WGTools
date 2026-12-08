@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-ALLOWED_ACTIONS = {"snapshot", "interfaces_list", "interface_meta_set", "interface_delete", "metrics_sample", "metrics_history", "diagnostics", "network_trace", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "rotate_client_credentials", "expire_clients", "client_config", "group_create", "group_update", "group_delete", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore", "update_check", "update_notice", "update_status", "update_schedule", "update_apply", "traffic_reset", "https_status", "https_ports", "https_issue", "https_enable", "https_disable", "https_switch_commit"}
+ALLOWED_ACTIONS = {"snapshot", "interfaces_list", "interface_meta_set", "interface_delete", "metrics_sample", "metrics_history", "diagnostics", "network_trace", "wireguard_start", "wireguard_stop", "wireguard_restart", "install_wireguard", "create_server", "create_client", "update_client", "delete_client", "rotate_client_credentials", "expire_clients", "client_config", "group_create", "group_update", "group_delete", "raw_config_get", "raw_config_apply", "server_settings_apply", "route_create", "route_update", "route_delete", "access_rule_create", "access_rule_update", "access_rule_delete", "migration_backup_create", "migration_restore", "update_check", "update_notice", "update_status", "update_schedule", "update_apply", "traffic_reset", "https_status", "https_ports", "https_issue", "https_enable", "https_disable", "https_switch_commit", "port_forward_list", "port_forward_uplink_ips", "port_forward_create", "port_forward_toggle", "port_forward_delete", "port_forward_reconcile"}
 ALLOWED_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 INTERNAL_INTERFACE_PREFIXES = ("wgrly", "wgnode")
 LOCK_PATH = Path("/run/wgtools.lock")
@@ -1186,7 +1186,7 @@ def wg_dump(iface: str) -> dict[str, Any]:
             "latest_handshake": int(cols[4] or 0),
             "rx_bytes": int(cols[5] or 0),
             "tx_bytes": int(cols[6] or 0),
-            "persistent_keepalive_runtime": int(cols[7] or 0),
+            "persistent_keepalive_runtime": int(cols[7]) if cols[7].isdigit() else 0,
         }
     return {"running": True, "listen_port": listen_port, "public_key": public_key, "peers": peers}
 
@@ -5518,6 +5518,8 @@ def _validate_update_source(source_root: Path, expected_version: str) -> None:
         "scripts/uninstall.sh",
         "scripts/wgtools-helper",
         "systemd/wgtools.service",
+        "systemd/wgtools-port-forward.service",
+        "systemd/wgtools-port-forward.timer",
         "systemd/wgtools-telegram.service",
         "systemd/wgtools-certbot-renew.service",
         "systemd/wgtools-certbot-renew.timer",
@@ -5562,6 +5564,8 @@ def _create_app_rollback_archive(current_version: str) -> Path:
             (SYSTEMD_DIR / "wgtools-telegram.service", "etc/systemd/system/wgtools-telegram.service"),
             (SYSTEMD_DIR / "wgtools-certbot-renew.service", "etc/systemd/system/wgtools-certbot-renew.service"),
             (SYSTEMD_DIR / "wgtools-certbot-renew.timer", "etc/systemd/system/wgtools-certbot-renew.timer"),
+            (SYSTEMD_DIR / "wgtools-port-forward.service", "etc/systemd/system/wgtools-port-forward.service"),
+            (SYSTEMD_DIR / "wgtools-port-forward.timer", "etc/systemd/system/wgtools-port-forward.timer"),
         ]
         for source, arcname in files:
             if source.exists():
@@ -5585,6 +5589,7 @@ def _restore_app_rollback_archive(archive: Path) -> None:
         systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
         run([systemctl, "stop", "wgtools.service"], timeout=30)
         run([systemctl, "stop", "wgtools-telegram.service"], timeout=30)
+        run([systemctl, "stop", "wgtools-port-forward.timer"], timeout=15)
         restored_app = restore_root / "opt/wgtools"
         if not restored_app.is_dir():
             raise RuntimeError("Rollback archive does not contain the previous application")
@@ -5607,13 +5612,30 @@ def _restore_app_rollback_archive(archive: Path) -> None:
             (restore_root / "etc/systemd/system/wgtools-telegram.service", SYSTEMD_DIR / "wgtools-telegram.service", 0o644),
             (restore_root / "etc/systemd/system/wgtools-certbot-renew.service", SYSTEMD_DIR / "wgtools-certbot-renew.service", 0o644),
             (restore_root / "etc/systemd/system/wgtools-certbot-renew.timer", SYSTEMD_DIR / "wgtools-certbot-renew.timer", 0o644),
+            (restore_root / "etc/systemd/system/wgtools-port-forward.service", SYSTEMD_DIR / "wgtools-port-forward.service", 0o644),
+            (restore_root / "etc/systemd/system/wgtools-port-forward.timer", SYSTEMD_DIR / "wgtools-port-forward.timer", 0o644),
         ]
         for source, destination, mode in replacements:
             if source.exists():
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, destination)
                 destination.chmod(mode)
+        # Rolling back to a version without the port-forward subsystem must
+        # remove its timer and any public holes rather than leave stale rules.
+        if not (restore_root / "etc/systemd/system/wgtools-port-forward.timer").exists():
+            for table, parent, chain in (("nat", "PREROUTING", "WGTOOLS-PF-DNAT"),
+                                         ("filter", "FORWARD", "WGTOOLS-PF-FWD"),
+                                         ("nat", "POSTROUTING", "WGTOOLS-PF-SNAT")):
+                while run(["iptables", "-w", "-t", table, "-C", parent, "-j", chain])[0] == 0:
+                    if run(["iptables", "-w", "-t", table, "-D", parent, "-j", chain])[0] != 0:
+                        break
+                run(["iptables", "-w", "-t", table, "-F", chain])
+                run(["iptables", "-w", "-t", table, "-X", chain])
+            (SYSTEMD_DIR / "wgtools-port-forward.timer").unlink(missing_ok=True)
+            (SYSTEMD_DIR / "wgtools-port-forward.service").unlink(missing_ok=True)
         run([systemctl, "daemon-reload"], timeout=30)
+        if (SYSTEMD_DIR / "wgtools-port-forward.timer").exists():
+            run([systemctl, "enable", "--now", "wgtools-port-forward.timer"], timeout=20)
         if _https_enabled_from_env() and (SYSTEMD_DIR / "wgtools-certbot-renew.timer").exists():
             run([systemctl, "enable", "--now", HTTPS_RENEW_TIMER], timeout=20)
         rc, out, err = run([systemctl, "restart", "wgtools.service"], timeout=45)
@@ -6502,7 +6524,16 @@ def main() -> int:
         return 2
 
     try:
-        if action == "snapshot":
+        if action.startswith("port_forward_"):
+            # Import from the installed application, not a writable work directory.
+            sys.path.insert(0, str(APP_DIR))
+            from app.core.port_forward import manage
+            payload = read_json_stdin() if action not in ("port_forward_list", "port_forward_reconcile") else {}
+            if action == "port_forward_list":
+                result = manage(action, iface, payload)
+            else:
+                result = locked_call(lambda: manage(action, iface, payload))
+        elif action == "snapshot":
             payload = read_json_stdin()
             result = build_snapshot(iface, str(payload.get("view") or "full"))
         elif action == "interfaces_list":

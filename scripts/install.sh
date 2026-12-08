@@ -95,18 +95,22 @@ cp "$APP_DIR/systemd/wgtools.service" /etc/systemd/system/wgtools.service
 cp "$APP_DIR/systemd/wgtools-telegram.service" /etc/systemd/system/wgtools-telegram.service
 cp "$APP_DIR/systemd/wgtools-expiry.service" /etc/systemd/system/wgtools-expiry.service
 cp "$APP_DIR/systemd/wgtools-expiry.timer" /etc/systemd/system/wgtools-expiry.timer
+cp "$APP_DIR/systemd/wgtools-port-forward.service" /etc/systemd/system/wgtools-port-forward.service
+cp "$APP_DIR/systemd/wgtools-port-forward.timer" /etc/systemd/system/wgtools-port-forward.timer
 cp "$APP_DIR/systemd/wgtools-certbot-renew.service" /etc/systemd/system/wgtools-certbot-renew.service
 cp "$APP_DIR/systemd/wgtools-certbot-renew.timer" /etc/systemd/system/wgtools-certbot-renew.timer
 systemctl daemon-reload
 systemctl enable wgtools.service >/dev/null
 systemctl enable wgtools-telegram.service >/dev/null
 systemctl enable wgtools-expiry.timer >/dev/null
+systemctl enable wgtools-port-forward.timer >/dev/null
 if [[ -r /etc/wgtools/https.env ]] && grep -q '^WGTOOLS_HTTPS_ENABLED=1$' /etc/wgtools/https.env; then
   systemctl enable wgtools-certbot-renew.timer >/dev/null
   systemctl restart wgtools-certbot-renew.timer
 fi
 systemctl restart wgtools.service
 systemctl restart wgtools-expiry.timer
+systemctl restart wgtools-port-forward.timer
 
 echo "[6/8] Waiting for web service..."
 READY=0

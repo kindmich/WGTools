@@ -79,6 +79,12 @@ The installer and VPS Relay preflight expect the normal Debian/Ubuntu networking
 - Start, restart and stop the selected WireGuard interface.
 - Internal Relay transport interfaces (`wgrly*`) are intentionally hidden from normal interface management.
 
+### Inbound IPv4 port forwarding (v0.40.6)
+
+- Forward external TCP/UDP ports on a WGTools server's **own public IPv4 uplink** to a selected WireGuard client or routed Site-to-Site destination from **Server → Routing and Firewall → Port Forwarding**.
+- Uses isolated `WGTOOLS-PF-*` iptables chains with SQLite persistence and periodic reconciliation; creating or toggling a rule does not restart WireGuard.
+- Not available on a VPS Relay-only setup; local host services and private/non-assigned public addresses cannot be overridden. Only expose trusted services, and keep the web panel behind HTTPS or a private access path.
+
 ### Routing, NAT and firewall
 
 - IPv4 forwarding and NAT/MASQUERADE management.

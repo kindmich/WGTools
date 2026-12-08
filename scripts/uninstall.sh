@@ -5,9 +5,23 @@ if [[ ${EUID} -ne 0 ]]; then echo "Run as root" >&2; exit 1; fi
 systemctl disable --now wgtools-certbot-renew.timer 2>/dev/null || true
 systemctl disable --now wgtools-certbot-renew.service 2>/dev/null || true
 systemctl disable --now wgtools-expiry.timer 2>/dev/null || true
+systemctl disable --now wgtools-port-forward.timer 2>/dev/null || true
+systemctl stop wgtools-port-forward.service 2>/dev/null || true
 systemctl disable --now wgtools-expiry.service 2>/dev/null || true
 systemctl disable --now wgtools-telegram.service 2>/dev/null || true
 systemctl disable --now wgtools.service 2>/dev/null || true
+
+# Remove ONLY WGTools port-forward chains, preserving all other WireGuard rules.
+if command -v iptables >/dev/null 2>&1; then
+  for spec in 'nat PREROUTING WGTOOLS-PF-DNAT' 'filter FORWARD WGTOOLS-PF-FWD' 'nat POSTROUTING WGTOOLS-PF-SNAT'; do
+    read -r table parent chain <<< "$spec"
+    while iptables -w -t "$table" -C "$parent" -j "$chain" >/dev/null 2>&1; do
+      iptables -w -t "$table" -D "$parent" -j "$chain" || break
+    done
+    iptables -w -t "$table" -F "$chain" >/dev/null 2>&1 || true
+    iptables -w -t "$table" -X "$chain" >/dev/null 2>&1 || true
+  done
+fi
 
 # The Nodes tunnel is an internal WGTools transport, not a user WireGuard server.
 systemctl disable --now wg-quick@wgnode0.service 2>/dev/null || true
@@ -28,6 +42,8 @@ rm -f \
   /etc/systemd/system/wgtools-telegram.service \
   /etc/systemd/system/wgtools-expiry.service \
   /etc/systemd/system/wgtools-expiry.timer \
+  /etc/systemd/system/wgtools-port-forward.service \
+  /etc/systemd/system/wgtools-port-forward.timer \
   /etc/systemd/system/wgtools-certbot-renew.service \
   /etc/systemd/system/wgtools-certbot-renew.timer \
   /etc/sudoers.d/wgtools \
