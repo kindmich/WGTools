@@ -14,13 +14,6 @@ WGTools supports **Debian and Ubuntu** hosts using `apt` and `systemd`.
 
 The installer and VPS Relay preflight expect the normal Debian/Ubuntu networking toolchain (`iproute2`, `iptables`, `wg`/`wg-quick`, Python 3 and systemd). WireGuard itself can be installed from the WGTools Server page on a clean host.
 
-## Screenshots
-
-<details>
-<summary><strong>Show WGTools screenshots</strong></summary>
-
-<br>
-
 ## Quick install
 
 If you are already logged in as `root` (common on VPS and minimal Debian installations), run:
@@ -37,24 +30,24 @@ If you are logged in as a regular user with sudo privileges, run:
 curl -fsSL https://raw.githubusercontent.com/kindmich/WGTools/main/install.sh | sudo bash
 ```
 
-
 The bootstrap installer resolves the latest stable published GitHub Release, downloads that exact source tree and runs [`scripts/install.sh`](scripts/install.sh). It does not silently install an unpublished `main` snapshot.
 
 Open the printed URL (normally `http://SERVER-IP:8341`) and create the first WGTools account.
 
 WireGuard is intentionally not installed silently by the bootstrap installer. On a clean server, use **Server → Install WireGuard**.
 
+## Screenshots
+
+![WGTools WireGuard dashboard and interface selector](docs/screenshots/dashboard-interface-selector.png)
+
+<details>
+<summary><strong>Show more WGTools screenshots</strong></summary>
+
 ### Getting started
 
 #### First-user setup
 
 ![WGTools WireGuard web UI first-user setup](docs/screenshots/first-user-setup.png)
-
-### Dashboard and monitoring
-
-#### Dashboard with multiple WireGuard interfaces
-
-![WGTools WireGuard dashboard and interface selector](docs/screenshots/dashboard-interface-selector.png)
 
 ### Server management
 
