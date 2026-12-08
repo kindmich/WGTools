@@ -21,6 +21,29 @@ The installer and VPS Relay preflight expect the normal Debian/Ubuntu networking
 
 <br>
 
+## Quick install
+
+If you are already logged in as `root` (common on VPS and minimal Debian installations), run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kindmich/WGTools/main/install.sh | bash
+```
+
+No `sudo` package is required when running as root.
+
+If you are logged in as a regular user with sudo privileges, run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kindmich/WGTools/main/install.sh | sudo bash
+```
+
+
+The bootstrap installer resolves the latest stable published GitHub Release, downloads that exact source tree and runs [`scripts/install.sh`](scripts/install.sh). It does not silently install an unpublished `main` snapshot.
+
+Open the printed URL (normally `http://SERVER-IP:8341`) and create the first WGTools account.
+
+WireGuard is intentionally not installed silently by the bootstrap installer. On a clean server, use **Server → Install WireGuard**.
+
 ### Getting started
 
 #### First-user setup
@@ -236,9 +259,20 @@ Installation of an update is always **opt-in**. WGTools never silently upgrades 
 
 ## Quick install
 
+If you are already logged in as `root` (common on VPS and minimal Debian installations), run:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KindMich/WGTools/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/kindmich/WGTools/main/install.sh | bash
 ```
+
+No `sudo` package is required when running as root.
+
+If you are logged in as a regular user with sudo privileges, run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kindmich/WGTools/main/install.sh | sudo bash
+```
+
 
 The bootstrap installer resolves the latest stable published GitHub Release, downloads that exact source tree and runs [`scripts/install.sh`](scripts/install.sh). It does not silently install an unpublished `main` snapshot.
 
