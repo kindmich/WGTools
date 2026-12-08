@@ -14,24 +14,40 @@ WGTools поддерживает **Debian и Ubuntu** с `apt` и `systemd`.
 
 Установщик и проверка VPS Relay рассчитывают на стандартный стек Debian/Ubuntu: `iproute2`, `iptables`, `wg`/`wg-quick`, Python 3 и systemd. На чистой машине WireGuard можно установить прямо со страницы **Сервер**.
 
+## Быстрая установка
+
+Если вы уже вошли в систему под пользователем `root` (обычно на VPS и при минимальной установке Debian), выполните:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kindmich/WGTools/main/install.sh | bash
+```
+
+При работе под `root` устанавливать пакет `sudo` не требуется.
+
+Если вы вошли под обычным пользователем с правами sudo, выполните:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kindmich/WGTools/main/install.sh | sudo bash
+```
+
+Bootstrap сначала определяет последний стабильный опубликованный GitHub Release, скачивает исходники именно этого релиза и запускает [`scripts/install.sh`](scripts/install.sh). Неопубликованный `main` сам по себе не устанавливается.
+
+Откройте показанный установщиком адрес (обычно `http://IP-СЕРВЕРА:8341`) и создайте первого пользователя.
+
+WireGuard специально не ставится молча bootstrap-скриптом. На чистом сервере используйте **Сервер → Установить WireGuard**.
+
 ## Скриншоты
 
-<details>
-<summary><strong>Показать скриншоты WGTools</strong></summary>
+![Главная WGTools и переключатель WireGuard-интерфейсов](docs/screenshots/dashboard-interface-selector.png)
 
-<br>
+<details>
+<summary><strong>Показать остальные скриншоты WGTools</strong></summary>
 
 ### Первый запуск
 
 #### Создание первого пользователя
 
 ![Первичная настройка пользователя в веб-панели WireGuard WGTools](docs/screenshots/first-user-setup.png)
-
-### Главная и мониторинг
-
-#### Главная с несколькими WireGuard-интерфейсами
-
-![Главная WGTools и переключатель WireGuard-интерфейсов](docs/screenshots/dashboard-interface-selector.png)
 
 ### Управление сервером
 
@@ -235,8 +251,18 @@ WGTools периодически проверяет metadata последнег�
 
 ## Быстрая установка
 
+Если вы уже вошли в систему под пользователем `root` (обычно на VPS и при минимальной установке Debian), выполните:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KindMich/WGTools/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/kindmich/WGTools/main/install.sh | bash
+```
+
+При работе под `root` устанавливать пакет `sudo` не требуется.
+
+Если вы вошли под обычным пользователем с правами sudo, выполните:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kindmich/WGTools/main/install.sh | sudo bash
 ```
 
 Bootstrap сначала определяет последний стабильный опубликованный GitHub Release, скачивает исходники именно этого релиза и запускает [`scripts/install.sh`](scripts/install.sh). Неопубликованный `main` сам по себе не устанавливается.
