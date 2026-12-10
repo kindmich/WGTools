@@ -101,7 +101,6 @@ cp "$APP_DIR/systemd/wgtools-certbot-renew.service" /etc/systemd/system/wgtools-
 cp "$APP_DIR/systemd/wgtools-certbot-renew.timer" /etc/systemd/system/wgtools-certbot-renew.timer
 systemctl daemon-reload
 systemctl enable wgtools.service >/dev/null
-systemctl enable wgtools-telegram.service >/dev/null
 systemctl enable wgtools-expiry.timer >/dev/null
 systemctl enable wgtools-port-forward.timer >/dev/null
 if [[ -r /etc/wgtools/https.env ]] && grep -q '^WGTOOLS_HTTPS_ENABLED=1$' /etc/wgtools/https.env; then
@@ -142,15 +141,8 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-echo "[7/8] Starting integrated Telegram bot service..."
-systemctl restart wgtools-telegram.service
-sleep 1
-if ! systemctl is-active --quiet wgtools-telegram.service; then
-  echo "WGTools Telegram service did not start. Recent log:" >&2
-  journalctl -u wgtools-telegram.service -n 40 --no-pager >&2 || true
-  exit 1
-fi
-echo "Telegram service OK (it stays idle until a BotFather token is enabled in Settings)."
+echo "[7/8] Reconciling optional Telegram service..."
+(cd "$APP_DIR" && WGTOOLS_DATABASE="${WGTOOLS_DATABASE:-/var/lib/wgtools/wgtools.db}" "$APP_DIR/.venv/bin/python" -m app.core.telegram_lifecycle)
 
 echo "[8/8] Running helper self-test..."
 printf '%s\n' '{"view":"server"}' | timeout --foreground 20s /usr/local/libexec/wgtools-helper snapshot "$WG_INTERFACE" >/tmp/wgtools-selftest.json

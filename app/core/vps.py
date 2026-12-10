@@ -48,7 +48,7 @@ def _ensure_columns(conn: sqlite3.Connection, table: str, definitions: dict[str,
 
 
 def init_vps_database() -> None:
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS vps_relays (
@@ -101,7 +101,7 @@ def init_vps_database() -> None:
 
 def controller_id() -> str:
     init_vps_database()
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         row = conn.execute("SELECT id FROM vps_controller_identity ORDER BY created_at LIMIT 1").fetchone()
         if row:
             return str(row["id"])
@@ -111,9 +111,19 @@ def controller_id() -> str:
 
 
 def list_vps() -> list[dict[str, Any]]:
-    init_vps_database()
-    with _connect_db() as conn:
-        rows = conn.execute(f"SELECT {PUBLIC_COLUMNS} FROM vps_relays WHERE status!='detached' ORDER BY created_at,id").fetchall()
+    def read():
+        conn = _connect_db()
+        try:
+            return conn.execute(f"SELECT {PUBLIC_COLUMNS} FROM vps_relays WHERE status!='detached' ORDER BY created_at,id").fetchall()
+        finally:
+            conn.close()
+    try:
+        rows = read()
+    except sqlite3.OperationalError as exc:
+        if not any(marker in str(exc) for marker in ("no such table", "no such column")):
+            raise
+        init_vps_database()
+        rows = read()
     return [dict(row) for row in rows]
 
 
@@ -122,7 +132,7 @@ def get_vps(vps_id: str, *, include_secrets: bool = False) -> dict[str, Any] | N
     columns = PUBLIC_COLUMNS
     if include_secrets:
         columns += ",control_token,home_transport_private_key,relay_transport_public_key"
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         row = conn.execute(f"SELECT {columns} FROM vps_relays WHERE id=?", (vps_id,)).fetchone()
     return dict(row) if row else None
 
@@ -142,7 +152,7 @@ def save_vps_candidate(payload: dict[str, Any], preflight: dict[str, Any]) -> di
     transport_port = int(preflight.get("transport_port") or payload.get("transport_port") or 51900)
     if not name:
         raise ValueError("VPS name is required")
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         existing = conn.execute("SELECT created_at,status FROM vps_relays WHERE id=?", (vps_id,)).fetchone()
         created_at = int(existing["created_at"]) if existing else now
         current_status = str(existing["status"]) if existing else "candidate"
@@ -176,7 +186,7 @@ def save_vps_candidate(payload: dict[str, Any], preflight: dict[str, Any]) -> di
 
 def delete_vps_candidate(vps_id: str) -> None:
     init_vps_database()
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         row = conn.execute("SELECT status FROM vps_relays WHERE id=?", (vps_id,)).fetchone()
         if not row:
             raise ValueError("VPS entry not found")
@@ -444,7 +454,7 @@ def _controller_remote_tenant(agent_info: dict[str, Any], *, preferred_tenant_id
 def _detached_vps_id_for_tenant(tenant_id: str) -> str:
     if not tenant_id:
         return ""
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         row = conn.execute(
             "SELECT id FROM vps_relays WHERE tenant_id=? AND status='detached' ORDER BY updated_at DESC LIMIT 1",
             (tenant_id,),
@@ -463,7 +473,7 @@ def _orphan_client_relay_vps_id() -> str:
     client_dir = Path(DATABASE_PATH).parent / "clients"
     if not client_dir.exists():
         return ""
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         existing = {str(row["id"]) for row in conn.execute("SELECT id FROM vps_relays").fetchall()}
     orphaned: set[str] = set()
     for path in client_dir.glob("*.json"):
@@ -888,7 +898,7 @@ def detach_vps(vps_id: str) -> dict[str, Any]:
     # entry from the active VPS list. This makes a later re-add on the same
     # WGTools instance a real reconnect rather than a new tenant provision.
     now = int(time.time())
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         conn.execute(
             "UPDATE vps_relays SET status='detached',last_health=0,last_error='',updated_at=? WHERE id=?",
             (now, vps_id),
@@ -912,7 +922,7 @@ def reconcile_local_relays() -> list[dict[str, Any]]:
     """
     init_vps_database()
     results: list[dict[str, Any]] = []
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         rows = conn.execute("SELECT id FROM vps_relays WHERE status='installed' ORDER BY created_at,id").fetchall()
     for row in rows:
         vps_id = str(row["id"])
@@ -1006,12 +1016,12 @@ def relay_health(vps_id: str) -> dict[str, Any]:
     now = int(time.time())
     try:
         data = _query_relay_health(item)
-        with _connect_db() as conn:
+        with contextlib.closing(_connect_db()) as conn, conn:
             conn.execute("UPDATE vps_relays SET last_health=?,last_error='',updated_at=? WHERE id=?", (now, now, vps_id))
         data["status"] = "installed"
         return data
     except ValueError as exc:
-        with _connect_db() as conn:
+        with contextlib.closing(_connect_db()) as conn, conn:
             conn.execute("UPDATE vps_relays SET last_error=?,updated_at=? WHERE id=?", (str(exc), now, vps_id))
         raise
 
@@ -1150,7 +1160,7 @@ def install_relay(
 
             now = int(time.time())
             agent_id = str((agent_info.get("agent") or {}).get("agent_id") or "")
-            with _connect_db() as conn:
+            with contextlib.closing(_connect_db()) as conn, conn:
                 conn.execute(
                     """UPDATE vps_relays SET relay_port=?,transport_port=?,status='installed',
                        agent_id=?,tenant_id=?,controller_id=?,control_token=?,transport_interface=?,
@@ -1246,7 +1256,7 @@ systemctl restart wgtools-relay-agent.service >/dev/null 2>&1 || true
             raise
 
     now = int(time.time())
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         conn.execute(
             """UPDATE vps_relays SET relay_port=?,transport_port=?,status='installed',
                agent_id=?,tenant_id=?,controller_id=?,control_token=?,transport_interface=?,

@@ -38,46 +38,26 @@ WireGuard is intentionally not installed silently by the bootstrap installer. On
 
 ## Screenshots
 
-![WGTools WireGuard dashboard and interface selector](docs/screenshots/dashboard-interface-selector.png)
+![WGTools dashboard](docs/screenshots/dashboard-interface-selector.png)
 
 <details>
 <summary><strong>Show more WGTools screenshots</strong></summary>
 
-### Getting started
-
-#### First-user setup
-
-![WGTools WireGuard web UI first-user setup](docs/screenshots/first-user-setup.png)
-
 ### Server management
 
-#### Multiple WireGuard interfaces
+![WireGuard interface management](docs/screenshots/server-multi-interface.png)
 
-![WGTools server manager with multiple WireGuard interfaces](docs/screenshots/server-multi-interface.png)
+### Clients
 
-### Clients and Site-to-Site
+![WireGuard clients and peer status](docs/screenshots/clients-list.png)
 
-#### Client list
-
-![WGTools WireGuard clients and peer status](docs/screenshots/clients-list.png)
-
-#### Create a WireGuard client
-
-![WGTools create WireGuard client dialog](docs/screenshots/create-client.png)
-
-#### Create a Site-to-Site peer
-
-![WGTools create WireGuard Site-to-Site peer dialog](docs/screenshots/create-site-to-site.png)
+![Create a WireGuard client](docs/screenshots/create-client.png)
 
 ### Settings and CLI
 
-#### General settings
+![WGTools general settings](docs/screenshots/settings-general.png)
 
-![WGTools settings for theme language and status refresh](docs/screenshots/settings-general.png)
-
-#### Root management console
-
-![WGTools root CLI management console](docs/screenshots/wgtools-cli.png)
+![WGTools management console](docs/screenshots/wgtools-cli.png)
 
 </details>
 
@@ -287,7 +267,7 @@ sudo ./scripts/install.sh
 To install a specific public release:
 
 ```bash
-git checkout v0.40.4
+git checkout v0.40.7
 sudo ./scripts/install.sh
 ```
 

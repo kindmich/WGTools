@@ -215,6 +215,11 @@ def persist_wireguard_traffic(iface: str, peers: list[dict[str, Any]]) -> dict[s
         # older concurrent sample can never overwrite a newer lifetime total.
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # Read baselines for this interface once, while retaining the
+            # existing write transaction and counter-reset semantics.
+            baselines = {str(row["public_key"]): row for row in conn.execute(
+                "SELECT public_key,runtime_rx,runtime_tx,total_rx,total_tx FROM wg_traffic_counters WHERE interface=?", (iface,)
+            )}
             for peer in peers:
                 public_key = str(peer.get("public_key") or "").strip()
                 # Config-only peers do not contain runtime counters.  Treating
@@ -223,15 +228,16 @@ def persist_wireguard_traffic(iface: str, peers: list[dict[str, Any]]) -> dict[s
                     continue
                 runtime_rx = max(0, int(peer.get("rx_bytes") or 0))
                 runtime_tx = max(0, int(peer.get("tx_bytes") or 0))
-                row = conn.execute(
-                    "SELECT runtime_rx,runtime_tx,total_rx,total_tx FROM wg_traffic_counters WHERE interface=? AND public_key=?",
-                    (iface, public_key),
-                ).fetchone()
+                row = baselines.get(public_key)
                 if row is None:
                     total_rx, total_tx = runtime_rx, runtime_tx
                 else:
                     old_rx = max(0, int(row["runtime_rx"] or 0))
                     old_tx = max(0, int(row["runtime_tx"] or 0))
+                    # No change in either counter: no write/WAL churn. The
+                    # updated_at field now marks the last counter change.
+                    if runtime_rx == old_rx and runtime_tx == old_tx:
+                        continue
                     total_rx = max(0, int(row["total_rx"] or 0)) + (runtime_rx - old_rx if runtime_rx >= old_rx else runtime_rx)
                     total_tx = max(0, int(row["total_tx"] or 0)) + (runtime_tx - old_tx if runtime_tx >= old_tx else runtime_tx)
                 conn.execute(
@@ -247,6 +253,8 @@ def persist_wireguard_traffic(iface: str, peers: list[dict[str, Any]]) -> dict[s
                     """,
                     (iface, public_key, runtime_rx, runtime_tx, total_rx, total_tx, now),
                 )
+                baselines[public_key] = {"runtime_rx": runtime_rx, "runtime_tx": runtime_tx,
+                                         "total_rx": total_rx, "total_tx": total_tx}
             totals = conn.execute(
                 "SELECT COALESCE(SUM(total_rx),0) AS rx, COALESCE(SUM(total_tx),0) AS tx FROM wg_traffic_counters WHERE interface=?",
                 (iface,),
@@ -3999,7 +4007,8 @@ def enforce_client_schedule(public_key: str, now: int | None = None) -> dict[str
 def expire_clients() -> dict[str, Any]:
     now = int(time.time())
     due = []
-    for meta in iter_client_metas():
+    metas = iter_client_metas()
+    for meta in metas:
         try:
             expires_at = int(meta.get("expires_at") or 0)
         except (TypeError, ValueError):
@@ -4064,7 +4073,12 @@ def expire_clients() -> dict[str, Any]:
 
     schedule_disabled: list[dict[str, Any]] = []
     schedule_restored: list[dict[str, Any]] = []
-    for meta in list(iter_client_metas()):
+    # Re-read after expirations changed metadata; otherwise reuse the same list.
+    for meta in (iter_client_metas() if due else metas):
+        if bool(meta.get("expired_disabled")):
+            continue
+        if not (meta.get("access_schedule_enabled") or meta.get("schedule_disabled")):
+            continue
         public_key = str(meta.get("public_key") or "").strip()
         if not public_key:
             continue
@@ -5206,7 +5220,9 @@ def _apply_migration_tree(iface: str, tree: Path, manifest: dict[str, Any], *, s
         else:
             run([systemctl, "stop", f"wg-quick@{name}.service"], timeout=30)
 
-    run([systemctl, "restart", "wgtools-telegram.service"], timeout=20)
+    rc, out, err = run([str(APP_DIR / ".venv/bin/python"), "-c", "import sys; sys.path.insert(0, '/opt/wgtools'); from app.core.telegram_lifecycle import sync_telegram_service; sync_telegram_service()"], timeout=45)
+    if rc:
+        raise RuntimeError("Could not reconcile Telegram service after restore")
 
 
 def _prune_migration_safety_backups() -> None:
@@ -5641,7 +5657,12 @@ def _restore_app_rollback_archive(archive: Path) -> None:
         rc, out, err = run([systemctl, "restart", "wgtools.service"], timeout=45)
         if rc != 0:
             raise RuntimeError(f"Could not restart the previous WGTools web service: {err or out}")
-        run([systemctl, "restart", "wgtools-telegram.service"], timeout=30)
+        if (APP_DIR / "app/core/telegram_lifecycle.py").exists():
+            rc, out, err = run([str(APP_DIR / ".venv/bin/python"), "-c", "import sys; sys.path.insert(0, '/opt/wgtools'); from app.core.telegram_lifecycle import sync_telegram_service; sync_telegram_service()"], timeout=45)
+            if rc:
+                raise RuntimeError("Could not reconcile Telegram service after rollback")
+        else:
+            run([systemctl, "restart", "wgtools-telegram.service"], timeout=30)
     finally:
         shutil.rmtree(restore_root, ignore_errors=True)
 

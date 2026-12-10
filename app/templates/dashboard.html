@@ -28,7 +28,7 @@
       <div class="metric-title" data-i18n="dashboard.traffic">{{ tr('dashboard.traffic') }}</div>
       <button class="btn small traffic-reset-button" id="traffic-reset-button" type="button" data-i18n="dashboard.traffic_reset">{{ tr('dashboard.traffic_reset') }}</button>
     </div>
-    <div class="traffic-pair"><div><span class="traffic-arrow">↓</span><b id="rx-total">0 B</b><small>RX</small></div><div><span class="traffic-arrow">↑</span><b id="tx-total">0 B</b><small>TX</small></div></div>
+    <div class="traffic-pair"><div><span class="traffic-arrow">↓</span><b id="tx-total">0 B</b><small>TX</small></div><div><span class="traffic-arrow">↑</span><b id="rx-total">0 B</b><small>RX</small></div></div>
   </section>
   <section class="card metric-card">
     <div class="metric-title" data-i18n="dashboard.routing">{{ tr('dashboard.routing') }}</div>
@@ -38,53 +38,50 @@
 
 <div class="resource-grid">
   <section class="card resource-card">
-    <div class="resource-head"><span class="resource-icon">◉</span><span>{{ tr('dashboard.cpu') }}</span></div>
-    <div class="resource-value"><span id="cpu-percent">—</span><small>%</small></div>
+    <div class="resource-head"><span class="resource-icon">◉</span><span>{{ tr('dashboard.cpu') }}</span><select id="cpu-history-period" class="history-period" aria-label="{{ tr('dashboard.cpu') }}"><option value="120">2m</option><option value="300" selected>5m</option><option value="1800">30m</option><option value="3600">1h</option><option value="21600">6h</option><option value="43200">12h</option><option value="86400">24h</option></select></div>
+    <div class="resource-summary resource-summary-cpu"><div class="resource-current"><div class="resource-value"><span id="cpu-percent">—</span><small>%</small></div>
     <div class="resource-sub" id="cpu-detail">—</div>
-    <div class="resource-bar"><span id="cpu-bar"></span></div>
-    <div class="resource-history">
-      <div class="history-stats" aria-label="24 hour CPU statistics">
+    <div class="resource-bar"><span id="cpu-bar"></span></div></div><div class="history-stats" aria-label="{{ tr('dashboard.cpu') }}">
         <span><small>{{ tr('dashboard.history_min') }}</small><b id="cpu-history-min">—</b></span>
         <span><small>{{ tr('dashboard.history_avg') }}</small><b id="cpu-history-avg">—</b></span>
         <span><small>{{ tr('dashboard.history_max') }}</small><b id="cpu-history-max">—</b></span>
-      </div>
-      <svg class="history-chart" viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true"><path class="history-grid" d="M0 63.5H320 M0 32H320 M0 .5H320"></path><path class="history-line primary" id="cpu-history-line"></path></svg>
-      <div class="history-caption"><span>{{ tr('dashboard.history_24h') }}</span><span>{{ tr('dashboard.history_now') }}</span></div>
+      </div></div>
+    <div class="resource-history">
+      <div class="history-chart-wrap"><svg id="cpu-history-chart" class="history-chart" viewBox="0 0 320 104" preserveAspectRatio="none" tabindex="0" role="img" aria-label="{{ tr('dashboard.cpu') }}"><defs><linearGradient id="cpu-history-gradient" style="color:var(--chart-accent)" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="currentColor" stop-opacity=".32"/><stop offset="100%" stop-color="currentColor" stop-opacity=".015"/></linearGradient></defs><path class="history-grid" d="M0 103.5H320 M0 69H320 M0 35H320 M0 .5H320"></path><path class="history-area primary" id="cpu-history-area" fill="url(#cpu-history-gradient)"></path><path class="history-line primary" id="cpu-history-line"></path><path id="cpu-history-cursor" class="history-cursor" visibility="hidden"></path></svg><div id="cpu-history-tooltip" class="history-tooltip" role="tooltip" hidden></div></div>
+      <div class="history-caption"><span id="cpu-history-range">5m</span><span id="cpu-history-scale" class="history-scale"></span><span>{{ tr('dashboard.history_now') }}</span></div>
     </div>
   </section>
   <section class="card resource-card">
-    <div class="resource-head"><span class="resource-icon">▣</span><span>{{ tr('dashboard.memory') }}</span></div>
-    <div class="resource-value"><span id="memory-percent">—</span><small>%</small></div>
+    <div class="resource-head"><span class="resource-icon">▣</span><span>{{ tr('dashboard.memory') }}</span><select id="memory-history-period" class="history-period" aria-label="{{ tr('dashboard.memory') }}"><option value="120">2m</option><option value="300" selected>5m</option><option value="1800">30m</option><option value="3600">1h</option><option value="21600">6h</option><option value="43200">12h</option><option value="86400">24h</option></select></div>
+    <div class="resource-summary resource-summary-memory"><div class="resource-current"><div class="resource-value"><span id="memory-percent">—</span><small>%</small></div>
     <div class="resource-sub" id="memory-detail">—</div>
-    <div class="resource-bar"><span id="memory-bar"></span></div>
-    <div class="resource-history">
-      <div class="history-stats" aria-label="24 hour memory statistics">
+    <div class="resource-bar"><span id="memory-bar"></span></div></div><div class="history-stats" aria-label="{{ tr('dashboard.memory') }}">
         <span><small>{{ tr('dashboard.history_min') }}</small><b id="memory-history-min">—</b></span>
         <span><small>{{ tr('dashboard.history_avg') }}</small><b id="memory-history-avg">—</b></span>
         <span><small>{{ tr('dashboard.history_max') }}</small><b id="memory-history-max">—</b></span>
-      </div>
-      <svg class="history-chart" viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true"><path class="history-grid" d="M0 63.5H320 M0 32H320 M0 .5H320"></path><path class="history-line memory" id="memory-history-line"></path></svg>
-      <div class="history-caption"><span>{{ tr('dashboard.history_24h') }}</span><span>{{ tr('dashboard.history_now') }}</span></div>
+      </div></div>
+    <div class="resource-history">
+      <div class="history-chart-wrap"><svg id="memory-history-chart" class="history-chart" viewBox="0 0 320 104" preserveAspectRatio="none" tabindex="0" role="img" aria-label="{{ tr('dashboard.memory') }}"><defs><linearGradient id="memory-history-gradient" style="color:var(--chart-accent)" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="currentColor" stop-opacity=".32"/><stop offset="100%" stop-color="currentColor" stop-opacity=".015"/></linearGradient></defs><path class="history-grid" d="M0 103.5H320 M0 69H320 M0 35H320 M0 .5H320"></path><path class="history-area memory" id="memory-history-area" fill="url(#memory-history-gradient)"></path><path class="history-line memory" id="memory-history-line"></path><path id="memory-history-cursor" class="history-cursor" visibility="hidden"></path></svg><div id="memory-history-tooltip" class="history-tooltip" role="tooltip" hidden></div></div>
+      <div class="history-caption"><span id="memory-history-range">5m</span><span id="memory-history-scale" class="history-scale"></span><span>{{ tr('dashboard.history_now') }}</span></div>
     </div>
   </section>
   <section class="card resource-card network-resource-card">
-    <div class="resource-head"><span class="resource-icon">⇄</span><span>{{ tr('dashboard.network') }}</span></div>
-    <div class="network-speed-row"><div><small>↓ RX</small><b id="network-rx-rate">—</b></div><div><small>↑ TX</small><b id="network-tx-rate">—</b></div></div>
-    <div class="resource-sub"><span id="network-interface">—</span> · <span id="server-uptime">—</span></div>
-    <div class="resource-history network-history">
-      <div class="history-stats network-history-stats" aria-label="24 hour network statistics">
-        <div class="network-stat-row rx"><strong>RX</strong><span><small>{{ tr('dashboard.history_min') }}</small><b id="network-rx-history-min">—</b></span><span><small>{{ tr('dashboard.history_avg') }}</small><b id="network-rx-history-avg">—</b></span><span><small>{{ tr('dashboard.history_max') }}</small><b id="network-rx-history-max">—</b></span></div>
+    <div class="resource-head"><span class="resource-icon">⇄</span><span>{{ tr('dashboard.network') }}</span><select id="network-history-period" class="history-period" aria-label="{{ tr('dashboard.network') }}"><option value="120">2m</option><option value="300" selected>5m</option><option value="1800">30m</option><option value="3600">1h</option><option value="21600">6h</option><option value="43200">12h</option><option value="86400">24h</option></select></div>
+    <div class="resource-summary resource-summary-network"><div class="resource-current"><div class="network-speed-row"><div><small>↓ TX</small><b id="network-tx-rate">—</b></div><div><small>↑ RX</small><b id="network-rx-rate">—</b></div></div>
+    <div class="resource-sub"><span id="network-interface">—</span> · <span id="server-uptime">—</span></div></div><div class="history-stats network-history-stats" aria-label="{{ tr('dashboard.network') }}">
         <div class="network-stat-row tx"><strong>TX</strong><span><small>{{ tr('dashboard.history_min') }}</small><b id="network-tx-history-min">—</b></span><span><small>{{ tr('dashboard.history_avg') }}</small><b id="network-tx-history-avg">—</b></span><span><small>{{ tr('dashboard.history_max') }}</small><b id="network-tx-history-max">—</b></span></div>
-      </div>
-      <svg class="history-chart" viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true"><path class="history-grid" d="M0 63.5H320 M0 32H320 M0 .5H320"></path><path class="history-line network-rx" id="network-rx-history-line"></path><path class="history-line network-tx" id="network-tx-history-line"></path></svg>
-      <div class="history-caption"><span>{{ tr('dashboard.history_24h') }} · RX / TX</span><span>{{ tr('dashboard.history_now') }}</span></div>
+        <div class="network-stat-row rx"><strong>RX</strong><span><small>{{ tr('dashboard.history_min') }}</small><b id="network-rx-history-min">—</b></span><span><small>{{ tr('dashboard.history_avg') }}</small><b id="network-rx-history-avg">—</b></span><span><small>{{ tr('dashboard.history_max') }}</small><b id="network-rx-history-max">—</b></span></div>
+      </div></div>
+    <div class="resource-history network-history">
+      <div class="history-chart-wrap"><svg id="network-history-chart" class="history-chart" viewBox="0 0 320 104" preserveAspectRatio="none" tabindex="0" role="img" aria-label="{{ tr('dashboard.network') }}"><defs><linearGradient id="network-tx-history-gradient" style="color:var(--chart-accent)" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="currentColor" stop-opacity=".32"/><stop offset="100%" stop-color="currentColor" stop-opacity=".015"/></linearGradient><linearGradient id="network-rx-history-gradient" style="color:var(--chart-secondary)" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="currentColor" stop-opacity=".32"/><stop offset="100%" stop-color="currentColor" stop-opacity=".015"/></linearGradient></defs><path class="history-grid" d="M0 103.5H320 M0 69H320 M0 35H320 M0 .5H320"></path><path class="history-area network-rx" id="network-rx-history-area" fill="url(#network-rx-history-gradient)"></path><path class="history-area network-tx" id="network-tx-history-area" fill="url(#network-tx-history-gradient)"></path><path class="history-line network-rx" id="network-rx-history-line"></path><path class="history-line network-tx" id="network-tx-history-line"></path><path id="network-history-cursor" class="history-cursor" visibility="hidden"></path></svg><div id="network-history-tooltip" class="history-tooltip" role="tooltip" hidden></div></div>
+      <div class="history-caption"><span id="network-history-range">5m · TX / RX</span><span id="network-history-scale" class="history-scale"></span><span>{{ tr('dashboard.history_now') }}</span></div>
     </div>
   </section>
 </div>
 
 <section class="card">
   <div class="card-head"><div><h2 data-i18n="dashboard.active_peers">{{ tr('dashboard.active_peers') }}</h2><p data-i18n="dashboard.active_peers_subtitle">{{ tr('dashboard.active_peers_subtitle') }}</p></div><div class="dashboard-peer-tools"><div class="quick-search-wrap"><input id="dashboard-peer-search" class="quick-search-input" type="search" autocomplete="off" placeholder="{{ tr('dashboard.quick_search') }}" aria-label="{{ tr('dashboard.quick_search') }}"><button class="quick-search-clear" id="dashboard-peer-search-clear" type="button" aria-label="{{ tr('dashboard.quick_search_clear') }}" data-tooltip="{{ tr('dashboard.quick_search_clear') }}" hidden>×</button></div><button class="btn" id="refresh-button" data-i18n="common.refresh">{{ tr('common.refresh') }}</button></div></div>
-  <div class="table-wrap"><table><thead><tr><th data-i18n="clients.name">{{ tr('clients.name') }}</th><th data-i18n="clients.address">{{ tr('clients.address') }}</th><th data-i18n="clients.type">{{ tr('clients.type') }}</th><th data-i18n="clients.status">{{ tr('clients.status') }}</th><th data-i18n="clients.handshake">{{ tr('clients.handshake') }}</th><th>RX</th><th>TX</th></tr></thead><tbody id="dashboard-peer-body"><tr><td colspan="7" class="empty">{{ tr('common.loading') }}</td></tr></tbody></table></div>
+  <div class="table-wrap"><table><thead><tr><th data-i18n="clients.name">{{ tr('clients.name') }}</th><th data-i18n="clients.address">{{ tr('clients.address') }}</th><th data-i18n="clients.type">{{ tr('clients.type') }}</th><th data-i18n="clients.status">{{ tr('clients.status') }}</th><th data-i18n="clients.handshake">{{ tr('clients.handshake') }}</th><th>TX</th><th>RX</th></tr></thead><tbody id="dashboard-peer-body"><tr><td colspan="7" class="empty">{{ tr('common.loading') }}</td></tr></tbody></table></div>
 </section>
 
 <section class="card">

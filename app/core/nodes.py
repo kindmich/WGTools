@@ -7,6 +7,7 @@ import os
 import secrets
 import socket
 import sqlite3
+from contextlib import closing
 import ssl
 import subprocess
 import threading
@@ -67,7 +68,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def init_nodes_database() -> None:
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS wg_node_state (
@@ -113,9 +114,19 @@ def _json_load(raw: str | None, default: Any) -> Any:
 
 
 def _load_state() -> dict[str, Any]:
-    init_nodes_database()
-    with _connect() as conn:
-        row = conn.execute("SELECT data FROM wg_node_state WHERE id=1").fetchone()
+    def read():
+        conn = _connect()
+        try:
+            return conn.execute("SELECT data FROM wg_node_state WHERE id=1").fetchone()
+        finally:
+            conn.close()
+    try:
+        row = read()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        init_nodes_database()
+        row = read()
     data = _json_load(row["data"] if row else None, {})
     return data if isinstance(data, dict) else {}
 
@@ -124,7 +135,7 @@ def _save_state(data: dict[str, Any]) -> None:
     init_nodes_database()
     now = int(time.time())
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute(
             "INSERT INTO wg_node_state(id,data,updated_at) VALUES(1,?,?) "
             "ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at",
@@ -133,9 +144,19 @@ def _save_state(data: dict[str, Any]) -> None:
 
 
 def _load_cache() -> dict[str, Any]:
-    init_nodes_database()
-    with _connect() as conn:
-        row = conn.execute("SELECT data FROM wg_node_cache WHERE id=1").fetchone()
+    def read():
+        conn = _connect()
+        try:
+            return conn.execute("SELECT data FROM wg_node_cache WHERE id=1").fetchone()
+        finally:
+            conn.close()
+    try:
+        row = read()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        init_nodes_database()
+        row = read()
     data = _json_load(row["data"] if row else None, {})
     return data if isinstance(data, dict) else {}
 
@@ -143,7 +164,7 @@ def _load_cache() -> dict[str, Any]:
 def _save_cache(data: dict[str, Any]) -> None:
     now = int(time.time())
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute(
             "INSERT INTO wg_node_cache(id,data,updated_at) VALUES(1,?,?) "
             "ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at",
@@ -893,7 +914,7 @@ def local_summary(
 
 def _peer_rows() -> list[dict[str, Any]]:
     init_nodes_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         rows = conn.execute("SELECT * FROM wg_node_peers ORDER BY connected_at,node_id").fetchall()
     result: list[dict[str, Any]] = []
     for row in rows:
@@ -920,7 +941,7 @@ def _peer_by_public_key(public_key: str) -> dict[str, Any] | None:
 
 def _write_peer_record(peer: dict[str, Any]) -> None:
     """Restore/insert one peer row from a normalized _peer_rows() record."""
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute(
             "INSERT OR REPLACE INTO wg_node_peers(node_id,name,public_key,preshared_key,secret,transport_ip,panel_url,version,exports_json,clients_json,connected_at,last_seen,last_error) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1458,7 +1479,7 @@ def create_join_code() -> dict[str, Any]:
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
         now = int(time.time())
         expires = now + JOIN_TTL_SECONDS
-        with _connect() as conn:
+        with closing(_connect()) as conn, conn:
             conn.execute("DELETE FROM wg_node_join_codes WHERE expires_at<?", (now,))
             conn.execute("INSERT INTO wg_node_join_codes(code_hash,created_at,expires_at) VALUES(?,?,?)", (digest, now, expires))
         return {"ok": True, "code": code, "expires_at": expires}
@@ -1467,7 +1488,7 @@ def create_join_code() -> dict[str, Any]:
 def _consume_join_code(code: str) -> None:
     digest = hashlib.sha256(str(code or "").strip().encode("utf-8")).hexdigest()
     now = int(time.time())
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute("SELECT expires_at FROM wg_node_join_codes WHERE code_hash=?", (digest,)).fetchone()
         if not row or int(row["expires_at"]) < now:
             conn.execute("DELETE FROM wg_node_join_codes WHERE code_hash=?", (digest,))
@@ -1563,9 +1584,9 @@ def public_join(payload: dict[str, Any]) -> dict[str, Any]:
         # Consume only after all request validation and key generation succeeded.
         _consume_join_code(str(payload.get("join_code") or ""))
         if displaced:
-            with _connect() as conn:
+            with closing(_connect()) as conn, conn:
                 conn.execute("DELETE FROM wg_node_peers WHERE node_id=?", (displaced.get("node_id"),))
-        with _connect() as conn:
+        with closing(_connect()) as conn, conn:
             conn.execute(
                 "INSERT INTO wg_node_peers(node_id,name,public_key,preshared_key,secret,transport_ip,panel_url,version,exports_json,clients_json,connected_at,last_seen,last_error) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
@@ -1578,7 +1599,7 @@ def public_join(payload: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             # _apply_config already restored the previous on-disk tunnel. Match
             # SQLite to that rollback as well so the topology is transactional.
-            with _connect() as conn:
+            with closing(_connect()) as conn, conn:
                 conn.execute("DELETE FROM wg_node_peers WHERE node_id=?", (node_id,))
             if existing:
                 _write_peer_record(existing)
@@ -1633,7 +1654,7 @@ def public_sync(node_id: str, secret: str, payload: dict[str, Any], *, defer_app
             )
         )
         now = int(time.time())
-        with _connect() as conn:
+        with closing(_connect()) as conn, conn:
             conn.execute(
                 "UPDATE wg_node_peers SET name=?,panel_url=?,version=?,exports_json=?,clients_json=?,last_seen=?,last_error='' WHERE node_id=?",
                 (name, panel_url, str(payload.get("version") or "")[:32], json.dumps(exports, ensure_ascii=False), json.dumps(clients, ensure_ascii=False), now, node_id),
@@ -1648,7 +1669,7 @@ def public_sync(node_id: str, secret: str, payload: dict[str, Any], *, defer_app
                 # Keep DB exports aligned with the WireGuard config that
                 # _apply_config rolled back to. A later sync will retry.
                 _write_peer_record(peer)
-                with _connect() as conn:
+                with closing(_connect()) as conn, conn:
                     conn.execute("UPDATE wg_node_peers SET last_error=? WHERE node_id=?", (str(exc)[:500], node_id))
                 raise
         return {"ok": True, "topology": topology}
@@ -1669,7 +1690,7 @@ def _finish_deferred_sync(previous_peer: dict[str, Any]) -> None:
             _apply_config(state, _topology(state))
         except Exception as exc:
             _write_peer_record(previous_peer)
-            with _connect() as conn:
+            with closing(_connect()) as conn, conn:
                 conn.execute("UPDATE wg_node_peers SET last_error=? WHERE node_id=?", (str(exc)[:500], node_id))
 
 
@@ -1689,7 +1710,7 @@ def public_leave(node_id: str, secret: str) -> dict[str, Any]:
         peer = _peer_by_id(node_id)
         if not peer or not secrets.compare_digest(str(peer.get("secret") or ""), str(secret or "")):
             raise PermissionError("Invalid WGTools Node credentials")
-        with _connect() as conn:
+        with closing(_connect()) as conn, conn:
             conn.execute("DELETE FROM wg_node_peers WHERE node_id=?", (node_id,))
         try:
             _apply_config(state, _topology(state))
@@ -1957,7 +1978,7 @@ def connect_to_hub(payload: dict[str, Any]) -> dict[str, Any]:
                 "panel_url": state.get("panel_url"),
             }
             _save_state({k: v for k, v in preserved.items() if v})
-            with _connect() as conn:
+            with closing(_connect()) as conn, conn:
                 conn.execute("DELETE FROM wg_node_cache")
             _remove_config()
             raise RuntimeError(str(exc)) from exc
@@ -2038,7 +2059,7 @@ def remove_peer(node_id: str) -> dict[str, Any]:
         peer = _peer_by_id(node_id)
         if not peer:
             raise ValueError("WGTools Node was not found")
-        with _connect() as conn:
+        with closing(_connect()) as conn, conn:
             conn.execute("DELETE FROM wg_node_peers WHERE node_id=?", (node_id,))
         try:
             _apply_config(state, _topology(state))
@@ -2055,12 +2076,12 @@ def disable_nodes() -> dict[str, Any]:
         if mode == "none":
             return get_nodes_status()
         if mode == "hub":
-            with _connect() as conn:
+            with closing(_connect()) as conn, conn:
                 conn.execute("DELETE FROM wg_node_peers")
                 conn.execute("DELETE FROM wg_node_join_codes")
         elif mode == "spoke":
             _leave_hub_best_effort(state)
-        with _connect() as conn:
+        with closing(_connect()) as conn, conn:
             conn.execute("DELETE FROM wg_node_cache")
         preserved = {"private_key": state.get("private_key"), "public_key": state.get("public_key"), "node_id": state.get("node_id")}
         _save_state({k: v for k, v in preserved.items() if v})

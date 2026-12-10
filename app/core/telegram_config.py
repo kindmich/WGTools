@@ -4,6 +4,7 @@ import ipaddress
 import json
 import re
 import sqlite3
+from contextlib import closing
 import time
 import urllib.error
 import urllib.request
@@ -24,7 +25,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def init_telegram_settings() -> None:
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS telegram_settings (
@@ -55,9 +56,18 @@ def init_telegram_settings() -> None:
 
 
 def _row() -> sqlite3.Row:
-    init_telegram_settings()
-    with _connect() as conn:
-        row = conn.execute("SELECT * FROM telegram_settings WHERE id=1").fetchone()
+    def read():
+        with closing(_connect()) as conn:
+            return conn.execute("SELECT * FROM telegram_settings WHERE id=1").fetchone()
+    try:
+        row = read()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        row = None
+    if row is None:
+        init_telegram_settings()
+        row = read()
     if row is None:
         raise RuntimeError("Telegram settings row is missing")
     return row
@@ -197,7 +207,7 @@ def update_telegram_settings(
         raise ValueError("Configure a BotFather token before enabling the Telegram bot")
 
     now = int(time.time())
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute(
             """
             UPDATE telegram_settings SET
@@ -237,18 +247,18 @@ def update_telegram_runtime(*, bot_username: str | None = None, last_error: str 
     if not sets:
         return
     values.append(1)
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute(f"UPDATE telegram_settings SET {', '.join(sets)} WHERE id=?", values)
 
 
 def set_update_offset(offset: int) -> None:
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute("UPDATE telegram_settings SET update_offset=? WHERE id=1", (max(0, int(offset)),))
 
 
 def set_default_endpoint(endpoint: str) -> None:
     endpoint = _normalize_endpoint(endpoint)
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute("UPDATE telegram_settings SET default_endpoint=?, updated_at=? WHERE id=1", (endpoint, int(time.time())))
 
 

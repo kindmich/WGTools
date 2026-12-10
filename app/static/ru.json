@@ -1134,5 +1134,11 @@
   "vps.transport_port_hint": "Отдельный UDP-порт защищённого туннеля Home ↔ VPS.",
   "vps.wireguard": "WireGuard",
   "pf.no_client_peers": "На этом интерфейсе нет обычных WireGuard-клиентов.",
-  "pf.no_site_peers": "На этом интерфейсе нет Site-to-Site пиров с удалёнными IPv4-сетями."
+  "pf.no_site_peers": "На этом интерфейсе нет Site-to-Site пиров с удалёнными IPv4-сетями.",
+  "pf.discovery_button": "Найти устройства",
+  "pf.discovery_limit": "Поиск доступен для подсетей /24–/32.",
+  "pf.discovery_running": "Поиск отвечающих устройств…",
+  "pf.discovery_choose": "Выберите ответивший IP-адрес",
+  "pf.discovery_result": "Ответили: {found}; проверено: {tested}; пропущено: {skipped}. Отсутствие ответа не означает, что устройство выключено.",
+  "dashboard.no_online_peers": "Нет клиентов онлайн"
 }

@@ -1134,5 +1134,11 @@
   "vps.transport_port_hint": "Port UDP distinct pour le tunnel de transport privé domicile ↔ VPS.",
   "vps.wireguard": "WireGuard",
   "pf.no_client_peers": "Aucun client WireGuard classique sur cette interface.",
-  "pf.no_site_peers": "Aucun pair Site-to-Site avec des réseaux IPv4 distants sur cette interface."
+  "pf.no_site_peers": "Aucun pair Site-to-Site avec des réseaux IPv4 distants sur cette interface.",
+  "pf.discovery_button": "Rechercher des appareils",
+  "pf.discovery_limit": "La recherche prend en charge les réseaux /24–/32.",
+  "pf.discovery_running": "Recherche des appareils qui répondent…",
+  "pf.discovery_choose": "Choisir une adresse IP répondante",
+  "pf.discovery_result": "Réponses : {found} ; testées : {tested} ; ignorées : {skipped}. Une absence de réponse ne signifie pas hors ligne.",
+  "dashboard.no_online_peers": "Aucun client en ligne"
 }

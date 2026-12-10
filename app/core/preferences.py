@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import time
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def init_preferences() -> None:
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS app_settings (
@@ -33,14 +34,14 @@ def init_preferences() -> None:
 
 def _get(key: str, default: str) -> str:
     init_preferences()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
     return str(row["value"]) if row else default
 
 
 def _set(key: str, value: str) -> None:
     init_preferences()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute(
             """
             INSERT INTO app_settings(key,value,updated_at) VALUES(?,?,?)
@@ -51,9 +52,21 @@ def _set(key: str, value: str) -> None:
 
 
 def get_preferences() -> dict[str, Any]:
-    refresh = int(_get("refresh_seconds", str(REFRESH_SECONDS)))
-    threshold = int(_get("online_threshold_seconds", str(ONLINE_THRESHOLD_SECONDS)))
-    retention = int(_get("backup_retention", str(DEFAULT_BACKUP_RETENTION)))
+    # Fetch all three values in one transaction instead of three schema checks
+    # and three separate SELECTs on every snapshot request.
+    try:
+        with closing(_connect()) as conn, conn:
+            rows = conn.execute("SELECT key, value FROM app_settings WHERE key IN ('refresh_seconds','online_threshold_seconds','backup_retention')").fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        init_preferences()
+        with closing(_connect()) as conn, conn:
+            rows = conn.execute("SELECT key, value FROM app_settings WHERE key IN ('refresh_seconds','online_threshold_seconds','backup_retention')").fetchall()
+    values = {row["key"]: row["value"] for row in rows}
+    refresh = int(values.get("refresh_seconds", REFRESH_SECONDS))
+    threshold = int(values.get("online_threshold_seconds", ONLINE_THRESHOLD_SECONDS))
+    retention = int(values.get("backup_retention", DEFAULT_BACKUP_RETENTION))
     return {
         "refresh_seconds": max(2, min(refresh, 60)),
         "online_threshold_seconds": max(30, min(threshold, 3600)),

@@ -6,6 +6,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+from contextlib import closing
 import struct
 import time
 from pathlib import Path
@@ -33,7 +34,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def init_database() -> None:
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -121,7 +122,7 @@ def _public_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
 
 def user_count() -> int:
     init_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()
         return int(row["c"])
 
@@ -135,7 +136,7 @@ def create_user(username: str, password: str, email: str = "") -> dict[str, Any]
     password_hash = _hash_password(password, salt)
     now = int(time.time())
     try:
-        with _connect() as conn:
+        with closing(_connect()) as conn, conn:
             cur = conn.execute(
                 "INSERT INTO users(username,email,password_hash,salt,iterations,session_version,created_at) VALUES(?,?,?,?,?,?,?)",
                 (username, email, password_hash, encoded_salt, PBKDF2_ITERATIONS, 1, now),
@@ -159,9 +160,34 @@ def create_user(username: str, password: str, email: str = "") -> dict[str, Any]
     }
 
 
+def session_user_state(user_id: int | None) -> tuple[bool, dict[str, Any] | None]:
+    """One short read connection per HTTP authentication check, no cached users."""
+    def read():
+        conn = _connect()
+        try:
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT id,username,email,session_version,mfa_enabled,mfa_recovery_codes,mfa_confirmed_at,created_at,last_login FROM users WHERE id=?",
+                    (int(user_id),),
+                ).fetchone()
+                if row is not None:
+                    return True, _public_user(row)
+            exists = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
+            return exists, None
+        finally:
+            conn.close()
+    try:
+        return read()
+    except sqlite3.OperationalError as exc:
+        if not any(marker in str(exc) for marker in ("no such table", "no such column")):
+            raise
+        init_database()
+        return read()
+
+
 def get_user(user_id: int) -> dict[str, Any] | None:
     init_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute(
             """
             SELECT id,username,email,session_version,mfa_enabled,mfa_recovery_codes,mfa_confirmed_at,created_at,last_login
@@ -174,7 +200,7 @@ def get_user(user_id: int) -> dict[str, Any] | None:
 
 def list_users() -> list[dict[str, Any]]:
     init_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         rows = conn.execute(
             """
             SELECT id,username,email,session_version,mfa_enabled,mfa_recovery_codes,mfa_confirmed_at,created_at,last_login
@@ -186,7 +212,7 @@ def list_users() -> list[dict[str, Any]]:
 
 def authenticate(username: str, password: str, *, record_login: bool = True) -> dict[str, Any] | None:
     init_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute(
             """
             SELECT id,username,email,password_hash,salt,iterations,session_version,
@@ -214,7 +240,7 @@ def authenticate(username: str, password: str, *, record_login: bool = True) -> 
 def record_login_success(user_id: int) -> dict[str, Any]:
     init_database()
     now = int(time.time())
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         cur = conn.execute("UPDATE users SET last_login=? WHERE id=?", (now, int(user_id)))
         if cur.rowcount != 1:
             raise ValueError("User not found")
@@ -227,7 +253,7 @@ def record_login_success(user_id: int) -> dict[str, Any]:
 
 def verify_password(user_id: int, password: str) -> bool:
     init_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute("SELECT password_hash,salt,iterations FROM users WHERE id=?", (int(user_id),)).fetchone()
     if not row:
         return False
@@ -241,7 +267,7 @@ def set_password(user_id: int, password: str) -> None:
     salt = secrets.token_bytes(18)
     encoded_salt = base64.b64encode(salt).decode("ascii")
     password_hash = _hash_password(password, salt)
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         cur = conn.execute(
             "UPDATE users SET password_hash=?,salt=?,iterations=?,session_version=session_version+1 WHERE id=?",
             (password_hash, encoded_salt, PBKDF2_ITERATIONS, int(user_id)),
@@ -261,7 +287,7 @@ def find_user_by_identifier(identifier: str) -> dict[str, Any] | None:
     value = str(identifier or "").strip()
     if not value:
         return None
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute(
             """
             SELECT id,username,email,session_version,mfa_enabled,mfa_recovery_codes,mfa_confirmed_at,created_at,last_login
@@ -278,7 +304,7 @@ def update_user_email(user_id: int, email: str) -> dict[str, Any]:
     init_database()
     normalized = normalize_email(email, allow_empty=True)
     try:
-        with _connect() as conn:
+        with closing(_connect()) as conn, conn:
             cur = conn.execute("UPDATE users SET email=? WHERE id=?", (normalized, int(user_id)))
             if cur.rowcount != 1:
                 raise ValueError("User not found")
@@ -374,7 +400,7 @@ def _load_recovery_hashes(value: str) -> list[str]:
 def begin_mfa_setup(user_id: int) -> dict[str, Any]:
     init_database()
     secret = generate_mfa_secret()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute("SELECT username,mfa_enabled FROM users WHERE id=?", (int(user_id),)).fetchone()
         if not row:
             raise ValueError("User not found")
@@ -390,7 +416,7 @@ def begin_mfa_setup(user_id: int) -> dict[str, Any]:
 
 def confirm_mfa_setup(user_id: int, code: str) -> dict[str, Any]:
     init_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute("SELECT mfa_secret,mfa_enabled FROM users WHERE id=?", (int(user_id),)).fetchone()
         if not row:
             raise ValueError("User not found")
@@ -418,7 +444,7 @@ def confirm_mfa_setup(user_id: int, code: str) -> dict[str, Any]:
 
 def verify_user_mfa(user_id: int, code: str, *, consume_recovery: bool = True) -> dict[str, Any]:
     init_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute(
             "SELECT mfa_enabled,mfa_secret,mfa_recovery_codes FROM users WHERE id=?", (int(user_id),)
         ).fetchone()
@@ -450,7 +476,7 @@ def verify_user_mfa(user_id: int, code: str, *, consume_recovery: bool = True) -
 
 def disable_mfa(user_id: int) -> dict[str, Any]:
     init_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         cur = conn.execute(
             """
             UPDATE users
@@ -470,7 +496,7 @@ def regenerate_mfa_recovery_codes(user_id: int) -> dict[str, Any]:
     init_database()
     recovery_codes = _new_recovery_codes()
     hashes = json.dumps([_recovery_hash(item) for item in recovery_codes], separators=(",", ":"))
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute("SELECT mfa_enabled FROM users WHERE id=?", (int(user_id),)).fetchone()
         if not row:
             raise ValueError("User not found")
@@ -482,7 +508,7 @@ def regenerate_mfa_recovery_codes(user_id: int) -> dict[str, Any]:
 
 def delete_user(user_id: int) -> None:
     init_database()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         count = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
         if count <= 1:
             raise ValueError("The last user cannot be deleted")

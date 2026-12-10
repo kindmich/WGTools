@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.40.7
+
+User interface improvements, performance optimizations and bug fixes.
+
 ## v0.40.6
 
 Adds explicit inbound TCP and UDP port forwarding from a WGTools server with its **own public IPv4 uplink** to a WireGuard client, including routed targets behind a Site-to-Site peer.

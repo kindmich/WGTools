@@ -176,7 +176,9 @@ print_status() {
   fi
 
   value="$(node_state_raw)"; color="$(state_color "$value")"; print_row 'Nodes tunnel' "$value" "$color"
-  value="$(service_state_raw wgtools-telegram.service)"; color="$(state_color "$value")"; print_row 'Telegram service' "$value" "$color"
+  value="$(service_state_raw wgtools-telegram.service)"
+  if [[ "$value" == "Stopped" ]] && ! systemctl is-enabled --quiet wgtools-telegram.service 2>/dev/null; then value='Disabled'; fi
+  color="$(state_color "$value")"; print_row 'Telegram service' "$value" "$color"
   value="$(timer_state_raw wgtools-expiry.timer)"; color="$(state_color "$value")"; print_row 'Expiry timer' "$value" "$color"
 
   if [[ "$HTTPS_ENABLED" == "1" ]]; then

@@ -38,46 +38,26 @@ WireGuard специально не ставится молча bootstrap-скр
 
 ## Скриншоты
 
-![Главная WGTools и переключатель WireGuard-интерфейсов](docs/screenshots/dashboard-interface-selector.png)
+![Главная панель WGTools](docs/screenshots/dashboard-interface-selector.png)
 
 <details>
 <summary><strong>Показать остальные скриншоты WGTools</strong></summary>
 
-### Первый запуск
-
-#### Создание первого пользователя
-
-![Первичная настройка пользователя в веб-панели WireGuard WGTools](docs/screenshots/first-user-setup.png)
-
 ### Управление сервером
 
-#### Несколько WireGuard-интерфейсов
+![Управление интерфейсами WireGuard](docs/screenshots/server-multi-interface.png)
 
-![Управление несколькими WireGuard-интерфейсами в WGTools](docs/screenshots/server-multi-interface.png)
+### Клиенты
 
-### Клиенты и Site-to-Site
+![Список клиентов WireGuard](docs/screenshots/clients-list.png)
 
-#### Список клиентов
-
-![Клиенты WireGuard и состояние peer в WGTools](docs/screenshots/clients-list.png)
-
-#### Создание WireGuard-клиента
-
-![Создание WireGuard-клиента в WGTools](docs/screenshots/create-client.png)
-
-#### Создание Site-to-Site peer
-
-![Создание WireGuard Site-to-Site подключения в WGTools](docs/screenshots/create-site-to-site.png)
+![Создание клиента WireGuard](docs/screenshots/create-client.png)
 
 ### Настройки и CLI
 
-#### Основные настройки
+![Основные настройки WGTools](docs/screenshots/settings-general.png)
 
-![Настройки темы языка и обновления статуса WGTools](docs/screenshots/settings-general.png)
-
-#### Консоль управления root
-
-![Консоль управления WGTools для WireGuard](docs/screenshots/wgtools-cli.png)
+![Консоль управления WGTools](docs/screenshots/wgtools-cli.png)
 
 </details>
 
@@ -285,7 +265,7 @@ sudo ./scripts/install.sh
 Установка конкретного публичного релиза:
 
 ```bash
-git checkout v0.40.4
+git checkout v0.40.7
 sudo ./scripts/install.sh
 ```
 

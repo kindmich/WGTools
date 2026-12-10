@@ -56,8 +56,11 @@
   // Update only changed cells. Keeping the existing status cell when its state
   // is unchanged preserves the CSS animation clock, even at 2-second polling.
   // Peer keys and row order must match; otherwise safely rebuild the table.
+  const lastPeerHTML=new WeakMap();
   function renderPeerTable(body, html, statusColumn){
     if(!body)return;
+    if(lastPeerHTML.get(body)===html&&body.rows.length&&body.rows[0].dataset.peerKey)return;
+    lastPeerHTML.set(body,html);
     const staged=document.createElement('tbody');
     staged.innerHTML=html;
     const incoming=Array.from(staged.rows), current=Array.from(body.rows);
@@ -203,20 +206,36 @@
   }
 
   function snapshotView(){ return page==='dashboard'?'dashboard':page==='clients'?'clients':page==='server'?'server':'full'; }
-  async function fetchSnapshot(showToast=false){
+  async function snapshotJSON(url){
+    const controller=new AbortController();
+    const deadline=setTimeout(()=>controller.abort(),20000);
     try{
-      const r=await fetch(`/api/snapshot?view=${encodeURIComponent(snapshotView())}`,{cache:'no-store'}); const data=await r.json(); if(!r.ok) throw new Error(data.error||'Server error');
-      snapshot=data; renderHeader(data); renderCurrent(); if(page==='server'&&activeServerTab==='nodes')loadNodes(false); if(showToast) toast(t('common.updated','Updated'));
-    }catch(e){ renderHeader({running:false,error:e.message}); if(showToast) toast(e.message); }
+      const response=await fetch(url,{cache:'no-store',signal:controller.signal});
+      const data=await response.json();
+      return {response,data};
+    }finally{clearTimeout(deadline);}
   }
+  let snapshotInFlight=null;
+  async function fetchSnapshot(showToast=false){
+    while(snapshotInFlight)await snapshotInFlight;
+    const task=(async()=>{
+      try{
+        const {response:r,data}=await snapshotJSON(`/api/snapshot?view=${encodeURIComponent(snapshotView())}`); if(!r.ok) throw new Error(data.error||'Server error');
+        snapshot=data; renderHeader(data); renderCurrent(); if(page==='server'&&activeServerTab==='nodes'&&!loadNodesTask)loadNodes(false); if(showToast) toast(t('common.updated','Updated'));
+      }catch(e){ renderHeader({running:false,error:e.message}); if(showToast) toast(e.message); }
+    })();
+    snapshotInFlight=task;
+    try{await task;}finally{if(snapshotInFlight===task)snapshotInFlight=null;}
+  }
+  function autoSnapshot(){if(!document.hidden&&!snapshotInFlight)fetchSnapshot(false);}
   function renderHeader(data){
     const dot=$('header-dot'), status=$('header-status'); if(!dot||!status)return;
     const active=Boolean(data.running);
-    dot.className=`status-dot ${active?'online':'offline'}`;
+    const dotClass=`status-dot ${active?'online':'offline'}`;if(dot.className!==dotClass)dot.className=dotClass;
     const item=(interfacesData.interfaces||[]).find(x=>x.name===(data.interface||''));
     const name=item?interfaceDisplay(item):(data.interface||'wg0');
     status.textContent=`${name} · ${serverStateText(data)}`;
-    if(item){item.running=Boolean(data.running);item.configured=Boolean(data.wireguard?.config_exists);renderInterfaceSwitcher();renderInterfaceManager();}
+    if(item){const changed=item.running!==Boolean(data.running)||item.configured!==Boolean(data.wireguard?.config_exists);item.running=Boolean(data.running);item.configured=Boolean(data.wireguard?.config_exists);if(changed){renderInterfaceSwitcher();renderInterfaceManager();}}
   }
   function renderCurrent(){ if(!snapshot)return; if(page==='dashboard') renderDashboard(snapshot); if(page==='server') renderServer(snapshot); if(page==='clients') renderClients(snapshot); if(page==='settings') renderSettings(snapshot); }
 
@@ -243,15 +262,16 @@
     if($('network-tx-rate')) $('network-tx-rate').textContent=fmtRate(net.tx_bytes_per_second);
     if($('network-interface')) $('network-interface').textContent=net.interface||'—';
     if($('server-uptime')) $('server-uptime').textContent=`${t('dashboard.uptime','Uptime')}: ${fmtUptime(d.metrics?.uptime_seconds)}`;
+    captureDashboardHistory(d);
     updateWireGuardControls(d);
     const body=$('dashboard-peer-body');
     const search=String($('dashboard-peer-search')?.value||'').trim().toLocaleLowerCase();
-    const visiblePeers=search?peers.filter(p=>{
+    const visiblePeers=search?on.filter(p=>{
       const status=p?.expired_disabled?t('clients.expired_disabled_status','Expired'):p?.schedule_disabled?t('clients.schedule_blocked_status','Blocked by schedule'):online(p)?t('common.online','Online'):t('common.offline','Offline');
       const haystack=[p?.name,p?.vpn_address,typeOf(p),p?.endpoint,status].map(v=>String(v||'').toLocaleLowerCase()).join(' ');
       return haystack.includes(search);
-    }):peers;
-    if(!peers.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('clients.no_peers','No peers found'))}</td></tr>`;} else if(!visiblePeers.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('dashboard.quick_search_empty','No peers match the search'))}</td></tr>`;} else renderPeerTable(body,visiblePeers.map(p=>`<tr data-peer-key="${peerRowKey(p)}"><td><div class="peer-name">${esc(p.name||'Unnamed')}</div>${online(p)&&p.endpoint?`<div class="subtle mono">Endpoint: ${esc(p.endpoint)}</div>`:''}</td><td class="mono">${esc(p.vpn_address||'—')}</td><td>${esc(typeOf(p))}</td><td>${statusHtml(p)}</td><td>${esc(ago(p.latest_handshake))}</td><td>${fmtBytes(p.rx_bytes)}</td><td>${fmtBytes(p.tx_bytes)}</td></tr>`).join(''),3);
+    }):on;
+    if(!on.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('dashboard.no_online_peers','No clients online'))}</td></tr>`;} else if(!visiblePeers.length){body.innerHTML=`<tr><td colspan="7" class="empty">${esc(t('dashboard.quick_search_empty','No peers match the search'))}</td></tr>`;} else renderPeerTable(body,visiblePeers.map(p=>`<tr data-peer-key="${peerRowKey(p)}"><td><div class="peer-name">${esc(p.name||'Unnamed')}</div>${online(p)&&p.endpoint?`<div class="subtle mono">Endpoint: ${esc(p.endpoint)}</div>`:''}</td><td class="mono">${esc(p.vpn_address||'—')}</td><td>${esc(typeOf(p))}</td><td>${statusHtml(p)}</td><td>${esc(ago(p.latest_handshake))}</td><td>${fmtBytes(p.tx_bytes)}</td><td>${fmtBytes(p.rx_bytes)}</td></tr>`).join(''),3);
     $('last-update').textContent=new Date().toLocaleTimeString();
     if(Array.isArray(d.diagnostics)) renderDashboardDiagnostics(d.diagnostics);
   }
@@ -259,11 +279,23 @@
     const strip=$('diagnostic-strip');if(!strip)return;
     strip.innerHTML=(checks||[]).slice(0,6).map(c=>`<div class="diag-chip"><span class="${c.ok?'health-ok':'health-bad'}">${c.ok?'✓':'✕'}</span><span>${esc(c.label)}</span></div>`).join('');
   }
+  let loadDashboardDiagnosticsTask=null;
   async function loadDashboardDiagnostics(){
+    if(loadDashboardDiagnosticsTask)return loadDashboardDiagnosticsTask;
+    const task=loadDashboardDiagnosticsImpl(); loadDashboardDiagnosticsTask=task;
+    try{return await task;}finally{if(loadDashboardDiagnosticsTask===task)loadDashboardDiagnosticsTask=null;}
+  }
+  async function loadDashboardDiagnosticsImpl(){
     if(page!=='dashboard')return;
     try{const r=await fetch('/api/diagnostics',{cache:'no-store'});const d=await r.json();if(r.ok)renderDashboardDiagnostics(d.diagnostics||[]);}catch(_){}
   }
+  let loadServerDiagnosticsTask=null;
   async function loadServerDiagnostics(){
+    if(loadServerDiagnosticsTask)return loadServerDiagnosticsTask;
+    const task=loadServerDiagnosticsImpl(); loadServerDiagnosticsTask=task;
+    try{return await task;}finally{if(loadServerDiagnosticsTask===task)loadServerDiagnosticsTask=null;}
+  }
+  async function loadServerDiagnosticsImpl(){
     if(page!=='server'||!$('diagnostics-list'))return;
     try{const r=await fetch('/api/diagnostics',{cache:'no-store'});const d=await r.json();if(r.ok)renderDiagnostics(d.diagnostics||[]);}catch(_){}
   }
@@ -282,43 +314,183 @@
     finally{if(button)button.disabled=false;}
   }
 
-  function metricHistoryPath(history,key,{min=0,max=null}={}){
-    const points=(history||[]).filter(p=>Number.isFinite(Number(p?.timestamp))&&Number.isFinite(Number(p?.[key])));
-    if(!points.length)return '';
-    const now=Date.now()/1000, start=now-24*60*60, width=320, height=64;
-    const values=points.map(p=>Number(p[key]));
-    const top=max==null?Math.max(1,...values):max; const bottom=min; const span=Math.max(.0001,top-bottom);
-    const coords=points.map(p=>{const x=Math.max(0,Math.min(width,(Number(p.timestamp)-start)/(24*60*60)*width));const v=Math.max(bottom,Math.min(top,Number(p[key])));const y=height-(v-bottom)/span*height;return [x,y];});
-    if(coords.length===1){const [x,y]=coords[0];return `M${x.toFixed(2)} ${y.toFixed(2)}L${Math.min(width,x+.2).toFixed(2)} ${y.toFixed(2)}`;}
-    return coords.map(([x,y],i)=>`${i?'L':'M'}${x.toFixed(2)} ${y.toFixed(2)}`).join('');
+  // One minute durable samples plus a bounded per-tab high-resolution buffer.
+  // No additional network requests or disk writes for short-range charts.
+  const historyPeriods=[120,300,1800,3600,21600,43200,86400];
+  const historySelection={cpu:300,memory:300,network:300};
+  let historyStored=[],historyLive=[],historyLastSnapshot=null,historyCadence=60,historyBound=false;
+  const historyViews={};
+  const historyCacheKey='wgtools.history.live.v2:'+basePath;
+  let historyCacheDisabled=false;
+  function historyTrimLive(points,now){
+    return points.filter(p=>p.timestamp>=now-1950&&p.timestamp<=now+1).sort((a,b)=>a.timestamp-b.timestamp).slice(-1000);
+  }
+  function restoreDashboardHistory(){
+    try{
+      const raw=JSON.parse(sessionStorage.getItem(historyCacheKey)||'[]');
+      if(Array.isArray(raw))historyLive=historyTrimLive(raw.slice(-1000).map(historyNormalize).filter(Boolean),Date.now()/1000);
+    }catch(_){}
+  }
+  function saveDashboardHistory(){
+    if(historyCacheDisabled||page!=='dashboard')return;
+    try{sessionStorage.setItem(historyCacheKey,JSON.stringify(historyTrimLive(historyLive,Date.now()/1000)));}catch(_){}
+  }
+  function clearDashboardHistory(){
+    historyCacheDisabled=true;historyLive=[];
+    try{sessionStorage.removeItem(historyCacheKey);}catch(_){}
+  }
+  function historyMaxGap(){return Math.max(15,historyCadence*1.5);}
+
+  function historyTime(ts){return new Date(ts*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'});}
+  function historyPeriodLabel(seconds){return seconds<3600?`${seconds/60}m`:`${seconds/3600}h`;}
+  function historyNormalize(p){
+    const keys=['timestamp','cpu','memory','rx','tx'];
+    if(!p||keys.some(k=>p[k]===null||p[k]===undefined||!Number.isFinite(Number(p[k]))))return null;
+    return Object.fromEntries(keys.map(k=>[k,Number(p[k])]));
+  }
+  function captureDashboardHistory(d){
+    bindDashboardHistory();
+    if(d===historyLastSnapshot)return;
+    historyLastSnapshot=d;
+    const m=d?.metrics;
+    const point=historyNormalize({timestamp:Date.now()/1000,cpu:m?.cpu?.percent,memory:m?.memory?.percent,rx:m?.network?.rx_bytes_per_second,tx:m?.network?.tx_bytes_per_second});
+    if(!point)return;
+    historyLive.push(point);
+    historyLive=historyTrimLive(historyLive,point.timestamp);
+    renderDashboardHistory(true);
+  }
+  function historyWindow(seconds,now){
+    const start=now-seconds,from=start-historyMaxGap();
+    const persisted=historyStored.filter(p=>p.timestamp>=from&&p.timestamp<=now+1);
+    const live=seconds<=1800?historyLive.filter(p=>p.timestamp>=from&&p.timestamp<=now+1):[];
+    // Merge before clipping: a sample just before the window is needed to draw its edge.
+    let index=0;
+    const retained=persisted.filter(p=>{
+      while(index+1<live.length&&Math.abs(live[index+1].timestamp-p.timestamp)<=Math.abs(live[index].timestamp-p.timestamp))index++;
+      return !live.length||Math.abs(live[index].timestamp-p.timestamp)>1;
+    });
+    const merged=[...retained,...live].sort((a,b)=>a.timestamp-b.timestamp);
+    const points=merged.filter(p=>p.timestamp>=start&&p.timestamp<=now);
+    const previous=merged.filter(p=>p.timestamp<start).at(-1),first=points[0];
+    let plot=points;
+    // Only interpolate between two actual observations; never extrapolate a gap.
+    if(previous&&first&&first.timestamp>start&&first.timestamp-previous.timestamp<=historyMaxGap()){
+      const ratio=(start-previous.timestamp)/(first.timestamp-previous.timestamp);
+      const edge={timestamp:start};
+      for(const key of ['cpu','memory','rx','tx'])edge[key]=previous[key]+(first[key]-previous[key])*ratio;
+      plot=[edge,...points];
+    }
+    return {points,plot};
+  }
+  function historySegments(points,key,start,end,max){
+    const w=320,h=104, segments=[];let previous=null;
+    for(const p of points){
+      if(previous===null||p.timestamp-previous>historyMaxGap())segments.push([]);
+      segments[segments.length-1].push([Math.max(0,Math.min(w,(p.timestamp-start)/(end-start)*w)),h-Math.max(0,Math.min(max,p[key]))/max*(h-4)]);
+      previous=p.timestamp;
+    }
+    return segments;
+  }
+  function historyCurve(coords){
+    const f=n=>n.toFixed(2);
+    if(!coords.length)return '';
+    let d=`M${f(coords[0][0])} ${f(coords[0][1])}`;
+    if(coords.length===1)return d+`h0.2`;
+    for(let i=1;i<coords.length;i++){
+      const [x0,y0]=coords[i-1],[x1,y1]=coords[i],mid=(x0+x1)/2;
+      // Horizontal tangents give a smooth shape without overshooting samples.
+      d+=`C${f(mid)} ${f(y0)} ${f(mid)} ${f(y1)} ${f(x1)} ${f(y1)}`;
+    }
+    return d;
+  }
+  function historyDraw(prefix,points,key,start,end,max){
+    const line=$(`${prefix}-history-line`),area=$(`${prefix}-history-area`);
+    const segs=historySegments(points,key,start,end,max);
+    const paths=segs.map(historyCurve);
+    if(line)line.setAttribute('d',paths.join(' '));
+    if(area)area.setAttribute('d',segs.map((s,i)=>s.length>1?`${paths[i]}L${s[s.length-1][0].toFixed(2)} 104L${s[0][0].toFixed(2)} 104Z`:'').join(' '));
   }
   function metricHistoryStats(history,key){
-    const values=(history||[]).map(p=>Number(p?.[key])).filter(Number.isFinite);
+    const values=history.map(p=>p[key]);
     if(!values.length)return null;
-    const sum=values.reduce((acc,value)=>acc+value,0);
-    return {min:Math.min(...values),avg:sum/values.length,max:Math.max(...values)};
+    return {min:Math.min(...values),avg:values.reduce((a,v)=>a+v,0)/values.length,max:Math.max(...values)};
   }
   function renderHistoryStats(prefix,stats,formatter){
     for(const name of ['min','avg','max']){
-      const el=$(`${prefix}-${name}`);
-      if(el)el.textContent=stats?formatter(stats[name]):'—';
+      const el=$(`${prefix}-${name}`);if(el)el.textContent=stats?formatter(stats[name]):'—';
+    }
+  }
+  function historyHideTip(name){if(historyViews[name])historyViews[name].tipTimestamp=null;const tip=$(`${name}-history-tooltip`),cursor=$(`${name}-history-cursor`);if(tip)tip.hidden=true;if(cursor)cursor.setAttribute('visibility','hidden');}
+  function historyShowTip(name,index){
+    const view=historyViews[name],tip=$(`${name}-history-tooltip`),cursor=$(`${name}-history-cursor`);
+    if(!view?.points.length||!tip||!cursor)return;
+    index=Math.max(0,Math.min(view.points.length-1,index));view.index=index;
+    const p=view.points[index];view.tipTimestamp=p.timestamp;const x=Math.max(0,Math.min(320,(p.timestamp-view.start)/(view.end-view.start)*320));
+    const rows=name==='network'?[`TX ${fmtRate(p.tx)}`,`RX ${fmtRate(p.rx)}`]:[`${p[name].toFixed(1)}%`];
+    tip.textContent=`${historyTime(p.timestamp)} · ${rows.join(' / ')}`;
+    tip.style.left=`${Math.max(18,Math.min(82,x/320*100))}%`;tip.hidden=false;
+    cursor.setAttribute('d',`M${x.toFixed(2)} 0V104`);cursor.setAttribute('visibility','visible');
+  }
+  function bindDashboardHistory(){
+    if(historyBound||page!=='dashboard')return;historyBound=true;
+    restoreDashboardHistory();
+    window.addEventListener('pagehide',saveDashboardHistory);
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)saveDashboardHistory();});
+    for(const name of ['cpu','memory','network']){
+      const select=$(`${name}-history-period`),chart=$(`${name}-history-chart`);
+      if(select){
+        try{const saved=Number(localStorage.getItem(`wgtools.history.${name}`));if(historyPeriods.includes(saved))historySelection[name]=saved;}catch(_){}
+        select.value=String(historySelection[name]);
+        select.addEventListener('change',()=>{const v=Number(select.value);if(!historyPeriods.includes(v))return;historySelection[name]=v;try{localStorage.setItem(`wgtools.history.${name}`,String(v));}catch(_){}renderDashboardHistory(false,name);});
+      }
+      if(chart){
+        chart.addEventListener('pointermove',e=>{const view=historyViews[name];if(!view?.points.length)return;const r=chart.getBoundingClientRect();const time=view.start+Math.max(0,Math.min(1,(e.clientX-r.left)/Math.max(1,r.width)))*(view.end-view.start);let best=0;for(let i=1;i<view.points.length;i++)if(Math.abs(view.points[i].timestamp-time)<Math.abs(view.points[best].timestamp-time))best=i;historyShowTip(name,best);});
+        chart.addEventListener('pointerleave',()=>historyHideTip(name));chart.addEventListener('blur',()=>historyHideTip(name));
+        chart.addEventListener('keydown',e=>{const v=historyViews[name];if(!v?.points.length)return;if(e.key==='Escape'){historyHideTip(name);return;}if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();historyShowTip(name,e.key==='Home'?0:e.key==='End'?v.points.length-1:(v.index??v.points.length-1)+(e.key==='ArrowLeft'?-1:1));});
+      }
+    }
+  }
+  function renderDashboardHistory(liveOnly=false,only=null){
+    if(page!=='dashboard')return;bindDashboardHistory();
+    const now=Date.now()/1000;
+    for(const name of ['cpu','memory','network']){
+      if(only&&name!==only)continue;
+      const seconds=historySelection[name],oldView=historyViews[name];
+      if(liveOnly&&seconds>1800&&oldView)continue;
+      const start=now-seconds,{points,plot}=historyWindow(seconds,now),tipTimestamp=oldView?.tipTimestamp;
+      historyViews[name]={points,start,end:now,tipTimestamp:null};historyHideTip(name);
+      const svg=$(`${name}-history-chart`),caption=$(`${name}-history-range`);
+      if(svg)svg.classList.toggle('is-empty',plot.length<2);
+      if(caption)caption.textContent=historyPeriodLabel(seconds)+(name==='network'?' · TX / RX':'');
+      if(name==='network'){
+        const max=Math.max(1,...plot.flatMap(p=>[p.tx,p.rx]));
+        for(const key of ['tx','rx']){historyDraw(`network-${key}`,plot,key,start,now,max);renderHistoryStats(`network-${key}-history`,metricHistoryStats(points,key),fmtRate);}
+        const scale=$('network-history-scale');if(scale)scale.textContent=`0–${fmtRate(max)}`;
+      }else{
+        // Keep a visible scale on quiet systems without hiding actual peaks.
+        const max=Math.min(100,Math.max(10,Math.ceil(Math.max(0,...plot.map(p=>p[name]))/10)*10));
+        historyDraw(name,plot,name,start,now,max);renderHistoryStats(`${name}-history`,metricHistoryStats(points,name),v=>`${v.toFixed(1)}%`);
+        const scale=$(`${name}-history-scale`);if(scale)scale.textContent=`0–${max}%`;
+      }
+      if(tipTimestamp!=null&&tipTimestamp>=start&&points.length){
+        let best=0;for(let i=1;i<points.length;i++)if(Math.abs(points[i].timestamp-tipTimestamp)<Math.abs(points[best].timestamp-tipTimestamp))best=i;
+        historyShowTip(name,best);
+      }
     }
   }
   function renderMetricsHistory(data){
-    const history=(data?.history||[]).filter(p=>Number(p.timestamp)>=Date.now()/1000-24*60*60);
-    const cpu=$('cpu-history-line'), mem=$('memory-history-line'), rx=$('network-rx-history-line'), tx=$('network-tx-history-line');
-    if(cpu)cpu.setAttribute('d',metricHistoryPath(history,'cpu',{min:0,max:100}));
-    if(mem)mem.setAttribute('d',metricHistoryPath(history,'memory',{min:0,max:100}));
-    const networkMax=Math.max(1,...history.flatMap(p=>[Number(p.rx||0),Number(p.tx||0)]));
-    if(rx)rx.setAttribute('d',metricHistoryPath(history,'rx',{min:0,max:networkMax}));
-    if(tx)tx.setAttribute('d',metricHistoryPath(history,'tx',{min:0,max:networkMax}));
-    renderHistoryStats('cpu-history',metricHistoryStats(history,'cpu'),value=>`${value.toFixed(1)}%`);
-    renderHistoryStats('memory-history',metricHistoryStats(history,'memory'),value=>`${value.toFixed(1)}%`);
-    renderHistoryStats('network-rx-history',metricHistoryStats(history,'rx'),fmtRate);
-    renderHistoryStats('network-tx-history',metricHistoryStats(history,'tx'),fmtRate);
-    document.querySelectorAll('.history-chart').forEach(svg=>svg.classList.toggle('is-empty',history.length<2));
+    historyStored=(Array.isArray(data?.history)?data.history:[]).map(historyNormalize).filter(Boolean).sort((a,b)=>a.timestamp-b.timestamp).slice(-1600);
+    historyCadence=Math.max(1,Number(data?.sample_seconds)||60);
+    renderDashboardHistory();
   }
+
+  let loadMetricsHistoryTask=null;
   async function loadMetricsHistory(){
+    if(loadMetricsHistoryTask)return loadMetricsHistoryTask;
+    const task=loadMetricsHistoryImpl(); loadMetricsHistoryTask=task;
+    try{return await task;}finally{if(loadMetricsHistoryTask===task)loadMetricsHistoryTask=null;}
+  }
+  async function loadMetricsHistoryImpl(){
     if(page!=='dashboard')return;
     try{const r=await fetch('/api/metrics/history',{cache:'no-store'});const d=await r.json();if(r.ok)renderMetricsHistory(d);}catch(_){}
   }
@@ -505,7 +677,13 @@
     }
   }
 
+  let loadNodesTask=null;
   async function loadNodes(showToast=false){
+    while(loadNodesTask)await loadNodesTask;
+    const task=loadNodesImpl(showToast); loadNodesTask=task;
+    try{return await task;}finally{if(loadNodesTask===task)loadNodesTask=null;}
+  }
+  async function loadNodesImpl(showToast=false){
     if(page!=='server'||!$('nodes-status'))return;
     try{
       const r=await fetch('/api/nodes',{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||t('nodes.load_failed','Could not load WGTools Nodes'));
@@ -823,7 +1001,6 @@
     setHidden('wireguard-install-card', installed);
     setHidden('create-server-card', !installed || configured || configuredInterfaces.length>0);
     setHidden('configured-server', !configured);
-    renderInterfaceManager();
 
     if(installed && !configured && configuredInterfaces.length===0){
       const uplink=$('setup-uplink'), gateway=$('setup-gateway'), local=$('setup-local-network');
@@ -838,7 +1015,7 @@
       $('routing-kv').innerHTML=[[t('server.vpn_network','VPN network'),x.vpn_network],[t('server.policy_table','Policy table'),x.policy_table],[t('server.uplink','Uplink interface'),x.uplink_interface||d.system?.default_uplink],[t('server.gateway','Gateway'),x.gateway||d.system?.default_gateway],[t('server.local_network','Local network'),x.local_network||d.system?.local_network],[t('server.ip_forwarding','IPv4 forwarding'),d.system?.ip_forwarding?t('common.enabled','Enabled'):t('common.disabled','Disabled')]].map(([a,b])=>`<div><dt>${esc(a)}</dt><dd>${esc(b||'—')}</dd></div>`).join('');
       renderRoutes(d);
       renderFirewall(d);
-      if(activeServerTab==='routing')loadPortForwards();
+      if(activeServerTab==='routing'&&!loadPortForwardsTask&&Date.now()-lastPortForwardLoad>=15000)loadPortForwards();
     }
     if(Array.isArray(d.diagnostics)) renderDiagnostics(d.diagnostics);
     updateServerTabActions();
@@ -847,6 +1024,7 @@
 
 
   // Native VPS port forwards. Separate from wg-quick configuration and VPS Relay.
+  let lastPortForwardLoad=0;
   let portForwards=[];
   let portForwardPeers=[];
   // Only an example: never auto-select a destination host behind a Site-to-Site peer.
@@ -861,7 +1039,7 @@
       const first=(ip&mask)>>>0,last=(first|(~mask>>>0))>>>0;
       // For ordinary IPv4 subnets, avoid network and broadcast addresses.
       const low=first+(last-first>=2?1:0),high=last-(last-first>=2?1:0);
-      const example=(low+Math.floor(Math.random()*(high-low+1)))>>>0;
+      const example=Math.min(high,low+8)>>>0;
       return [(example>>>24)&255,(example>>>16)&255,(example>>>8)&255,example&255].join('.');
     }
     return '';
@@ -875,8 +1053,9 @@
     const help=$('pf-peer-help'),label=$('pf-peer-label');
     if(label)label.textContent=isSite?t('pf.type_site_to_site','Site-to-Site'):t('pf.client','WireGuard client');
     const emptyText=isSite?t('pf.no_site_peers','No Site-to-Site peers with routed IPv4 networks on this interface.'):t('pf.no_client_peers','No regular WireGuard clients on this interface.');
-    select.innerHTML='<option value="">'+esc(matches.length?'—':emptyText)+'</option>'+
+    const options='<option value="">'+esc(matches.length?'—':emptyText)+'</option>'+
       matches.map(p=>`<option value="${esc(ipOf(p))}">${esc(p.name||p.vpn_address)} · ${esc(p.vpn_address)}</option>`).join('');
+    if(select.dataset.options!==options){select.innerHTML=options;select.dataset.options=options;}
     if(matches.some(p=>ipOf(p)===previous))select.value=previous;
     if(help)help.textContent=matches.length?'':emptyText;
     const field=$('pf-target-ip-field'),input=$('pf-target-ip'),note=$('pf-target-networks');
@@ -886,9 +1065,17 @@
     if(note)note.textContent=selected?(selected.remote_networks||[]).join(', '):'';
     // The placeholder is illustrative, not a detected device or a saved destination.
     if(input)input.placeholder=selected?portForwardExampleIp(selected.remote_networks):'192.168.50.100';
+    renderDiscovery(isSite?selected:null);
   }
+  let loadPortForwardsTask=null;
   async function loadPortForwards(){
+    while(loadPortForwardsTask)await loadPortForwardsTask;
+    const task=loadPortForwardsImpl(); loadPortForwardsTask=task;
+    try{return await task;}finally{if(loadPortForwardsTask===task)loadPortForwardsTask=null;}
+  }
+  async function loadPortForwardsImpl(){
     if(page!=='server'||!$('pf-body')||!snapshot?.wireguard?.config_exists)return;
+    lastPortForwardLoad=Date.now();
     const uplink=$('pf-uplink');if(uplink&&!uplink.dataset.touched)uplink.value=snapshot.config?.detected?.uplink_interface||snapshot.system?.default_uplink||'';
     try{
       const response=await fetch('/api/server/port-forwards',{cache:'no-store'}),data=await response.json();
@@ -920,11 +1107,50 @@
     try{
       const response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),data=await response.json();
       if(!response.ok)throw new Error(data.error||'Port forwarding failed');
-      operationStatus('pf-status',message,'success');await loadPortForwards();
+      operationStatus('pf-status',message,'success');if(loadPortForwardsTask)await loadPortForwardsTask;await loadPortForwards();
     }catch(e){operationStatus('pf-status',e.message,'error');}
   }
+  // User-triggered only. Results never automatically fill the forwarding target.
+  let discoveryPeer='',discoveryRequest=0;
+  function renderDiscovery(selected){
+    const network=$('pf-discovery-network'),button=$('pf-discovery-button'),results=$('pf-discovery-results'),status=$('pf-discovery-status');
+    if(!network||!button||!results||!status)return;
+    const signature=selected?JSON.stringify([selected.vpn_address,selected.remote_networks]):'';
+    if(signature===discoveryPeer)return;
+    discoveryPeer=signature;discoveryRequest++;
+    const ranges=(selected?.remote_networks||[]).filter(cidr=>/\/\d+$/.test(cidr)&&Number(cidr.split('/')[1])>=24);
+    network.replaceChildren(...ranges.map(cidr=>new Option(cidr,cidr)));
+    button.disabled=!ranges.length;network.disabled=!ranges.length;
+    results.hidden=true;results.replaceChildren();
+    status.textContent=selected&&!ranges.length?t('pf.discovery_limit','Discovery supports /24–/32 networks.'):'';
+  }
+  function bindDiscovery(){
+    const button=$('pf-discovery-button'),network=$('pf-discovery-network'),results=$('pf-discovery-results'),status=$('pf-discovery-status');
+    if(!button||!network||!results||!status)return;
+    network.addEventListener('change',()=>{discoveryRequest++;results.hidden=true;results.replaceChildren();status.textContent='';button.disabled=!network.value;});
+    button.addEventListener('click',async()=>{
+      const peer=$('pf-peer')?.value,cidr=network.value;
+      if(!peer||!cidr||button.disabled)return;
+      const request=++discoveryRequest;
+      button.disabled=true;network.disabled=true;results.hidden=true;results.replaceChildren();
+      status.textContent=t('pf.discovery_running','Searching for responding hosts…');
+      try{
+        const r=await fetch('/api/server/port-forwards/discover',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({peer,network:cidr})});
+        const data=await r.json();if(!r.ok)throw new Error(data.error||'Discovery failed');
+        if(request!==discoveryRequest)return;
+        const hosts=data.hosts||[];
+        results.replaceChildren(new Option(t('pf.discovery_choose','Select a responding IP address'),''),...hosts.map(ip=>new Option(ip,ip)));
+        results.hidden=!hosts.length;
+        status.textContent=t('pf.discovery_result','Responded: {found}; tested: {tested}; skipped: {skipped}. No reply does not mean offline.').replace('{found}',hosts.length).replace('{tested}',data.tested).replace('{skipped}',data.skipped);
+      }catch(e){if(request===discoveryRequest)status.textContent=e.message;}
+      finally{if(request===discoveryRequest){button.disabled=!network.value;network.disabled=!network.options.length;}}
+    });
+    results.addEventListener('change',()=>{if(results.value)$('pf-target-ip').value=results.value;});
+  }
+
   function bindPortForwards(){
     if(page!=='server')return;
+    bindDiscovery();
     $('pf-uplink')?.addEventListener('input',event=>{event.target.dataset.touched='1';});
     $('pf-detect-ip')?.addEventListener('click',async()=>{
       const uplink=$('pf-uplink').value.trim(),button=$('pf-detect-ip'),picker=$('pf-public-ip-picker');
@@ -1232,7 +1458,7 @@
       <td>${(p.remote_networks||[]).length?'—':groupCell}</td>
       <td class="mono">${esc(p.vpn_address||'—')}</td>
       <td class="wrap">${(p.remote_networks||[]).length?(p.remote_networks||[]).map(n=>`<span class="tag mono">${esc(n)}</span>`).join(''):'—'}</td>
-      <td>${esc(p.persistent_keepalive||'—')}</td><td>${statusHtml(p)}</td><td>${esc(ago(p.latest_handshake))}</td><td>${fmtBytes(p.rx_bytes)} / ${fmtBytes(p.tx_bytes)}</td>
+      <td>${esc(p.persistent_keepalive||'—')}</td><td>${statusHtml(p)}</td><td>${esc(ago(p.latest_handshake))}</td><td>${fmtBytes(p.tx_bytes)} / ${fmtBytes(p.rx_bytes)}</td>
       <td><div class="action-row"><button class="btn small icon-action-btn" data-client-action="duplicate" data-client-index="${index}" data-tooltip="${esc(t('clients.duplicate','Duplicate'))}" aria-label="${esc(t('clients.duplicate','Duplicate'))}">＋</button>${p.managed?`<button class="btn small" data-client-action="config" data-client-index="${index}">${esc(t('common.config','Config'))}</button>`:''}<button class="btn small" data-client-action="edit" data-client-index="${index}">${esc(t('common.edit','Edit'))}</button><button class="btn small danger icon-action-btn client-delete-compact" data-client-action="delete" data-client-index="${index}" data-tooltip="${esc(t('common.delete','Delete'))}" aria-label="${esc(t('common.delete','Delete'))}">−</button></div></td>
     </tr>`}).join('');
     renderPeerTable(body,rowsHtml,5);
@@ -1676,19 +1902,97 @@
     const geo=traceWorldToLonLat(old.x+(ax-w/2),old.y+(ay-h/2),traceMapState.zoom);
     const gp=traceWorldPoint(geo.lon,geo.lat,next);
     const newCenter=traceWorldToLonLat(gp.x-(ax-w/2),gp.y-(ay-h/2),next);
-    traceMapState.zoom=next;traceMapState.center=newCenter;traceMapClosePopup();renderTraceSlippyMap();
+    traceMapState.zoom=next;traceMapState.center=newCenter;traceMapClosePopup();scheduleTraceRender();
   }
+  // Reuse decoded image nodes while panning. Keep one scaled old layer during
+  // zoom, and request only the final visible tiles after a short wheel burst.
+  const traceTiles={active:null,fallback:null,cache:new Map(),timer:null,raf:null,pending:null,limit:160};
+  function traceTileKey(z,x,y){return `${z}/${x}/${y}`;}
+  function traceTileStore(key,rec){
+    rec.img.onload=null;rec.img.onerror=null;rec.img.remove();traceTiles.cache.delete(key);
+    // Do not retain unfinished/failed offscreen requests as a permanent entry.
+    if(rec.img.complete&&rec.img.naturalWidth>0)traceTiles.cache.set(key,rec);
+    while(traceTiles.cache.size>traceTiles.limit)traceTiles.cache.delete(traceTiles.cache.keys().next().value);
+  }
+  function traceTileDrop(layer){
+    if(!layer)return;for(const [key,rec] of layer.items)traceTileStore(key,rec);
+    layer.items.clear();layer.el.remove();
+  }
+  function traceTileLayer(tiles,z){
+    const el=document.createElement('div');el.className='trace-tile-layer';tiles.appendChild(el);
+    return {el,z,items:new Map(),originX:0,originY:0,ready:false};
+  }
+  function traceTilePosition(layer,center,w,h,z){
+    if(!layer)return;
+    const scale=2**(z-layer.z),oldSize=256*2**layer.z;
+    const middle=(layer.originX+128)*scale;
+    const wrap=Math.round((center.x-middle)/(oldSize*scale))*oldSize;
+    layer.el.style.transform=`translate(${(layer.originX+wrap)*scale-center.x+w/2}px,${layer.originY*scale-center.y+h/2}px) scale(${scale})`;
+  }
+  function traceTileCheck(layer){
+    if(traceTiles.active!==layer||!layer.items.size)return;
+    layer.ready=[...layer.items.values()].every(r=>r.img.complete&&r.img.naturalWidth>0);
+    if(layer.ready&&traceTiles.fallback){traceTileDrop(traceTiles.fallback);traceTiles.fallback=null;}
+  }
+  function traceTileSync(tiles,v){
+    if(traceTiles.pending!==v||!tiles.isConnected)return;
+    const {z,center,w,h,left,top,n,minTX,maxTX,minTY,maxTY}=v;
+    let layer=traceTiles.active;
+    if(!layer||layer.z!==z){
+      if(layer)traceTileDrop(layer);
+      layer=traceTileLayer(tiles,z);traceTiles.active=layer;
+    }
+    layer.originX=Math.floor(center.x/256)*256;layer.originY=Math.floor(center.y/256)*256;
+    const wanted=new Set();
+    for(let y=minTY;y<=maxTY;y++)for(let x=minTX;x<=maxTX;x++){
+      const key=traceTileKey(z,x,y);wanted.add(key);let rec=layer.items.get(key);
+      if(rec?.failedAt&&Date.now()-rec.failedAt>30000){rec.img.remove();layer.items.delete(key);rec=null;}
+      if(!rec){
+        rec=traceTiles.cache.get(key);traceTiles.cache.delete(key);
+        if(!rec){const img=document.createElement('img');img.alt='';img.draggable=false;rec={img,x,y,failedAt:0};}
+        const img=rec.img;const record=rec;
+        img.onload=()=>{record.failedAt=0;traceTileCheck(layer);};
+        img.onerror=()=>{record.failedAt=Date.now();traceTileCheck(layer);};
+        layer.items.set(key,rec);layer.el.appendChild(img);
+        if(!img.getAttribute('src'))img.src=`https://tile.openstreetmap.org/${z}/${((x%n)+n)%n}/${y}.png`;
+      }
+      rec.img.style.left=`${x*256-layer.originX}px`;rec.img.style.top=`${y*256-layer.originY}px`;
+    }
+    for(const [key,rec] of layer.items)if(!wanted.has(key)){layer.items.delete(key);traceTileStore(key,rec);}
+    traceTilePosition(layer,center,w,h,z);traceTileCheck(layer);
+  }
+  function traceTileRender(tiles,v){
+    const {z,center,w,h}=v;const prev=traceTiles.pending;
+    traceTiles.pending=v;
+    if(traceTiles.active&&traceTiles.active.z!==z){
+      const old=traceTiles.active;
+      if(traceTiles.fallback?.z===z){traceTiles.active=traceTiles.fallback;traceTiles.fallback=null;traceTileDrop(old);}
+      else if(old.ready||!traceTiles.fallback){traceTileDrop(traceTiles.fallback);traceTiles.fallback=old;traceTiles.active=null;}
+      else{traceTileDrop(old);traceTiles.active=null;}
+    }
+    if(!traceTiles.active&&traceTiles.fallback?.z===z){traceTiles.active=traceTiles.fallback;traceTiles.fallback=null;}
+    traceTilePosition(traceTiles.fallback,center,w,h,z);traceTilePosition(traceTiles.active,center,w,h,z);
+    clearTimeout(traceTiles.timer);traceTiles.timer=null;
+    if((prev&&prev.z!==z)||!traceTiles.active&&traceTiles.fallback){traceTiles.timer=setTimeout(()=>traceTileSync(tiles,v),110);}
+    else traceTileSync(tiles,v);
+  }
+  function traceTilesReset(tiles){
+    clearTimeout(traceTiles.timer);traceTiles.timer=null;traceTiles.pending=null;
+    traceTileDrop(traceTiles.active);traceTileDrop(traceTiles.fallback);traceTiles.active=null;traceTiles.fallback=null;
+    tiles?.replaceChildren();
+  }
+  function scheduleTraceRender(){
+    if(traceTiles.raf!==null)return;
+    traceTiles.raf=requestAnimationFrame(()=>{traceTiles.raf=null;renderTraceSlippyMap();});
+  }
+
   function renderTraceSlippyMap(){
     const map=traceMapViewport(),tiles=$('network-trace-map-tiles'),svg=$('network-trace-map-svg');if(!map||!tiles||!svg||map.hidden||!map.offsetParent)return;
     const w=map.clientWidth,h=map.clientHeight,z=traceMapState.zoom,center=traceWorldPoint(traceMapState.center.lon,traceMapState.center.lat,z),size=center.size;
     const left=center.x-w/2,top=center.y-h/2,tileSize=256,n=Math.pow(2,z);
     const minTX=Math.floor(left/tileSize),maxTX=Math.floor((left+w)/tileSize),minTY=Math.max(0,Math.floor(top/tileSize)),maxTY=Math.min(n-1,Math.floor((top+h)/tileSize));
-    const tileHtml=[];
-    for(let ty=minTY;ty<=maxTY;ty++)for(let tx=minTX;tx<=maxTX;tx++){
-      const wrap=((tx%n)+n)%n,x=tx*tileSize-left,y=ty*tileSize-top;
-      tileHtml.push(`<img draggable="false" alt="" src="https://tile.openstreetmap.org/${z}/${wrap}/${ty}.png" style="left:${x}px;top:${y}px">`);
-    }
-    tiles.innerHTML=tileHtml.join('');svg.setAttribute('viewBox',`0 0 ${w} ${h}`);svg.setAttribute('width',w);svg.setAttribute('height',h);
+    traceTileRender(tiles,{z,center,w,h,left,top,n,minTX,maxTX,minTY,maxTY});
+    svg.setAttribute('viewBox',`0 0 ${w} ${h}`);svg.setAttribute('width',w);svg.setAttribute('height',h);
     const screen=traceMapState.points.map((item,index)=>({item,index,...traceMapScreenPoint(item.p,w,h)}));
     // Fan out hops that geolocate to the same city so they remain individually clickable.
     const buckets=new Map();screen.forEach(p=>{const key=`${Math.round(p.x/5)}:${Math.round(p.y/5)}`;(buckets.get(key)||buckets.set(key,[]).get(key)).push(p);});
@@ -1724,7 +2028,7 @@
       // Wait until the newly-unhidden tab and map have a real layout size before fitting.
       window.requestAnimationFrame(()=>window.requestAnimationFrame(traceMapFitRoute));
     }else{
-      $('network-trace-map-tiles')?.replaceChildren();$('network-trace-map-svg')?.replaceChildren();
+      traceTilesReset($('network-trace-map-tiles'));$('network-trace-map-svg')?.replaceChildren();
     }
   }
   function bindTraceMap(){
@@ -1734,11 +2038,11 @@
     $('network-trace-map-fit')?.addEventListener('click',traceMapFitRoute);
     map.addEventListener('wheel',e=>{e.preventDefault();const r=map.getBoundingClientRect();traceMapSetZoom(traceMapState.zoom+(e.deltaY<0?1:-1),e.clientX-r.left,e.clientY-r.top);},{passive:false});
     map.addEventListener('pointerdown',e=>{if(e.button!==0||e.target.closest('.trace-map-control,.trace-route-marker,.trace-map-popup,a'))return;map.setPointerCapture?.(e.pointerId);const c=traceWorldPoint(traceMapState.center.lon,traceMapState.center.lat,traceMapState.zoom);traceMapState.drag={x:e.clientX,y:e.clientY,cx:c.x,cy:c.y,moved:false};map.classList.add('dragging');traceMapClosePopup();});
-    map.addEventListener('pointermove',e=>{const d=traceMapState.drag;if(!d)return;const dx=e.clientX-d.x,dy=e.clientY-d.y;if(Math.abs(dx)+Math.abs(dy)>3)d.moved=true;traceMapState.center=traceWorldToLonLat(d.cx-dx,d.cy-dy,traceMapState.zoom);renderTraceSlippyMap();});
+    map.addEventListener('pointermove',e=>{const d=traceMapState.drag;if(!d)return;const dx=e.clientX-d.x,dy=e.clientY-d.y;if(Math.abs(dx)+Math.abs(dy)>3)d.moved=true;traceMapState.center=traceWorldToLonLat(d.cx-dx,d.cy-dy,traceMapState.zoom);scheduleTraceRender();});
     const endDrag=()=>{traceMapState.drag=null;map.classList.remove('dragging');};map.addEventListener('pointerup',endDrag);map.addEventListener('pointercancel',endDrag);
     svg?.addEventListener('click',e=>{const marker=e.target.closest?.('.trace-route-marker');if(!marker)return;e.stopPropagation();const index=Number(marker.dataset.tracePoint),r=map.getBoundingClientRect(),m=marker.getCTM(),pt=svg.createSVGPoint();pt.x=0;pt.y=0;const screen=pt.matrixTransform(m);traceMapShowPopup(index,{x:screen.x,y:screen.y});});
     map.addEventListener('click',e=>{if(!e.target.closest?.('.trace-route-marker,.trace-map-popup,.trace-map-control,a')&&!traceMapState.drag?.moved)traceMapClosePopup();});
-    if(window.ResizeObserver){traceMapState.resizeObserver=new ResizeObserver(()=>renderTraceSlippyMap());traceMapState.resizeObserver.observe(map);}
+    if(window.ResizeObserver){traceMapState.resizeObserver=new ResizeObserver(()=>scheduleTraceRender());traceMapState.resizeObserver.observe(map);}
   }
   function renderNetworkTrace(data){
     const results=$('network-trace-results'),summary=$('network-trace-summary'),body=$('network-trace-body');
@@ -2096,6 +2400,7 @@
   }
 
   async function logout(){
+    clearDashboardHistory();
     try{await fetch('/api/auth/logout',{method:'POST'});}finally{location.replace(appUrl('/login'));}
   }
 
@@ -2138,7 +2443,7 @@
     auditAutoRefreshTimer=setInterval(()=>{
       const modal=$('audit-modal');
       if(!modal||modal.hidden){stopAuditAutoRefresh();return;}
-      loadAudit({showLoading:false});
+      if(!document.hidden)loadAudit({showLoading:false});
     },interval);
   }
 
@@ -3024,6 +3329,7 @@
   }
 
   async function boot(){
+    if(page==='dashboard'){renderDashboardHistory();loadMetricsHistory();}
     setTheme(localStorage.getItem('wgtools.theme')||'dark'); initSettings(); initSidebar(); bindDelayedTooltips(); bindHelp(); bindInterfaceSwitcher(); bindInterfaceManager(); bindServerTabs(); bindSettingsTabs(); bindNodes(); bindVps(); bindAppSettings(); bindUpdates(); bindMigrationBackup(); bindTelegramSettings(); bindMailSettings(); bindHttpsSettings(); bindWireGuardControls(); bindProvisioning(); bindServerEditor(); bindServerRules(); bindPortForwards(); bindClientManagement(); bindRawConfigEditor(); bindUserManagement(); bindAudit();
     restoreUpdateNotice();
     $('refresh-button')?.addEventListener('click',()=>fetchSnapshot(true));
@@ -3038,18 +3344,23 @@
     await Promise.all([fetchInterfaces(true),fetchSnapshot()]);
     if(snapshot)renderHeader(snapshot);
     refreshUpdateNotice();
-    updateNoticeTimer=setInterval(refreshUpdateNotice,5*60*1000);
+    updateNoticeTimer=setInterval(()=>{if(!document.hidden)refreshUpdateNotice();},5*60*1000);
     if(page==='dashboard'){
-      loadMetricsHistory();
       loadDashboardDiagnostics();
-      historyTimer=setInterval(loadMetricsHistory,60*1000);
-      dashboardDiagnosticsTimer=setInterval(loadDashboardDiagnostics,60*1000);
+      historyTimer=setInterval(()=>{if(!document.hidden)loadMetricsHistory();},60*1000);
+      dashboardDiagnosticsTimer=setInterval(()=>{if(!document.hidden)loadDashboardDiagnostics();},60*1000);
     }
     if(page==='server'){
       loadServerDiagnostics();
-      serverDiagnosticsTimer=setInterval(loadServerDiagnostics,60*1000);
+      serverDiagnosticsTimer=setInterval(()=>{if(!document.hidden)loadServerDiagnostics();},60*1000);
     }
-    if(page!=='settings') timer=setInterval(()=>fetchSnapshot(false),Math.max(2,refreshSeconds)*1000);
+    if(page!=='settings') timer=setInterval(autoSnapshot,Math.max(2,refreshSeconds)*1000);
+    document.addEventListener('visibilitychange',()=>{
+      if(document.hidden)return;
+      if(page!=='settings')autoSnapshot();
+      if(page==='dashboard'){loadMetricsHistory();loadDashboardDiagnostics();}
+      if(page==='server')loadServerDiagnostics();
+    });
   }
   boot();
 })();

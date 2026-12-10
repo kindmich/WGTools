@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from app.core.auth import (
@@ -27,8 +28,12 @@ from app.core.auth import (
     regenerate_mfa_recovery_codes, set_password, update_user_email, user_count,
     verify_password, verify_user_mfa,
 )
+from app.core.auth import session_user_state
+from app.core.metrics_read import metrics_history as read_metrics_history
 from app.core.audit import init_audit_database, list_audit, merge_wireguard_last_seen, record_wireguard_connections, write_audit
 from app.core.helper import HelperError, run_helper
+from app.core.telegram_lifecycle import sync_telegram_service
+from app.core.site_discovery import scan as discover_site_hosts
 from app.core.settings import APP_NAME, ONLINE_THRESHOLD_SECONDS, REFRESH_SECONDS, SESSION_MAX_AGE_SECONDS, VERSION, WG_INTERFACE
 from app.core.preferences import get_preferences, init_preferences, update_preferences
 from app.core.telegram_config import get_telegram_settings, init_telegram_settings, test_telegram_connection, update_telegram_settings
@@ -564,7 +569,7 @@ def render(request: Request, template: str, page: str, title_key: str) -> HTMLRe
             "language": language,
             "messages_json": messages_json,
             "tr": tr,
-            "current_user": get_user(int(request.session.get("user_id", 0))) if request.session.get("user_id") else None,
+            "current_user": request.state.current_user,
             "help_sections": get_help_sections(language),
         },
         headers={"X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"},
@@ -629,11 +634,19 @@ PUBLIC_PATHS = {
 async def require_authentication(request: Request, call_next):
     path = request_route_path(request)
     if path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
-        return await call_next(request)
+        response = await call_next(request)
+        if (request.method in ("GET", "HEAD")
+                and path in ("/static/css/app.css", "/static/js/app.js", "/static/js/i18n.js")
+                and request.query_params.get("v") == VERSION
+                and request.query_params.get("r") == PROCESS_INSTANCE
+                and response.status_code in (200, 304)):
+            response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+        return response
 
-    users_exist = user_count() > 0
     user_id = request.session.get("user_id")
-    current = get_user(int(user_id)) if user_id else None
+    # SQLite must not block the ASGI event loop. Re-read session state on every
+    # request; password/MFA changes and deleted users remain effective immediately.
+    users_exist, current = await run_in_threadpool(session_user_state, int(user_id) if user_id else None)
     if user_id and not current:
         request.session.clear()
     if current:
@@ -1085,6 +1098,10 @@ def api_telegram_settings_update(payload: TelegramSettingsRequest, request: Requ
             language=payload.language,
         )
         audit_action(request, "telegram.settings_updated", object="Telegram Bot", result="saved", details=payload.model_dump())
+        try:
+            sync_telegram_service()
+        except RuntimeError as exc:
+            return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
         return {"ok": True, "settings": settings}
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
@@ -1538,10 +1555,9 @@ def api_snapshot(request: Request, view: str = "full"):
 
 @app.get("/api/metrics/history")
 def api_metrics_history():
-    try:
-        return run_helper("metrics_history")
-    except HelperError as exc:
-        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    # The sampler atomically replaces this local file. No privileged action,
+    # subprocess or writer lock is needed for a read; auth middleware still runs.
+    return read_metrics_history()
 
 
 @app.get("/api/diagnostics")
@@ -1781,6 +1797,31 @@ def api_port_forwards(request: Request):
         return result
     except HelperError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+class SiteDiscoveryRequest(BaseModel):
+    peer: str = Field(max_length=15)
+    network: str = Field(max_length=32)
+
+
+@app.post("/api/server/port-forwards/discover")
+def api_site_discovery(payload: SiteDiscoveryRequest, request: Request):
+    try:
+        iface = request_interface(request)
+        peer_ip = str(ipaddress.IPv4Address(payload.peer))
+        network = str(ipaddress.IPv4Network(payload.network, strict=True))
+        if ipaddress.IPv4Network(network).num_addresses > 256:
+            raise ValueError("Discovery is limited to /24–/32 networks")
+        snapshot = run_helper("snapshot", {"view": "peers"}, interface=iface)
+        peers = _port_forward_selector_peers(snapshot)
+        selected = [p for p in peers if p["vpn_address"] == peer_ip + "/32" and p["remote_networks"]]
+        if len(selected) != 1:
+            raise ValueError("Select a configured Site-to-Site peer")
+        return discover_site_hosts(iface, peer_ip, network, selected[0]["remote_networks"])
+    except (ValueError, HelperError) as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    except (OSError, TimeoutError):
+        return JSONResponse(status_code=503, content={"ok": False, "error": "Discovery could not query the local network"})
 
 
 @app.get("/api/server/port-forwards/uplink-addresses")

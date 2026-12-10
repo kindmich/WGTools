@@ -98,6 +98,7 @@ def init_audit_database() -> None:
                 details TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_log_action_object_time ON audit_log(action,object,created_at DESC,id DESC);
             CREATE TABLE IF NOT EXISTS audit_wg_connection_state (
                 interface TEXT NOT NULL,
                 public_key TEXT NOT NULL,
@@ -233,6 +234,12 @@ def record_wireguard_connections(
     reconnect_gap = max(300, fresh_window * 2)
     seen_public_keys: set[str] = set()
     with _connection() as conn:
+        # Acquire the write transaction before reading prior states so concurrent
+        # last-seen promotion cannot invalidate the per-interface snapshot.
+        conn.execute("BEGIN IMMEDIATE")
+        previous_states = {str(row["public_key"]): row for row in conn.execute(
+            "SELECT public_key,latest_handshake,endpoint FROM audit_wg_connection_state WHERE interface=?", (interface,)
+        )}
         for peer in peers:
             public_key = str(peer.get("public_key") or "").strip()
             if not public_key:
@@ -245,14 +252,7 @@ def record_wireguard_connections(
             endpoint = str(peer.get("endpoint") or "").strip()
             if latest_handshake <= 0 or not endpoint:
                 continue
-            previous = conn.execute(
-                """
-                SELECT latest_handshake,endpoint
-                FROM audit_wg_connection_state
-                WHERE interface=? AND public_key=?
-                """,
-                (interface, public_key),
-            ).fetchone()
+            previous = previous_states.get(public_key)
             previous_handshake = int(previous["latest_handshake"] or 0) if previous else 0
             previous_endpoint_ip = _endpoint_ip(previous["endpoint"]) if previous else ""
             endpoint_ip = _endpoint_ip(endpoint)
@@ -268,6 +268,7 @@ def record_wireguard_connections(
                 """,
                 (interface, public_key, latest_handshake, endpoint),
             )
+            previous_states[public_key] = {"latest_handshake": latest_handshake, "endpoint": endpoint}
             is_fresh = 0 <= now - latest_handshake <= fresh_window
             endpoint_changed = bool(previous and endpoint_ip and endpoint_ip != previous_endpoint_ip)
             reconnected = bool(previous and latest_handshake - previous_handshake > reconnect_gap)
