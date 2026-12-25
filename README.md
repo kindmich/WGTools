@@ -1,12 +1,14 @@
-# WGTools — WireGuard Web UI & Server Management Panel
+# WGTools — WireGuard Web UI for Debian and Ubuntu
 
-**WGTools** is an open-source, self-hosted **WireGuard web UI and server management panel** for **Debian and Ubuntu**. It provides a browser-based WireGuard GUI for day-to-day administration without manually editing `wg-quick` configuration files for routine tasks.
+[WGTools website](https://kindmich.github.io/WGTools/) · [Installation and first peer](https://kindmich.github.io/WGTools/#first-client) · [Telegram setup](https://kindmich.github.io/WGTools/#telegram) · [Русская версия README](README.ru.md)
 
-WGTools combines WireGuard installation and multi-interface management, clients and Site-to-Site peers, routing/NAT/firewall policy, VPS Relay, multi-server Nodes, monitoring, TOTP MFA, traceroute/ping route diagnostics, backups, scheduled access, HTTPS, Telegram administration and safe application updates in one UI.
+**WGTools** is an open-source, self-hosted WireGuard management panel for Debian and Ubuntu. Add peers by QR code, monitor traffic and change routes from your browser without editing `wg0.conf` by hand.
+
+For remote administration through **Telegram**, connect your own bot. Check status, select an interface, start or stop WireGuard, create a peer and retrieve its configuration in a private chat. Allow only trusted numeric Telegram user IDs.
+
+WGTools supports multiple interfaces, Site-to-Site networks, Nodes, VPS Relay, NAT and port forwarding. It includes access schedules, route diagnostics, backups, HTTPS, two-factor authentication and an audit log.
 
 > **Security note:** WGTools performs privileged network administration and its services run as `root`. The bundled web service starts on HTTP port `8341` by default. For Internet-facing installations, enable **Settings → HTTPS** to obtain a Let’s Encrypt certificate and move WGTools directly to a selected HTTPS port and a private access path, or place `8341` behind your own reverse proxy. Do not expose plain HTTP `8341` directly to the public Internet.
-
-[Русская версия README](README.ru.md)
 
 ## Supported systems
 
