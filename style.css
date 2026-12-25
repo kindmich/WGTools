@@ -118,3 +118,21 @@ canvas{mask-image:linear-gradient(transparent 0%,black 23%,black 79%,transparent
 h1{letter-spacing:-.055em;word-spacing:.04em}
 .install .wrap{max-width:950px}
 @media(max-width:640px){.pitch p{font-size:.98rem}.pitch p br{display:none}}
+
+/* Installation guide */
+.guide{margin-top:32px;border-block:1px solid #ffffff26;scroll-margin-top:12px}
+.guide summary{display:flex;align-items:center;gap:15px;padding:22px 0;font-weight:700;line-height:1.35;font-size:clamp(1rem,2vw,1.22rem);letter-spacing:-.03em}
+.guide summary:hover{color:#ff8588}
+.guide summary svg:first-child{width:24px;height:24px;color:#ff575d}
+.guide summary svg:last-child{margin-left:auto;transition:transform .18s}
+.guide[open] summary svg:last-child{transform:rotate(180deg);color:var(--red)}
+.guide ol{list-style:none;padding:0;counter-reset:guide;margin:4px 0 0}
+.guide li{position:relative;margin:0;padding:0 12px 24px 48px;counter-increment:guide}
+.guide li::before{content:counter(guide);position:absolute;left:0;top:-2px;border-radius:50%;width:30px;height:30px;text-align:center;line-height:30px;font-weight:700;color:#ff777b;background:#ff494f16;border:1px solid #ff494f55}
+.guide li:not(:last-child)::after{content:"";position:absolute;left:15px;top:36px;bottom:8px;width:1px;background:var(--line)}
+.guide h3{margin:0 0 6px;font-size:1.1rem;line-height:1.45;color:#fafafa}
+.guide p{max-width:80ch}
+.guide .privacy{display:flex;align-items:center;gap:12px;max-width:none;padding:14px 16px;margin:0 0 24px;color:#e3e3e8;border-radius:10px;background:#ffffff06;font-size:.94rem}
+.privacy svg{color:#ff777b}
+@media(min-width:641px) and (max-width:940px){.features article:last-child{grid-column:1/-1}}
+@media(max-width:640px){.guide li{padding-left:39px;padding-right:0}.guide summary{gap:10px}.guide p{font-size:.95rem}.guide .privacy{align-items:flex-start}}

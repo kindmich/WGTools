@@ -76,3 +76,16 @@ function draw(){
 }
 draw();document.fonts.ready.then(draw);new ResizeObserver(draw).observe($('.pitch'))
 })()
+
+// Let README links open the relevant steps even on a direct visit.
+;(()=>{
+  function openSection(){
+    const section=document.getElementById(location.hash.slice(1))
+    if(section?.matches('details#first-client,details#telegram,details#en-first-client,details#en-telegram')){
+      section.open=true
+      section.scrollIntoView({block:'start',behavior:'instant'})
+    }
+  }
+  window.addEventListener('hashchange',openSection)
+  openSection()
+})()
