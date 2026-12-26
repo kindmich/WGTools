@@ -136,3 +136,8 @@ h1{letter-spacing:-.055em;word-spacing:.04em}
 .privacy svg{color:#ff777b}
 @media(min-width:641px) and (max-width:940px){.features article:last-child{grid-column:1/-1}}
 @media(max-width:640px){.guide li{padding-left:39px;padding-right:0}.guide summary{gap:10px}.guide p{font-size:.95rem}.guide .privacy{align-items:flex-start}}
+
+.btn.demo{background:#281519;border-color:#a34550;color:#fff4f4}
+.btn.demo svg{color:#ff737b}
+.btn.demo:hover,.btn.demo:focus-visible{background:#401c21;border-color:#ff737b}
+@media(min-width:641px) and (max-width:780px){.actions{gap:9px}.actions .btn{font-size:.9rem;gap:7px;padding:0 12px;white-space:nowrap}}
