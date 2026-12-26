@@ -1,6 +1,6 @@
 # WGTools — веб-панель управления WireGuard для Debian и Ubuntu
 
-[Сайт WGTools](https://kindmich.github.io/WGTools/ru/) · [Установка и первый клиент](https://kindmich.github.io/WGTools/ru/#first-client) · [Настройка Telegram](https://kindmich.github.io/WGTools/ru/#telegram) · [English README](README.md)
+[Сайт WGTools](https://kindmich.github.io/WGTools/ru/) · **[Интерактивное демо](https://kindmich.github.io/WGTools/demo/?lang=ru)** · [Установка и первый клиент](https://kindmich.github.io/WGTools/ru/#first-client) · [Настройка Telegram](https://kindmich.github.io/WGTools/ru/#telegram) · [English README](README.md)
 
 **WGTools** — веб-интерфейс WireGuard с открытым исходным кодом. Панель работает на вашем сервере с Debian или Ubuntu. Добавляйте клиентов по QR-коду, следите за трафиком и меняйте маршруты из браузера без ручного редактирования `wg0.conf`.
 
