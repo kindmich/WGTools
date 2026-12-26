@@ -258,7 +258,7 @@ WireGuard is intentionally not installed silently by the bootstrap installer. On
 ### Inspect before installing
 
 ```bash
-git clone https://github.com/KindMich/WGTools.git
+git clone https://github.com/kindmich/WGTools.git
 cd WGTools
 less install.sh
 less scripts/install.sh
@@ -266,10 +266,10 @@ less scripts/wgtools-helper
 sudo ./scripts/install.sh
 ```
 
-To install a specific public release:
+To install a specific version, use its tag once it appears in [Releases](https://github.com/kindmich/WGTools/releases). For example, after v0.40.8 is published:
 
 ```bash
-git checkout v0.40.7
+git checkout v0.40.8
 sudo ./scripts/install.sh
 ```
 

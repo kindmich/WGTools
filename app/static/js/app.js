@@ -141,7 +141,12 @@
     try{
       const r=await fetch('/api/interfaces',{cache:'no-store'}); const d=await r.json(); if(!r.ok)throw new Error(d.error||'Interface list failed');
       interfacesData=d||{interfaces:[],suggested:null};
-      if(render){renderInterfaceSwitcher();renderInterfaceManager();}
+      if(render){
+        renderInterfaceSwitcher();
+        renderInterfaceManager();
+        // Either request can finish first. Reconcile visibility without waiting for polling.
+        if(page==='server' && snapshot)updateServerTabActions();
+      }
       return d;
     }catch(e){
       if(render){const menu=$('interface-switcher-menu');if(menu)menu.innerHTML=`<div class="interface-switcher-empty">${esc(e.message)}</div>`;}
@@ -530,7 +535,10 @@
     const configuredInterfaces=(interfacesData.interfaces||[]).filter(item=>item.configured);
     const interfaceTab=activeServerTab==='interface';
     setHidden('edit-server-button', !interfaceTab || !configured);
-    setHidden('add-interface-button', !interfaceTab || !installed || configuredInterfaces.length===0);
+    const showManager=installed && configuredInterfaces.length>0;
+    setHidden('add-interface-button', !interfaceTab || !showManager);
+    setHidden('interface-manager-card', !showManager);
+    setHidden('create-server-card', !installed || configured || showManager);
   }
 
   function activateServerTab(name){
@@ -995,11 +1003,7 @@
     const installed=Boolean(d.wireguard?.installed);
     const configured=Boolean(d.wireguard?.config_exists);
     const configuredInterfaces=(interfacesData.interfaces||[]).filter(item=>item.configured);
-    setHidden('edit-server-button', !configured);
-    setHidden('add-interface-button', !installed || configuredInterfaces.length===0);
-    setHidden('interface-manager-card', !installed || configuredInterfaces.length===0);
     setHidden('wireguard-install-card', installed);
-    setHidden('create-server-card', !installed || configured || configuredInterfaces.length>0);
     setHidden('configured-server', !configured);
 
     if(installed && !configured && configuredInterfaces.length===0){

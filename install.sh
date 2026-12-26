@@ -6,7 +6,7 @@ set -euo pipefail
 # public source snapshot, and then runs scripts/install.sh.
 # For maximum transparency, inspect this file and scripts/install.sh before use.
 
-REPO="KindMich/WGTools"
+REPO="kindmich/WGTools"
 REF="${WGTOOLS_REF:-}"
 TMP_DIR=""
 

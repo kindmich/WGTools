@@ -30,7 +30,7 @@ const t = (key,fallback) => fallback || key;
 const esc = value=>String(value ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const commandAction = command=>String(command || '').includes('ACCEPT') ? 'ACCEPT' : '—';
 const firewallTypeText = item=>item.category;
-const interfacesData={interfaces:[]}; let activeServerTab='routing',loaded=0;
+const interfacesData={interfaces:[]}; let activeServerTab='routing',loaded=0,loadPortForwardsTask=null,lastPortForwardLoad=0;
 function setHidden(){} function renderInterfaceManager(){} function renderRoutes(){} function renderDiagnostics(){} function updateServerTabActions(){};
 function loadPortForwards(){loaded++;}
 """ + firewall + server + """

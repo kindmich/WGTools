@@ -256,7 +256,7 @@ WireGuard специально не ставится молча bootstrap-скр
 ### Проверить код до установки
 
 ```bash
-git clone https://github.com/KindMich/WGTools.git
+git clone https://github.com/kindmich/WGTools.git
 cd WGTools
 less install.sh
 less scripts/install.sh
@@ -264,10 +264,10 @@ less scripts/wgtools-helper
 sudo ./scripts/install.sh
 ```
 
-Установка конкретного публичного релиза:
+Чтобы установить конкретную версию, выберите её тег в [списке релизов](https://github.com/kindmich/WGTools/releases). Например, после публикации v0.40.8:
 
 ```bash
-git checkout v0.40.7
+git checkout v0.40.8
 sudo ./scripts/install.sh
 ```
 

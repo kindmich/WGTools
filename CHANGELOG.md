@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.40.8
+
+- Fixed a delay on the Server page. The interface list and Add interface button now appear as soon as the required data loads, without waiting for the next refresh.
+- Standardized GitHub links to use the lowercase account name `kindmich`.
+
 ## v0.40.7
 
 User interface improvements, performance optimizations and bug fixes.
